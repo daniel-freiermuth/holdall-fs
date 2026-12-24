@@ -1,0 +1,436 @@
+# Design
+
+Status: draft for review. Nothing has been built or tested. Requirement IDs refer to [requirements.md](requirements.md); the choice of foundation is explained in [comparison.md](comparison.md).
+
+The focus is on pending changes, because that is where data is most easily lost.
+
+## 1. Overview
+
+```mermaid
+flowchart LR
+  programs[Programs] --> folder[Linux folder]
+  folder --> client[Client]
+  client --> local[(Local state)]
+  client <-->|local or internet| server[Server]
+  browser[Browser, phone] --> server
+  server --> files[(Files on ZFS)]
+  files --> backup[(Backup machine)]
+```
+
+| Part | Job |
+|---|---|
+| **Linux folder** | Shows all files and passes every operation to the client (FUSE) |
+| **Client** | Works entirely on local state and exchanges changes in the background |
+| **Server** | Checks permissions, orders changes, stores files, serves web access and links |
+| **ZFS** | Snapshots and corruption checks |
+| **Backup machine** | Fetches data from the server, which has no access to it |
+
+### Foundation
+
+Client and server are written from scratch **in Rust** and share one code base. [dotfs](https://github.com/progrium/dotfs) is written in Go, so we use it as a reference, not as a base.
+
+| Idea taken from dotfs | Different in our design |
+|---|---|
+| Complete file list, then a stream of changes | Saving is local first instead of waiting for the upload |
+| Checked, resumable uploads | Parts of files can be read |
+| Replacing a file only if its version matches | Files have stable IDs, not only paths |
+| Readable files on the server | Content is stored separately from names, plus a readable folder tree |
+| Separate areas per user | Shared folders, devices and old versions |
+
+A mixed solution, with dotfs as the server and a Rust client, would save some work at first. But file IDs, sharing, old versions and partial reads all change the server too, so we would maintain two languages and a heavily modified copy.
+
+### Structure
+
+| Part | Contents |
+|---|---|
+| `core` | All decisions about pending changes, conflicts and recovery. **No direct access to disk, network or clock** |
+| `protocol` | Messages shared by client and server |
+| `client` | Linux folder, local storage, transfers, status |
+| `server` | Storage, permissions, sharing, web access |
+| `simulator` | Runs `core` with a simulated disk, network and clock |
+
+Keeping `core` separate is the most important structural decision. It lets us test very many crash and network sequences quickly and repeat every failure exactly.
+
+Rust prevents many memory and concurrency errors at compile time. **It does not prevent wrong decisions about data**, such as deleting a file too early. The rules in section 2 and the simulator are there for that.
+
+### Libraries
+
+| Job | Library | Reason |
+|---|---|---|
+| Linux folder | `fuser` | Most widely used option in Rust |
+| Network | `tokio`, `axum`, `reqwest`, `rustls` | Established; ordinary HTTPS also serves browsers |
+| Database | `rusqlite` (SQLite) | Proven crash safety, with direct control over when data is written to disk |
+| Checksums | `blake3` | Fast, and suited to checking files in parts |
+| Instant copies | `reflink-copy` | Uses reflinks where the file system supports them |
+| Random tests | `proptest` | Reduces failures to small examples |
+
+**`fuser` needs caution.** Its authors state that a coding agent has written most of it since version 0.18, with at least a brief human review. Versions 0.21 to 0.23 appeared within three days, with breaking changes in the latest two. We therefore use a fixed version, update deliberately, rerun all tests each time and keep its use in one small module so it can be replaced.
+
+## 2. Rules that must always hold
+
+Code and tests are checked against these rules.
+
+1. **A local copy that isn't confirmed is never deleted automatically.** Only the user can discard it.
+2. **Only a user's delete operation deletes.** A missing file, empty cache or failed disk never does.
+3. **Every change names the version it is based on.** If the server has another version, nothing is overwritten.
+4. **The server confirms only what it has checked and durably stored.**
+5. **Others see the old version or the complete new one**, never something in between.
+6. **Repeating a request is harmless.** The same change is never applied twice.
+7. **Only the server software changes stored files.** Snapshots, backups and recovery read them.
+
+## 3. Pending changes
+
+### 3.1 What is stored locally
+
+- **File list:** all files the user may see, in a database (SQLite). It is never loaded into memory completely.
+- **Cache:** downloaded content, which can be deleted at any time.
+- **Pending area:** changed content, separate from the cache. Cleaning the cache cannot touch it.
+- **Change records:** one per changed file or folder, in the same database.
+
+A change record contains:
+
+| Field | Purpose |
+|---|---|
+| File ID | Stays the same when a file is renamed or moved |
+| Base version | The server version the change started from; empty for new files |
+| Current name and folder | Where the file should be |
+| Content, size, checksum | What should be uploaded |
+| Change ID | Lets the server recognize repeated requests |
+| State, time, last error | For the status display |
+
+**We store the desired result, not a list of every step.** Saving a file 50 times while offline leads to one upload. A new file deleted before its upload leaves nothing to do.
+
+### 3.2 States
+
+```mermaid
+stateDiagram-v2
+  [*] --> Editing: file changed
+  Editing --> Pending: closed
+  Pending --> Uploading
+  Uploading --> Pending: connection lost
+  Uploading --> Editing: changed again
+  Uploading --> Safe: confirmed
+  Uploading --> Conflict: other version on server
+  Conflict --> Safe: both versions stored
+  Uploading --> Attention: refused
+  Attention --> Pending: retry
+  Safe --> [*]
+```
+
+### 3.3 Saving
+
+1. Opening a file for writing creates a separate working copy. The cached original stays unchanged.
+2. The program reads and writes the working copy.
+3. On close, the client records the change and returns immediately, without waiting for the network.
+4. The content is written to disk **before** its record is marked as pending. A record can therefore never point to incomplete data.
+
+**When is it safe against a power cut?**
+
+| Program does | Guarantee |
+|---|---|
+| Requests durable storage (`fsync`) | Content and record are on the local disk when the call returns |
+| Only closes the file | On disk within about one second, similar to a normal local disk |
+
+"Durable" here means on the client. The status still shows the file as pending until the server confirms it.
+
+**Many programs save through a temporary file** and then rename it over the original. The client recognizes this as a new version of the original, so its history and conflict checks keep working.
+
+**Files that stay open for a long time**, such as logs, are normally uploaded on close. If the local file system supports instant copies (reflinks, e.g. Btrfs or XFS), an intermediate version can be uploaded every 10 minutes. The status shows them as "open, not uploaded".
+
+### 3.4 Working with files during an upload
+
+The upload must not contain a mix of two versions:
+
+- **With reflinks:** the upload uses an instant copy, and editing continues separately.
+- **Without them:** the first new change cancels the upload, which restarts after the file is closed.
+
+In both cases the server checks the complete content before accepting it. A mix would fail that check.
+
+Creating, renaming, moving and deleting take effect locally at once, even without a connection.
+
+### 3.5 Uploading and confirming
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant S as Server
+  C->>C: Calculate checksums
+  C->>S: Offer: changes, base versions, checksums
+  S-->>C: Parts needed
+  C->>S: Send parts (resumable)
+  C->>S: Commit: change IDs
+  S->>S: Check permission, version, full content
+  S->>S: Write content to disk
+  S->>S: Record all accepted changes in one transaction
+  S-->>C: Result for each change
+  C->>C: Move content to cache, remove records
+```
+
+- **One request can contain many changes**, so small files don't need a round trip each. Very small files are sent directly with the offer.
+- **Each change gets its own result.** One conflict doesn't block the others.
+- **If the connection breaks during upload**, it continues with the missing parts.
+- **If only the confirmation is lost**, the client repeats the commit. The server recognizes the change IDs and returns the same answer.
+- **If the server crashes**, a change is either recorded completely or not at all. Content without a record is harmless and is cleaned up later.
+- **Order:** folders before their contents, then small files before large ones. Large files still get a share of the bandwidth, so they always progress.
+
+### 3.6 Conflicts
+
+| Situation | Result |
+|---|---|
+| Two people edit a file | The server version keeps its name; the other is saved beside it as `Report (conflict, Anna's laptop, 2026-12-24).odt` |
+| One edits, one deletes | The edited file stays |
+| Both make the same change | No conflict |
+| Both create a folder with the same name | The folders are merged |
+| Two people move the same file | The first move wins; no content is affected |
+
+The conflict copy is uploaded like any other file, and both users can see it.
+
+### 3.7 Refused changes
+
+A change can be refused because access was revoked, storage is full or a name isn't allowed. The client then:
+
+- keeps the content and stops retrying permanent errors,
+- shows the file under **"Needs attention"** with the reason,
+- offers "retry", "save elsewhere" and, after confirmation, "discard".
+
+If a shared folder is no longer accessible, its pending files move to the local folder `Unsynced changes`. Removing an account never deletes them.
+
+### 3.8 After a crash
+
+The client checks its records when it starts:
+
+- **Pending changes** continue uploading automatically.
+- **Files that were open during the crash** may be incomplete. If an older version exists, it stays unchanged and the recovered content is saved beside it as `(recovered)`. New files keep their name.
+- **Content without a record** is kept and shown under "Needs attention".
+- **If the database is damaged**, the client doesn't upload or delete anything automatically. It keeps the pending area and reports the problem.
+
+### 3.9 If the server was restored from a backup
+
+The server may then have older data than the clients. Each server state has an ID that changes on every restore. When a client notices:
+
+- it stops uploading and deletes nothing,
+- it compares checksums and lists files that are newer or exist only locally,
+- the user decides whether to upload them again.
+
+### 3.10 Status
+
+One line answers the most important question: **can I put the laptop away?**
+
+| Status | Meaning |
+|---|---|
+| All safe | The server has confirmed everything |
+| 3 pending, 2.1 GB, about 35 min, oldest 12 min | Still uploading |
+| Offline, 3 pending | Waiting for a connection |
+| 1 needs attention | The user must decide |
+
+It is available as a desktop icon and a command, with details for each file. A notification appears if nothing has been uploaded for 24 hours although changes are pending.
+
+## 4. Reading and cache
+
+- **Listing:** from the local file list. The server sends changes as they happen.
+- **Reading:** in parts of 256 KiB, with some read ahead. Each part is checked on arrival. At 1 MB/s a part takes about 0.3 s; with 1 MiB it would take over a second.
+- **Changed while reading:** an open file continues with the version it started with.
+- **Editing a large file that isn't cached:** version 1 downloads it completely first. At 1 MB/s that is slow, but it is simple and rare in our use.
+- **Cache policy:** maximum size, minimum free space and "always keep here". Otherwise the files unused for longest are removed first. Rules per folder can follow later.
+- **Disk full:** the cache is emptied first. If that isn't enough, saving fails with the normal "disk full" error.
+- **Thumbnails:** the server creates them and the client provides them to the file browser. Search tools are asked to skip the folder.
+
+### Millions of files
+
+A test with 3 million generated files in 250,000 folders gave these rough values:
+
+| Measured | Result |
+|---|---|
+| Local database including checksums and index | 353 MB |
+| Reading a folder with 10,000 entries | 21 ms |
+| Reading a typical folder | Under 1 ms |
+| Compressed list without checksums | 72 MB |
+| Additional checksums | 96 MB, cannot be compressed |
+
+Real names compress differently, and file IDs add a little. For the first connection this means:
+
+1. **Folders the user opens come first**, so work can start immediately.
+2. The remaining list follows in the background, in blocks that can be resumed. At 1 MB/s this takes about 1.5 minutes.
+3. **Checksums are sent only when needed**, for example when a file is opened.
+4. Afterwards the client only asks for changes since its last known number.
+
+**A folder that isn't loaded yet is never shown as empty.** The client loads it first or, without a connection, reports an error. Otherwise programs could mistake missing knowledge for missing files.
+
+The server keeps the change log for one year. A client that was away for longer loads the list again and compares it; its pending changes stay untouched.
+
+## 5. Network
+
+- The client knows a local and an internet address and uses the faster one that responds.
+- The server proves its identity on both, and login and permissions are identical.
+- Changing networks only interrupts single requests, which are repeated on the new route.
+- **Priority:** opened files, then file list and small changes, then large uploads, then prefetching and public links.
+- Lower priorities may use unused bandwidth, but not block higher ones.
+
+## 6. Server
+
+### Storage
+
+Names and content are stored separately:
+
+```mermaid
+flowchart LR
+  space[Space] --> node[File or folder]
+  node --> version[Version]
+  version --> content[Content]
+  space --> log[Change log]
+```
+
+| Element | Contents |
+|---|---|
+| **Space** | Owner, members, permissions, storage use |
+| **File or folder** | Permanent ID, parent, name, current version |
+| **Version** | Content, size, date, device, time of upload |
+| **Content** | Unchangeable file, identified by its BLAKE3 checksum |
+| **Change log** | Numbered changes for each space |
+
+- **Everything except the content is in SQLite.** Each content is one normal file on ZFS, whatever its size.
+- **The database transaction is the only moment a change becomes valid.** The content must be safely on disk before it.
+- Renaming or moving a folder within a space changes one database row, however many files it contains.
+- Identical content is stored once. Because content never changes, editing one copy cannot affect another.
+- **The server says "I already have this" only for content the user can access.** Otherwise people could find out which files others own.
+- Content is requested through a file version, not through its checksum. Knowing a checksum gives no access.
+
+We don't split files into small shared chunks for storage. It would save little space for media, and one cleanup mistake could damage many files.
+
+### Readable folder tree
+
+The server maintains a second, read-only tree with the real names (SAFE-11). Its entries are links to the same content, so it needs little extra space.
+
+- It is only for recovery without our software. The server never reads it.
+- It may lag slightly behind and can be rebuilt completely from the database.
+- Only the administrator can access it, because it contains everyone's files.
+- Files must not be edited there, since that would damage the stored content. They are write-protected, and regular checks would reveal a change.
+
+### Checksums and partial transfers
+
+BLAKE3 calculates a file's checksum as a tree. One checksum therefore covers several needs:
+
+| Need | How the tree helps |
+|---|---|
+| Checking part of a file | About 1 KB of extra data proves that a part belongs to a 10 GB file |
+| Resuming | Parts already received are known to be correct |
+| Sending only changed parts | Comparing two trees shows which parts differ |
+
+The trees take about 0.7 GB for 3 TB and can be calculated again.
+
+**Only changed parts are transferred** in both directions if data was edited in place or appended. The server builds the new version from the old one and the new parts, then checks the complete result. If data was inserted near the beginning, everything after it is sent again. Solving that would add complexity with little benefit for media and office files.
+
+If ZFS supports block cloning for the copied parts, old and new versions also share disk space. This needs testing; without it only the disk use is higher.
+
+### Cleaning up
+
+Deleting unused content is the most dangerous job on the server. Therefore:
+
+1. A version expires only after the retention time, and never while it is the current one.
+2. Content that no version uses is marked first and deleted only after another 14 days.
+3. Immediately before deletion, the server checks again that nothing uses it.
+4. If the database was restored or reports an error, cleaning up stops until an administrator allows it.
+
+### Old versions and backup
+
+Three layers cover different problems:
+
+| Layer | Protects against | Who can delete it |
+|---|---|---|
+| Old versions kept by the server | Mistakes, conflicts, encrypted files | The server, after the retention time |
+| ZFS snapshots | Bugs in our server software | The system administrator |
+| Separate backup machine | Loss or takeover of the whole server | Only the backup machine |
+
+The server software runs without the rights to delete snapshots. The database must be backed up in a consistent state together with the files, which a common ZFS snapshot provides.
+
+### Sharing
+
+- **A space** is the unit for permissions: each user has a private one, and each shared folder becomes its own.
+- Sharing a folder turns it into a space with members who may read or edit. It stays where it is for the owner and appears under `Shared with me` for others.
+- The server checks membership for every request and only sends file lists the user may see.
+- Moving files between spaces is technically a copy followed by a delete. The delete happens only after the copy is confirmed.
+- **Single files** can be shared later as a space containing one file.
+
+### Security
+
+- Each device has its own key, which can be revoked.
+- Disabling a user also stops their devices and links.
+- Each user has a storage limit, checked before the upload starts. Old versions count towards it and are shown separately. They are never deleted early to make room, because an attacker could use that to destroy the history.
+- Mass changes, logins, sharing and deletions are logged; unusual amounts trigger an alert.
+- Public links are random, expire by default and can have a password.
+
+### Web access
+
+A simple web interface is part of the same server, so one login and one permission check cover everything. copyparty would need separate accounts, and revoking a user could leave links active (SEC-4).
+
+## 7. Testing
+
+Tests are written together with the code. They use generated data only.
+
+1. **Random operations:** many random operations run on our folder and a normal local folder. Both must end up identical.
+2. **Interruptions at every step:** client and server are stopped at each step of saving and uploading, then restarted.
+3. **Simulated power cuts:** only data confirmed as durable may be assumed to exist.
+4. **Bad connections:** 3–50 ms latency, 1 MB/s, lost packets, dropped connections, lost confirmations.
+5. **Several clients:** simultaneous edits, moves and deletes. Every version ever saved must still exist somewhere.
+6. **Cleaning up:** runs constantly during the other tests. No content still in use may ever disappear.
+7. **Size:** 3 million files, including the first connection, a folder with 10,000 files and renaming a very large folder.
+8. **Reading during writing:** other programs open files while they are being written. This caught rclone.
+
+**Checksums are calculated from what the test program wrote**, not from the client's copy. Otherwise an error in the local copy would go unnoticed.
+
+The failure tests in section 6 of the requirements are the final check.
+
+## 8. Milestones
+
+Each milestone must pass before the next one starts.
+
+| # | Result | Passed when |
+|---|---|---|
+| 0 | **Riskiest parts tried out**: `core` with the simulator, a minimal server and a simple test folder using `fuser` | Pending changes survive simulated crashes and lost confirmations; normal programs can save through the folder; a list of 3 million files stays fast, and work can start before it is loaded completely |
+| 1 | **Read-only folder** | Instant listing, partial reads, cache policy and network switching work |
+| 2 | **Pending changes** | All rules in section 2 survive the tests in section 7, for one user with several devices |
+| 3 | **Users, sharing, old versions** | Permission, revocation and restore tests pass |
+| 4 | **Web access, links, thumbnails** | Works on phones; links stop when a user is disabled |
+| 5 | **Trial** | Several weeks of daily use with **copies** of real files, without unexplained differences |
+
+Only after milestone 5 may the system hold the main copy of real data. The separate backup must be working by then.
+
+## 9. Where the Musts are covered
+
+| Requirements | Section |
+|---|---|
+| SAFE-1, SAFE-2, SAFE-4 | 2, 3.5, 7 |
+| SAFE-3 | 3.1, 3.3, 3.8 |
+| SAFE-5 | 2, 3.9 |
+| SAFE-6 | 3.6 |
+| SAFE-7, SAFE-8, SEC-5 | 6 (Old versions and backup) |
+| SAFE-12 | 3.7 |
+| FS-1, FS-2, FS-3, FS-6 | 1, 4 |
+| FS-4, FS-11 | 3.3, 3.4 |
+| FS-7 | 3.10 |
+| CACHE-1, CACHE-6, CACHE-7 | 3.1, 4 |
+| NET-1, NET-3, NET-6, NET-8 | 3.5, 4, 5 |
+| SHARE-1, SHARE-2, SHARE-4, SHARE-6, SHARE-7 | 6 (Sharing, Security) |
+| SEC-1, SEC-2, SEC-4 | 5, 6 (Security) |
+| OPS-1, OPS-2, OPS-4 | 6 (Storage), 8 |
+
+## 10. Known weaknesses
+
+- **It is a lot of work, and all of it is new.** Unlike an existing product, it has not been proven by other users. The tests and the trial have to make up for that.
+- **`fuser` changes quickly**, and a bug there could affect everything above it.
+- **A lost laptop loses its pending changes.** Software cannot prevent this.
+- **Some small edits still send a lot of data.** If data is inserted near the beginning of a large file, almost everything is uploaded again.
+- **The database is essential.** Without it, names and versions are lost. Snapshots, the backup and the readable folder tree reduce this risk.
+- **Existing programs may behave unexpectedly**, especially databases and virtual machines. They should not run directly from this folder.
+
+## 11. Decisions needed
+
+| # | Question | Suggestion |
+|---|---|---|
+| 1 | Build client and server in Rust? | Decided: yes |
+| 2 | How long should old versions be kept? | 90 days, plus snapshots |
+| – | Store content separately from names, with a readable folder tree? | Decided: yes |
+| – | Do old versions count towards the storage limit? | Decided: yes |
+| 3 | May members share a shared folder with others? | No, only the owner |
+| 4 | What happens to an owner's shared folders when the owner is disabled? | Members keep access until an administrator decides |
+| 5 | Can sharing single files wait until after version 1? | Yes |
