@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+members = ["core", "simulator"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+# The simulator runs many thousands of sequences; keep its assertions on.
+[profile.test]
+opt-level = 2

@@ -1,6 +1,6 @@
 # Design
 
-Status: draft for review. Nothing has been built or tested. Requirement IDs refer to [requirements.md](requirements.md); the choice of foundation is explained in [comparison.md](comparison.md).
+Status: draft for review. Milestone 0 has started (section 8). Requirement IDs refer to [requirements.md](requirements.md); the choice of foundation is explained in [comparison.md](comparison.md).
 
 The focus is on pending changes, because that is where data is most easily lost.
 
@@ -122,7 +122,7 @@ stateDiagram-v2
 1. Opening a file for writing creates a separate working copy. The cached original stays unchanged.
 2. The program reads and writes the working copy.
 3. On close, the client records the change and returns immediately, without waiting for the network.
-4. The content is written to disk **before** its record is marked as pending. A record can therefore never point to incomplete data.
+4. The content is safely on disk **before** its record counts as pending and before anything is sent. Until then the previous content is kept, and a restart checks the checksum and returns to it if the newer content is damaged.
 
 **When is it safe against a power cut?**
 
@@ -167,6 +167,8 @@ sequenceDiagram
 ```
 
 - **One request can contain many changes**, so small files don't need a round trip each. Very small files are sent directly with the offer.
+- **Changes that depend on each other are sent together**, and the server treats one request as a unit. This is needed for swapping two names, or for `mkdir new; mv old/* new; rmdir old; mv new old`. Whole folder trees can also be uploaded without waiting for each level.
+- **A change that was sent stays unchanged until the server answers**, even if the user continues editing. It may have been applied although the answer was lost. Later edits follow as a separate change.
 - **Each change gets its own result.** One conflict doesn't block the others.
 - **If the connection breaks during upload**, it continues with the missing parts.
 - **If only the confirmation is lost**, the client repeats the commit. The server recognizes the change IDs and returns the same answer.
@@ -182,6 +184,9 @@ sequenceDiagram
 | Both make the same change | No conflict |
 | Both create a folder with the same name | The folders are merged |
 | Two people move the same file | The first move wins; no content is affected |
+| One renames, one edits | Both apply; name and content have separate versions |
+| Two moves would put folders inside each other | The later move is not applied |
+| A folder is deleted while someone adds a file to it | The folder stays |
 
 The conflict copy is uploaded like any other file, and both users can see it.
 
@@ -256,7 +261,7 @@ Real names compress differently, and file IDs add a little. For the first connec
 
 **A folder that isn't loaded yet is never shown as empty.** The client loads it first or, without a connection, reports an error. Otherwise programs could mistake missing knowledge for missing files.
 
-The server keeps the change log for one year. A client that was away for longer loads the list again and compares it; its pending changes stay untouched.
+The server doesn't need a separate change log. Every file and folder, including deleted ones, stores the number of its last change, so the client receives everything with a higher number. This works after any time offline, and a file changed 50 times is sent once.
 
 ## 5. Network
 
@@ -277,16 +282,14 @@ flowchart LR
   space[Space] --> node[File or folder]
   node --> version[Version]
   version --> content[Content]
-  space --> log[Change log]
 ```
 
 | Element | Contents |
 |---|---|
-| **Space** | Owner, members, permissions, storage use |
-| **File or folder** | Permanent ID, parent, name, current version |
+| **Space** | Owner, members, permissions, storage use, last change number |
+| **File or folder** | Permanent ID, parent, name, current version, number of its last change, whether it is deleted |
 | **Version** | Content, size, date, device, time of upload |
 | **Content** | Unchangeable file, identified by its BLAKE3 checksum |
-| **Change log** | Numbered changes for each space |
 
 - **Everything except the content is in SQLite.** Each content is one normal file on ZFS, whatever its size.
 - **The database transaction is the only moment a change becomes valid.** The content must be safely on disk before it.
@@ -392,6 +395,10 @@ Each milestone must pass before the next one starts.
 | 3 | **Users, sharing, old versions** | Permission, revocation and restore tests pass |
 | 4 | **Web access, links, thumbnails** | Works on phones; links stop when a user is disabled |
 | 5 | **Trial** | Several weeks of daily use with **copies** of real files, without unexplained differences |
+
+**Status of milestone 0:** `core` and `simulator` exist. They cover files, folders, conflicts, refused changes, uploads and restarts. Still missing: the minimal server on a real disk, the test folder with `fuser`, reading and editing parts of files, cleaning up old content, and a server restored from a backup (3.9). `core` still keeps its lists in memory instead of SQLite.
+
+Run the simulator with `cargo test`; `SEEDS=20000 cargo test` runs more sequences and `SEED=42 cargo test <scenario>` repeats one.
 
 Only after milestone 5 may the system hold the main copy of real data. The separate backup must be working by then.
 

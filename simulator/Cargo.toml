@@ -1,0 +1,7 @@
+[package]
+name = "fileserver-simulator"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fileserver-core = { path = "../core" }

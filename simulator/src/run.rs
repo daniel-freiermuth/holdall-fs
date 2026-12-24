@@ -1,0 +1,548 @@
+use crate::Rng;
+use crate::disk::{Crash, SimDisk};
+use fileserver_core::client::{Client, ClientState, Error, View};
+use fileserver_core::protocol::*;
+use fileserver_core::server::{Limits, Server, ServerState};
+use std::collections::{BTreeMap, BTreeSet};
+
+const PART: u64 = 5;
+const LIMITS: Limits = Limits { part_size: PART, feed_nodes: 3 };
+const NAMES: [&str; 5] = ["a", "b", "c.txt", "d.txt", "tmp"];
+/// Content that several users may create independently.
+const COMMON: &[u8] = b"same everywhere";
+
+#[derive(Debug, Clone, Copy)]
+pub struct Config {
+    pub clients: usize,
+    pub steps: usize,
+    pub power_cuts: bool,
+    /// Mostly edits of the same few files instead of all operations.
+    pub edits_only: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Stats {
+    pub operations: usize,
+    pub process_crashes: usize,
+    pub power_cuts: usize,
+    pub server_crashes: usize,
+    pub lost_messages: usize,
+    pub repeated_messages: usize,
+    pub damaged_parts: usize,
+    pub refusals: usize,
+    pub conflict_copies: usize,
+    pub merges: usize,
+    pub deletes_undone: usize,
+}
+
+impl std::ops::AddAssign for Stats {
+    fn add_assign(&mut self, o: Self) {
+        self.operations += o.operations;
+        self.process_crashes += o.process_crashes;
+        self.power_cuts += o.power_cuts;
+        self.server_crashes += o.server_crashes;
+        self.lost_messages += o.lost_messages;
+        self.repeated_messages += o.repeated_messages;
+        self.damaged_parts += o.damaged_parts;
+        self.refusals += o.refusals;
+        self.conflict_copies += o.conflict_copies;
+        self.merges += o.merges;
+        self.deletes_undone += o.deletes_undone;
+    }
+}
+
+type Tree = BTreeMap<String, Option<Hash>>;
+
+/// What one operation meant for saved content: `saved` must be kept from now
+/// on, `replaced` was seen and given up by the user.
+#[derive(Debug, Clone, Default)]
+struct Effect {
+    saved: Option<Hash>,
+    replaced: Option<Hash>,
+    /// The file that held `replaced`.
+    node: Option<NodeId>,
+}
+
+struct Machine {
+    disk: SimDisk<ClientState>,
+    client: Client,
+    /// Effects a power cut may still undo.
+    recent: Vec<Effect>,
+    has_access: bool,
+}
+
+enum Message {
+    ToServer(usize, Request),
+    ToClient(usize, Response),
+}
+
+struct World {
+    rng: Rng,
+    config: Config,
+    /// Messages delivered per network step; varies between runs.
+    network_speed: usize,
+    machines: Vec<Machine>,
+    server_disk: SimDisk<ServerState>,
+    server: Server,
+    network: Vec<Message>,
+    next_token: u64,
+    /// Everything ever saved, computed from what the user wrote.
+    written: BTreeSet<Hash>,
+    /// Saved content and how often a user gave it up.
+    saved: BTreeMap<Hash, usize>,
+    /// With one client, the exact expected tree.
+    expected: Option<Tree>,
+    stats: Stats,
+}
+
+pub fn run(seed: u64, config: Config) -> Stats {
+    let mut server_disk = SimDisk::default();
+    let server = Server::start(&mut server_disk, LIMITS).expect("no crash armed");
+    let machines = (0..config.clients)
+        .map(|i| {
+            let mut disk = SimDisk::default();
+            let (client, _) = Client::start(&mut disk, i as u32 + 1, PART).expect("no crash armed");
+            Machine { disk, client, recent: Vec::new(), has_access: true }
+        })
+        .collect();
+    let mut rng = Rng::new(seed);
+    let mut world = World {
+        network_speed: [1, 3, 12][rng.below(3)],
+        rng,
+        config,
+        machines,
+        server_disk,
+        server,
+        network: Vec::new(),
+        next_token: 0,
+        written: BTreeSet::from([Hash::of(COMMON)]),
+        saved: BTreeMap::new(),
+        expected: (config.clients == 1 && !config.power_cuts).then(Tree::new),
+        stats: Stats::default(),
+    };
+    for _ in 0..config.steps {
+        world.step();
+    }
+    world.settle();
+    world.check();
+    world.stats
+}
+
+fn tree(client: &Client) -> Tree {
+    fn walk(client: &Client, folder: NodeId, path: &str, out: &mut Tree) {
+        for v in client.children(folder) {
+            let path = format!("{path}/{}", v.name);
+            assert!(out.insert(path.clone(), v.content).is_none(), "two entries named {path}");
+            if v.kind == Kind::Folder {
+                walk(client, v.id, &path, out);
+            }
+        }
+    }
+    let mut out = Tree::new();
+    walk(client, ROOT, "", &mut out);
+    out
+}
+
+impl World {
+    fn step(&mut self) {
+        let i = self.rng.below(self.machines.len());
+        match self.rng.below(100) {
+            0..30 => self.operate(i),
+            30..50 => self.poll(i),
+            50..86 => {
+                for _ in 0..self.network_speed {
+                    self.deliver();
+                }
+            }
+            86..88 => {
+                let m = &mut self.machines[i];
+                if m.client.retry(&mut m.disk).is_err() {
+                    self.crash_client(i, None);
+                }
+            }
+            88..91 => {
+                let m = &mut self.machines[i];
+                if m.client.flush(&mut m.disk).is_err() {
+                    self.crash_client(i, None);
+                } else {
+                    m.recent.clear();
+                }
+            }
+            91..94 => {
+                let n = self.rng.below(25);
+                self.machines[i].disk.arm(n);
+            }
+            94..95 => self.crash_client(i, None),
+            95..97 => {
+                let n = self.rng.below(12);
+                self.server_disk.arm(n);
+            }
+            97..98 => self.crash_server(),
+            // Access comes back faster than it goes, or little would happen.
+            98 => self.machines[i].has_access = false,
+            _ => self.machines.iter_mut().for_each(|m| m.has_access = true),
+        }
+    }
+
+    // ---- Users ----
+
+    fn token(&mut self) -> Vec<u8> {
+        if self.rng.percent(8) {
+            return COMMON.to_vec();
+        }
+        self.next_token += 1;
+        let padding = self.rng.below(14);
+        let bytes = format!("{}:{}", self.next_token, "x".repeat(padding)).into_bytes();
+        self.written.insert(Hash::of(&bytes));
+        bytes
+    }
+
+    fn any_node(&mut self, i: usize) -> Option<View> {
+        let mut all = Vec::new();
+        let mut folders = vec![ROOT];
+        while let Some(folder) = folders.pop() {
+            for v in self.machines[i].client.children(folder) {
+                if v.kind == Kind::Folder {
+                    folders.push(v.id);
+                }
+                all.push(v);
+            }
+        }
+        self.rng.pick(&all).cloned()
+    }
+
+    fn any_folder(&mut self, i: usize) -> NodeId {
+        match self.any_node(i) {
+            Some(v) if v.kind == Kind::Folder => v.id,
+            Some(v) if self.rng.percent(60) => v.parent,
+            _ => ROOT,
+        }
+    }
+
+    fn operate(&mut self, i: usize) {
+        self.stats.operations += 1;
+        let before = self.expected.is_some().then(|| tree(&self.machines[i].client));
+        let mut effect = Effect::default();
+        let names = if self.config.edits_only { &NAMES[2..4] } else { &NAMES[..] };
+        let name = names[self.rng.below(names.len())];
+        let kind = if self.config.edits_only { [2, 2, 2, 2, 7, 9][self.rng.below(6)] } else { self.rng.below(10) };
+        let result = match kind {
+            0..2 => {
+                let folder = self.any_folder(i);
+                let m = &mut self.machines[i];
+                m.client.create_folder(&mut m.disk, folder, name).map(|_| ())
+            }
+            2..7 => {
+                let folder = self.any_folder(i);
+                let bytes = self.token();
+                effect.saved = Some(Hash::of(&bytes));
+                match self.machines[i].client.lookup(folder, name) {
+                    None => {
+                        let m = &mut self.machines[i];
+                        m.client.create_file(&mut m.disk, folder, name, &bytes).map(|_| ())
+                    }
+                    Some(v) if v.kind == Kind::Folder => Err(Error::Exists),
+                    Some(v) => {
+                        effect.replaced = v.content;
+                        effect.node = Some(v.id);
+                        let handle = self.machines[i].client.open(v.id).expect("just seen");
+                        // The world moves on while the program has the file open.
+                        for _ in 0..self.rng.below(4) {
+                            self.deliver_to_open(i);
+                        }
+                        let m = &mut self.machines[i];
+                        m.client.close(&mut m.disk, handle, &bytes)
+                    }
+                }
+            }
+            7..9 => match self.any_node(i) {
+                None => Ok(()),
+                Some(v) => {
+                    let folder = self.any_folder(i);
+                    let target = self.machines[i].client.lookup(folder, name).filter(|t| t.id != v.id);
+                    effect.node = target.as_ref().map(|t| t.id);
+                    effect.replaced = target.and_then(|t| t.content);
+                    let m = &mut self.machines[i];
+                    m.client.rename(&mut m.disk, v.id, folder, name)
+                }
+            },
+            _ => match self.any_node(i) {
+                None => Ok(()),
+                Some(v) => {
+                    effect.replaced = v.content;
+                    effect.node = Some(v.id);
+                    let m = &mut self.machines[i];
+                    m.client.remove(&mut m.disk, v.id)
+                }
+            },
+        };
+        match result {
+            Ok(()) => {
+                self.happened(&effect);
+                self.machines[i].recent.push(effect);
+                if self.expected.is_some() {
+                    self.expected = Some(tree(&self.machines[i].client));
+                }
+            }
+            Err(Error::Stopped) => {
+                self.happened(&effect);
+                self.crash_client(i, Some(effect));
+                if let Some(expected) = &self.expected {
+                    // Interrupted: either nothing or everything happened. The
+                    // caller cannot know which, so only "nothing" or a
+                    // difference made by this one operation is allowed.
+                    let now = tree(&self.machines[i].client);
+                    let before = before.expect("taken with expected");
+                    let changed = now.iter().filter(|e| before.get(e.0) != Some(e.1)).count();
+                    assert!(
+                        now == *expected || changed <= 1 || now.len() == before.len(),
+                        "crash did more than one operation"
+                    );
+                    self.expected = Some(now);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn happened(&mut self, effect: &Effect) {
+        let common = Hash::of(COMMON);
+        if let Some(h) = effect.saved.filter(|h| *h != common) {
+            self.saved.entry(h).or_insert(0);
+        }
+        if let Some(h) = effect.replaced.filter(|h| *h != common) {
+            *self.saved.entry(h).or_insert(0) += 1;
+        }
+    }
+
+    // ---- Failures ----
+
+    fn crash_client(&mut self, i: usize, interrupted: Option<Effect>) {
+        let crash = if self.config.power_cuts && self.rng.percent(50) { Crash::Power } else { Crash::Process };
+        match crash {
+            Crash::Process => self.stats.process_crashes += 1,
+            Crash::Power => self.stats.power_cuts += 1,
+        }
+        let m = &mut self.machines[i];
+        m.disk.crash(crash, &mut self.rng);
+        let (client, _) = Client::start(&mut m.disk, i as u32 + 1, PART).expect("no crash armed");
+        m.client = client;
+        for hash in m.client.unconfirmed() {
+            let intact = m.disk.peek(hash).is_some_and(|b| Hash::of(b) == hash);
+            assert!(intact, "pending content {hash:?} is damaged after a restart");
+        }
+
+        // Which of the unconfirmed operations are still there?
+        // Pending files count even while their folder is only half received.
+        let files = visible_files(&m.client);
+        let mut visible: BTreeSet<Hash> = files.iter().map(|(_, h)| *h).collect();
+        visible.extend(m.client.unconfirmed());
+        let mut uncertain: Vec<Effect> = if crash == Crash::Power { std::mem::take(&mut m.recent) } else { Vec::new() };
+        uncertain.extend(interrupted);
+        let mut survived_later: BTreeSet<Hash> = BTreeSet::new();
+        for effect in uncertain.iter().rev() {
+            let survived = match (effect.saved, effect.replaced) {
+                (Some(s), _) => visible.contains(&s) || survived_later.contains(&s),
+                (None, Some(r)) => !effect.node.is_some_and(|n| files.contains(&(n, r))),
+                (None, None) => true,
+            };
+            if survived {
+                survived_later.extend(effect.replaced);
+                continue;
+            }
+            if let Some(s) = effect.saved {
+                self.saved.remove(&s);
+            }
+            if let Some(count) = effect.replaced.and_then(|r| self.saved.get_mut(&r)) {
+                *count -= 1;
+            }
+        }
+    }
+
+    fn crash_server(&mut self) {
+        self.stats.server_crashes += 1;
+        let crash = if self.config.power_cuts && self.rng.percent(50) { Crash::Power } else { Crash::Process };
+        self.server_disk.crash(crash, &mut self.rng);
+        self.server = Server::start(&mut self.server_disk, LIMITS).expect("no crash armed");
+    }
+
+    // ---- Network ----
+
+    fn poll(&mut self, i: usize) {
+        let m = &mut self.machines[i];
+        match m.client.poll(&mut m.disk) {
+            Err(_) => self.crash_client(i, None),
+            Ok(requests) => {
+                assert!(m.client.is_durable(), "sent something that is not durable");
+                m.recent.clear();
+                self.network.extend(requests.into_iter().map(|r| Message::ToServer(i, r)));
+            }
+        }
+    }
+
+    fn deliver(&mut self) {
+        if self.network.is_empty() {
+            return;
+        }
+        let at = self.rng.below(self.network.len());
+        let mut message = self.network.swap_remove(at);
+        if self.rng.percent(15) {
+            self.stats.lost_messages += 1;
+            return;
+        }
+        if self.rng.percent(10) {
+            self.stats.repeated_messages += 1;
+            self.network.push(match &message {
+                Message::ToServer(i, r) => Message::ToServer(*i, r.clone()),
+                Message::ToClient(i, r) => Message::ToClient(*i, r.clone()),
+            });
+        }
+        if let Message::ToServer(_, Request::Part { bytes, .. }) = &mut message
+            && self.rng.percent(3)
+            && let Some(byte) = bytes.first_mut()
+        {
+            *byte ^= 1;
+            self.stats.damaged_parts += 1;
+        }
+        self.receive(message);
+    }
+
+    /// Like `deliver`, but never stops machine `i`, whose user is mid-edit.
+    fn deliver_to_open(&mut self, i: usize) {
+        let Some(at) = self.network.iter().position(|m| matches!(m, Message::ToClient(to, _) if *to == i)) else {
+            return;
+        };
+        let Message::ToClient(_, response) = self.network.swap_remove(at) else { unreachable!() };
+        let m = &mut self.machines[i];
+        m.disk.disarm();
+        m.client.handle(&mut m.disk, response).expect("no crash armed");
+    }
+
+    fn receive(&mut self, message: Message) {
+        match message {
+            Message::ToServer(i, request) => {
+                let access = self.machines[i].has_access;
+                let deletes: Vec<ChangeId> = match &request {
+                    Request::Commit { changes } => {
+                        changes.iter().filter(|c| matches!(c.action, Action::Delete { .. })).map(|c| c.id).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                match self.server.handle(&mut self.server_disk, access, i as u32 + 1, request) {
+                    Err(_) => self.crash_server(),
+                    Ok(None) => {}
+                    Ok(Some(response)) => {
+                        if let Response::Results(results) = &response {
+                            for (id, outcome) in results {
+                                match outcome {
+                                    Outcome::Done(n) if deletes.contains(id) && !n.deleted => {
+                                        self.stats.deletes_undone += 1
+                                    }
+                                    Outcome::Refused(Refusal::UnknownNode) => {
+                                        panic!("server was asked for an unknown node")
+                                    }
+                                    Outcome::Refused(_) => self.stats.refusals += 1,
+                                    Outcome::Conflict { .. } => self.stats.conflict_copies += 1,
+                                    Outcome::Merged(_) => self.stats.merges += 1,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        self.network.push(Message::ToClient(i, response));
+                    }
+                }
+            }
+            Message::ToClient(i, response) => {
+                let m = &mut self.machines[i];
+                if m.client.handle(&mut m.disk, response).is_err() {
+                    self.crash_client(i, None);
+                }
+            }
+        }
+    }
+
+    // ---- The end ----
+
+    /// Everything works again; all changes must now reach everyone.
+    fn settle(&mut self) {
+        self.server_disk.disarm();
+        for m in &mut self.machines {
+            m.disk.disarm();
+            m.has_access = true;
+        }
+        for _ in 0..2_000 {
+            while !self.network.is_empty() {
+                let message = self.network.remove(0);
+                self.receive(message);
+            }
+            let seq = self.server.state().seq;
+            for m in &mut self.machines {
+                m.client.retry(&mut m.disk).expect("no crash armed");
+            }
+            if self.machines.iter().all(|m| m.client.state().records.is_empty() && m.client.state().cursor == seq) {
+                return;
+            }
+            for i in 0..self.machines.len() {
+                self.poll(i);
+            }
+        }
+        let stuck: Vec<_> = self.machines.iter().map(|m| &m.client.state().records).collect();
+        panic!("changes never finished: {stuck:#?}");
+    }
+
+    fn check(&mut self) {
+        let state = self.server.state();
+        let live: Vec<&Node> = state.nodes.values().filter(|n| !n.deleted && n.id != ROOT).collect();
+
+        for (_, _, hash) in &state.versions {
+            let bytes = self.server_disk.peek(*hash).expect("a version has lost its content");
+            assert_eq!(Hash::of(bytes), *hash, "stored content is damaged");
+        }
+        for n in &live {
+            assert!(!state.nodes[&n.parent].deleted, "{n:?} lies in a deleted folder");
+            let (mut at, mut depth) = (n.id, 0);
+            while at != ROOT {
+                at = state.nodes[&at].parent;
+                depth += 1;
+                assert!(depth <= state.nodes.len(), "{n:?} lies in a loop");
+            }
+            if let Some(content) = n.content {
+                assert!(self.written.contains(&content), "nobody wrote the content of {n:?}");
+            }
+        }
+
+        let mut count: BTreeMap<Hash, usize> = BTreeMap::new();
+        live.iter().filter_map(|n| n.content).for_each(|h| *count.entry(h).or_insert(0) += 1);
+        for (hash, given_up) in &self.saved {
+            let copies = count.get(hash).copied().unwrap_or(0);
+            assert!(copies > 0 || *given_up > 0, "saved content {hash:?} is lost");
+            assert!(copies <= 1, "saved content {hash:?} exists {copies} times");
+        }
+
+        let trees: Vec<Tree> = self.machines.iter().map(|m| tree(&m.client)).collect();
+        for t in &trees {
+            assert_eq!(*t, trees[0], "clients disagree");
+            assert_eq!(t.len(), live.len(), "client and server disagree");
+        }
+        if let Some(expected) = &self.expected {
+            assert_eq!(*expected, trees[0], "result differs from what the user did");
+        }
+        for m in &self.machines {
+            assert!(m.client.state().trash.is_empty() || !m.client.is_durable(), "content is never cleaned up");
+        }
+    }
+}
+
+fn visible_files(client: &Client) -> BTreeSet<(NodeId, Hash)> {
+    let mut found = BTreeSet::new();
+    let mut folders = vec![ROOT];
+    while let Some(folder) = folders.pop() {
+        for v in client.children(folder) {
+            found.extend(v.content.map(|c| (v.id, c)));
+            if v.kind == Kind::Folder {
+                folders.push(v.id);
+            }
+        }
+    }
+    found
+}
