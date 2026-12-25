@@ -262,11 +262,11 @@ A test with 3 million generated files in 250,000 folders gave these rough values
 | Compressed list without checksums | 72 MB |
 | Additional checksums | 96 MB, cannot be compressed |
 
-Real names compress differently, and file IDs add a little. For the first connection this means:
+For the first connection this means:
 
 1. **Folders the user opens come first**, so work can start immediately.
-2. The remaining list follows in the background, in blocks that can be resumed. At 1 MB/s this takes about 1.5 minutes.
-3. **Checksums are sent only when needed**, for example when a file is opened.
+2. The remaining list follows in the background, in blocks that can be resumed.
+3. **Blocks are sorted by column and compressed with zstd:** first all IDs, then all names, and so on, each as the difference to the one before. With real file names this needs 37 bytes per file instead of 81, of which 32 are the checksum. **Checksums are therefore sent along.** Leaving them out would save about a minute once, but every file without one would need special treatment in the conflict rules.
 4. Afterwards the client only asks for changes since its last known number.
 
 **A folder that isn't loaded yet is never shown as empty.** The client loads it first or, without a connection, reports an error. Otherwise programs could mistake missing knowledge for missing files. The same applies to a single name: until the folder is loaded, the client doesn't claim that a name is free.
@@ -431,20 +431,20 @@ A 10-minute video of 292 MB, over a simulated connection with 1 MB/s and 50 ms d
 
 Without a limit, a 1 GB file is read for the first time in 2 s.
 
-With 3 million files in 250,000 folders:
+With 3 million files in 250,000 folders, the complete list arrives within 165 s over a simulated connection with 1 MB/s and 50 ms delay (128 MB). Without a limit:
 
 | Measured | Result |
 |---|---|
 | First start until the folder can be used | 0.2 s |
 | Opening a folder with 10,000 files that isn't loaded yet | 0.1 s |
-| Complete list | 19 s |
+| Complete list | 23 s |
 | Folder with 10,000 files, once loaded | 17 ms |
 | Typical folder, once loaded | under 1 ms |
 | Starting again | 21 ms |
 | Memory of client and server | 60 MB and 48 MB |
-| Database of client and server | 472 MB and 788 MB |
+| Database of client and server | 498 MB and 814 MB |
 
-**Tests:** `cargo test` runs the simulator and real processes with a real folder, which are killed at random. `SEEDS=20000 cargo test -p fileserver-simulator` runs more simulated sequences, `SEEDS=25 cargo test -p fileserver-client` more real ones, and `SEED=42` repeats one. The folder tests need `unshare`, but no special rights. The measurement with 3 million files needs 2 GB of free space:
+**Tests:** `cargo test` runs the simulator and real processes with a real folder, which are killed at random. `SEEDS=20000 cargo test -p fileserver-simulator` runs more simulated sequences, `SEEDS=25 cargo test -p fileserver-client` more real ones, and `SEED=42` repeats one. The folder tests need `unshare`, but no special rights. The measurements with 3 million files need 2 GB of free space:
 
 ```sh
 cargo test --release -p fileserver-client --test folder millions -- --ignored --nocapture

@@ -23,6 +23,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// Higher levels take longer and save almost nothing here.
+const COMPRESSION: i32 = 3;
 const MAX_REQUEST: usize = 32 * 1024 * 1024;
 
 struct App {
@@ -59,7 +61,8 @@ impl App {
                 }
             }
         };
-        postcard::to_stdvec(&reply).map_err(|e| broken(io::Error::other(e)))
+        let bytes = postcard::to_stdvec(&reply).map_err(|e| broken(io::Error::other(e)))?;
+        zstd::bulk::compress(&bytes, COMPRESSION).map_err(broken)
     }
 
     fn read(&self, body: &[u8]) -> Answer<Vec<u8>> {

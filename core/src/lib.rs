@@ -4,6 +4,7 @@
 //! the traits in [`disk`], and the network is plain [`protocol`] values.
 
 pub mod client;
+mod columns;
 pub mod disk;
 pub mod parts;
 pub mod places;

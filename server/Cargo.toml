@@ -12,3 +12,7 @@ clap = { workspace = true }
 getrandom = { workspace = true }
 postcard = { workspace = true }
 tokio = { workspace = true }
+zstd = { workspace = true }
+
+[dev-dependencies]
+fileserver-simulator = { path = "../simulator" }

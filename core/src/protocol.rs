@@ -5,7 +5,7 @@ use std::fmt;
 
 /// Client and server only talk if this is the same on both sides. Increase it
 /// with every change to the messages; `server/tests/protocol.rs` notices them.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 /// The HTTP header that carries it, in every request and every answer.
 pub const PROTOCOL_HEADER: &str = "fileserver-protocol";
 
@@ -191,6 +191,7 @@ pub enum Response {
         upto: Seq,
         /// There is nothing after `upto`.
         complete: bool,
+        #[serde(with = "crate::columns")]
         nodes: Vec<Node>,
     },
     /// The first answer also contains the folder itself.
@@ -199,6 +200,7 @@ pub enum Response {
         after: String,
         /// There are no names after those in `nodes`.
         complete: bool,
+        #[serde(with = "crate::columns")]
         nodes: Vec<Node>,
     },
     /// Offsets of missing parts, possibly not all of them; empty means the
@@ -226,6 +228,7 @@ pub struct Envelope {
     pub requests: Vec<Request>,
 }
 
+/// Compressed with zstd on its way.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Reply {
     Ok {

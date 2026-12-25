@@ -83,7 +83,7 @@ fn every_change_to_the_messages_has_a_new_version() {
     let now = (PROTOCOL, blake3::hash(&all).to_hex().to_string());
     assert_eq!(
         (now.0, now.1.as_str()),
-        (1, "aa46e06ae30c416430e222791a01f561092ce5b2a1ed0d43633f276ed90867f5"),
+        (2, "5f12ef3c0205bb2134149218d2b1da33d5f6bbbddec58db40a8582a1662b898b"),
         "the messages have changed: increase PROTOCOL, then put both values here"
     );
 }

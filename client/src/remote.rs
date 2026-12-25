@@ -1,8 +1,11 @@
 use fileserver_core::protocol::{Envelope, PROTOCOL, PROTOCOL_HEADER, Part, ReadRequest, Reply};
 use reqwest::StatusCode;
 use reqwest::blocking::Client;
-use std::io;
+use std::io::{self, Read};
 use std::time::Duration;
+
+/// Uncompressed. Real ones have a few MB.
+const MAX_REPLY: u64 = 256 * 1024 * 1024;
 
 /// The server, as reached over HTTP.
 pub struct Remote {
@@ -52,7 +55,11 @@ impl Remote {
 
     pub fn exchange(&self, envelope: &Envelope) -> Result<Reply, String> {
         let body = postcard::to_stdvec(envelope).map_err(|e| e.to_string())?;
-        postcard::from_bytes(&self.post("exchange", body)?).map_err(|e| e.to_string())
+        let answer = self.post("exchange", body)?;
+        let mut bytes = Vec::new();
+        let reader = zstd::Decoder::with_buffer(&answer[..]).map_err(|e| e.to_string())?;
+        reader.take(MAX_REPLY).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        postcard::from_bytes(&bytes).map_err(|e| e.to_string())
     }
 
     /// The part still has to be checked.

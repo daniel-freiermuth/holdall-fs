@@ -10,12 +10,13 @@ use fileserver_storage::Db;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -472,12 +473,15 @@ fn seed_server(world: &mut World, folders: u32, files: u32) {
     let mut seq = 0;
     let mut writes = Vec::new();
     let mut number = 0;
+    let mut rng = Rng::new(0);
     let mut add = |db: &mut Db<ServerWrite>, last: bool, parent, name, content: Option<Content>| {
         seq += 1;
         number += 1;
         let id = NodeId { device: 0, number };
         let kind = if content.is_some() { Kind::File } else { Kind::Folder };
-        let attributes = Attributes { modified: 1, executable: false };
+        // Real dates and names compress less than regular ones.
+        let modified = 1_700_000_000_000_000_000 + (rng.next_u64() >> 8) as i64;
+        let attributes = Attributes { modified, executable: false };
         let versions = (seq, seq);
         writes.push(ServerWrite::Node(Node {
             id,
@@ -555,6 +559,86 @@ fn folders_open_before_the_list_is_complete() {
     assert_eq!(fs::read_dir(&unknown).unwrap().count(), 100);
     assert_eq!(fs::read_dir(&last).unwrap().count(), 101);
     assert_eq!(fs::read_dir(&one).unwrap().count(), 3_001);
+}
+
+/// Forwards connections to the server like an internet connection: answers
+/// share `rate` bytes per second, and everything takes half of `delay` each
+/// way. Counts the bytes of the answers.
+fn slow_proxy(port: u16, rate: u64, delay: Duration) -> Arc<AtomicU64> {
+    type Chunk = (Instant, Vec<u8>);
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let total = Arc::new(AtomicU64::new(0));
+    let counted = total.clone();
+    // When everything sent so far has left the server.
+    let line = Arc::new(Mutex::new(Instant::now()));
+    let forward =
+        move |mut from: TcpStream, mut to: TcpStream, limit: Option<(Arc<Mutex<Instant>>, Arc<AtomicU64>)>| {
+            let (sender, receiver) = sync_channel::<Chunk>(8);
+            std::thread::spawn(move || {
+                let mut buffer = [0; 16 * 1024];
+                while let Ok(n @ 1..) = from.read(&mut buffer) {
+                    let mut sent = Instant::now();
+                    if let Some((line, total)) = &limit {
+                        let mut line = line.lock().unwrap();
+                        *line = (*line).max(sent) + Duration::from_secs_f64(n as f64 / rate as f64);
+                        sent = *line;
+                        total.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    if sender.send((sent + delay / 2, buffer[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+            });
+            std::thread::spawn(move || {
+                for (at, bytes) in receiver {
+                    sleep(at.saturating_duration_since(Instant::now()));
+                    if to.write_all(&bytes).is_err() {
+                        break;
+                    }
+                }
+                let _ = to.shutdown(Shutdown::Write);
+            });
+        };
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let client = client.unwrap();
+            let server = TcpStream::connect("127.0.0.1:7070").unwrap();
+            for stream in [&client, &server] {
+                stream.set_nodelay(true).unwrap();
+            }
+            forward(client.try_clone().unwrap(), server.try_clone().unwrap(), None);
+            forward(server, client, Some((line.clone(), counted.clone())));
+        }
+    });
+    total
+}
+
+/// Measures the first list over a connection with 1 MB/s and 50 ms.
+#[test]
+#[ignore]
+fn millions_of_files_over_the_internet() {
+    if !isolated("millions_of_files_over_the_internet") {
+        return;
+    }
+    let mut world = World::new("internet");
+    seed_server(&mut world, 250_000, 12);
+    let bytes = slow_proxy(7171, 1_000_000, Duration::from_millis(50));
+    world.port = 7171;
+    let started = Instant::now();
+    let one = world.start("one");
+    println!("folder is there after {:.1} s", started.elapsed().as_secs_f64());
+    for folder in ["000000", "249999", "200000", "150000", "100001"] {
+        let opened = Instant::now();
+        let count = fs::read_dir(one.join(format!("Folder {folder}"))).unwrap().count();
+        println!("folder {folder} with {count} files opened in {:.2} s", opened.elapsed().as_secs_f64());
+        sleep(Duration::from_secs(3));
+    }
+    while world.status("one") != "Connected\nAll safe\n" {
+        assert!(started.elapsed() < Duration::from_secs(900), "{}", world.status("one"));
+        sleep(Duration::from_millis(100));
+    }
+    let seconds = started.elapsed().as_secs_f64();
+    println!("complete list after {seconds:.0} s, {} MB", bytes.load(Ordering::Relaxed) / 1_000_000);
 }
 
 /// Measures instead of testing. `cargo test --release -p fileserver-client
