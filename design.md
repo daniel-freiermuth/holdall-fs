@@ -214,7 +214,7 @@ The client checks its records when it starts:
 
 ### 3.9 If the server was restored from a backup
 
-The server may then have older data than the clients. Both sides compare their numbers with every message and stop if they don't fit. This also covers a client whose data folder was deleted or restored: its numbers would start again, and the server would mistake new changes for old ones. Such a client needs a new device token.
+The server may then have older data than the clients. Comparing the number of the last change is not enough: other clients soon get a restored server past it. Each start of the server therefore gets a random ID, and clients remember the last change they heard of together with the start that made it. The server knows both, or it is older. Clients that have lost nothing go on normally, the others stop. Numbers also cover a client whose data folder was deleted or restored: its numbers would start again, and the server would mistake new changes for old ones. Such a client needs a new device token.
 
 When a client notices that the server is older (only the first step exists so far):
 
@@ -292,7 +292,7 @@ Our own messages, sent over HTTP/1.1 as `POST`. HTTP only transports them; it ne
 | `/exchange` | Everything about lists and changes. Many requests at once, answers compressed with zstd |
 | `/read` | One part of a file (256 KiB) with the hashes that prove it. Separate, so that reading doesn't wait for lists |
 
-Every request carries the protocol number and the device's token. An exchange also names both databases and the client's position, so that a reset or restored side is noticed.
+Every request carries the protocol number and the device's token. An exchange also names both databases and the last change the client has heard of, so that a reset or restored side is noticed (section 3.9).
 
 | Request in an exchange | Answer |
 |---|---|

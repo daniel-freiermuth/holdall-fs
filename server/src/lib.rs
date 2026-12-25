@@ -149,7 +149,9 @@ async fn check_protocol(request: Request, next: Next) -> Response {
 pub async fn serve(folder: &Path, listener: tokio::net::TcpListener) -> io::Result<()> {
     let mut disk = Disk::open(folder)?;
     let id = disk.identity()?;
-    let server = Server::start(disk, Limits::default());
+    let mut run_id = Id::default();
+    getrandom::fill(&mut run_id).map_err(io::Error::other)?;
+    let server = Server::start(disk, Limits::default(), run_id);
     let server = server.map_err(|_| io::Error::other("the database can't be read"))?;
     let app = Arc::new(App { folder: folder.to_owned(), id, core: Mutex::new(server) });
     let router = Router::new()
@@ -172,7 +174,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         let mut disk = Disk::open(&folder).unwrap();
         let id = disk.identity().unwrap();
-        let core = Mutex::new(Server::start(disk, Limits::default()).unwrap());
+        let core = Mutex::new(Server::start(disk, Limits::default(), [1; 16]).unwrap());
         let app = App { folder: folder.clone(), id, core };
         let crash = catch_unwind(AssertUnwindSafe(|| {
             let _server = app.core();

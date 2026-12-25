@@ -8,6 +8,7 @@ use fileserver_simulator::{ServerTables, SimDisk};
 const PART: u64 = 5;
 const SERVER: Id = [9; 16];
 const CLIENT: Id = [1; 16];
+const RUN: Id = [5; 16];
 const ATTRIBUTES: Attributes = Attributes { modified: 5, executable: true };
 
 struct World {
@@ -18,7 +19,7 @@ struct World {
 impl World {
     fn new() -> Self {
         let limits = Limits { part_size: PART, feed_nodes: 3 };
-        Self { server: Server::start(SimDisk::default(), limits).unwrap(), changes: 0 }
+        Self { server: Server::start(SimDisk::default(), limits, RUN).unwrap(), changes: 0 }
     }
 
     fn handle(&mut self, request: Request) -> Option<Response> {
@@ -111,9 +112,9 @@ fn only_fitting_parts_of_an_upload_count() {
 
     let even = Content::of(b"0123456789");
     world.part(even, 10, b"");
-    assert!(!world.server.is_receiving(even), "there is nothing after the end");
+    assert!(!world.server.is_receiving(1, even), "there is nothing after the end");
     world.part(even, 5, b"56789");
-    assert!(world.server.is_receiving(even));
+    assert!(world.server.is_receiving(1, even));
 
     let empty = Content::of(b"");
     assert_eq!(world.missing(empty), [0]);
@@ -137,7 +138,7 @@ fn uploads_are_refused_without_access_or_above_the_limit() {
     world.part(too_large, 0, b"01234");
     world.part(largest, 0, b"01234");
     assert_eq!(world.missing(largest)[0], PART);
-    assert!(!world.server.is_receiving(too_large), "stored a part of something that is refused");
+    assert!(!world.server.is_receiving(1, too_large), "stored a part of something that is refused");
 }
 
 #[test]
@@ -145,8 +146,9 @@ fn sides_that_do_not_fit_together_stop() {
     let mut world = World::new();
     world.file(1, ROOT, "a", "a");
     let seq = world.server.state().seq;
-    let mut ask = |server, installation, cursor, next_change| {
-        let envelope = Envelope { installation, server, cursor, next_change, requests: Vec::new() };
+    let mut ask = |server, installation, seq, next_change| {
+        let reached = Some(Position { run: 1, run_id: RUN, seq });
+        let envelope = Envelope { installation, server, reached, next_change, requests: Vec::new() };
         match world.server.exchange(SERVER, true, 1, envelope).unwrap() {
             Reply::Ok { server, .. } => {
                 assert_eq!(server, SERVER);
@@ -256,4 +258,58 @@ fn only_the_same_things_are_merged() {
     assert_eq!(world.change(id(2), create(Kind::Folder, None)), Outcome::Refused(Refusal::UnknownNode));
     let content = world.upload("x");
     assert_ne!(world.done(id(3), create(Kind::File, Some(content))).name, "x");
+}
+
+#[test]
+fn a_repeated_change_in_one_batch_counts_once() {
+    let mut world = World::new();
+    let change = |number, name: &str| Change {
+        id: ChangeId { device: 1, number: 1 },
+        node: id(number),
+        action: Action::Create {
+            parent: ROOT,
+            name: name.into(),
+            kind: Kind::Folder,
+            content: None,
+            attributes: ATTRIBUTES,
+        },
+    };
+    let results = world.handle(Request::Commit { changes: vec![change(1, "a"), change(2, "b")] });
+    assert!(matches!(results, Some(Response::Results(r)) if r.len() == 1));
+    assert!(world.server.disk.lists().node(id(2)).is_none(), "one change was applied twice");
+}
+
+#[test]
+fn a_device_cannot_spoil_the_upload_of_another() {
+    let mut world = World::new();
+    let content = Content::of(b"0123456789");
+    world.part(content, 0, b"01234");
+    let wrong = Request::Part { content, offset: 0, bytes: b"wrong".into() };
+    assert_eq!(world.server.handle(true, 2, wrong).unwrap(), None);
+    world.part(content, 5, b"56789");
+    let set = Action::Create {
+        parent: ROOT,
+        name: "a".into(),
+        kind: Kind::File,
+        content: Some(content),
+        attributes: ATTRIBUTES,
+    };
+    world.done(id(1), set);
+}
+
+#[test]
+fn many_offers_have_a_small_answer() {
+    let mut world = World::new();
+    let offer = |n: u8| Request::Offer { content: Content { hash: [n; 32], size: 1 << 44 } };
+    let requests = (0..100).map(offer).collect();
+    let envelope = Envelope { installation: CLIENT, server: None, reached: None, next_change: 1, requests };
+    let Reply::Ok { responses, .. } = world.server.exchange(SERVER, true, 1, envelope).unwrap() else { panic!() };
+    let count = |r: &Response| match r {
+        Response::Missing { offsets, .. } => offsets.len(),
+        other => panic!("unexpected {other:?}"),
+    };
+    let counts: Vec<usize> = responses.iter().map(count).collect();
+    assert_eq!(counts.len(), 100);
+    assert!(counts.iter().all(|n| *n > 0), "incomplete content was called complete");
+    assert!(counts.iter().sum::<usize>() < 20_100);
 }

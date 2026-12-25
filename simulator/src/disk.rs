@@ -12,18 +12,20 @@ pub enum Crash {
     Power,
 }
 
+#[derive(Clone)]
 struct Stored {
     bytes: Vec<u8>,
     synced: bool,
 }
 
+#[derive(Clone)]
 pub struct SimDisk<T: Tables> {
     durable: T,
     /// Includes what is not synced yet.
     current: T,
     unsynced: Vec<Vec<T::Write>>,
     contents: BTreeMap<Content, Stored>,
-    parts: BTreeMap<Content, BTreeMap<u64, Vec<u8>>>,
+    parts: BTreeMap<(u32, Content), BTreeMap<u64, Vec<u8>>>,
     /// Stops at this many more operations.
     fuse: Option<usize>,
 }
@@ -170,15 +172,16 @@ impl ClientDisk for SimDisk<ClientTables> {
 }
 
 impl ServerDisk for SimDisk<ServerTables> {
-    fn put_part(&mut self, content: Content, offset: u64, bytes: &[u8]) -> Result<()> {
+    fn put_part(&mut self, device: u32, content: Content, offset: u64, bytes: &[u8]) -> Result<()> {
         self.step()?;
-        self.parts.entry(content).or_default().insert(offset, bytes.to_vec());
+        self.parts.entry((device, content)).or_default().insert(offset, bytes.to_vec());
         Ok(())
     }
 
-    fn finish_upload(&mut self, content: Content) -> Result<bool> {
+    fn finish_upload(&mut self, device: u32, content: Content) -> Result<bool> {
         self.step()?;
-        let bytes: Vec<u8> = self.parts.remove(&content).unwrap_or_default().into_values().flatten().collect();
+        let bytes: Vec<u8> =
+            self.parts.remove(&(device, content)).unwrap_or_default().into_values().flatten().collect();
         let matches = Content::of(&bytes) == content;
         if matches {
             self.store(bytes);

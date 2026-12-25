@@ -10,7 +10,8 @@ impl Write for ClientWrite {
 
     const SCHEMA: &'static str = "CREATE INDEX places ON nodes (parent, name);";
 
-    const UPGRADES: &'static [Upgrade] = &[];
+    /// `Reached` was added; nothing old changes.
+    const UPGRADES: &'static [Upgrade] = &[|_| Ok(())];
 
     fn store(&self, to: &Connection) -> rusqlite::Result<()> {
         match self {
@@ -21,6 +22,7 @@ impl Write for ClientWrite {
             ClientWrite::DropRecord(id) => remove(to, &(3u8, id)),
             ClientWrite::Trash(c) => put(to, &(4u8, c), self),
             ClientWrite::DropTrash(c) => remove(to, &(4u8, c)),
+            ClientWrite::Reached(_) => put(to, &5u8, self),
             ClientWrite::Synced(n) => nodes::put(to, n),
         }
     }

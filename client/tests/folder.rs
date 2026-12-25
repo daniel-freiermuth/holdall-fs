@@ -1006,6 +1006,42 @@ fn blake3_name(bytes: &[u8]) -> String {
 /// Numbers of a new data folder start again. Without the check, the server
 /// would take new files for old ones it already has.
 #[test]
+fn a_server_restored_from_a_backup_is_noticed_even_later() {
+    if !isolated("a_server_restored_from_a_backup_is_noticed_even_later") {
+        return;
+    }
+    let mut world = World::new("restored");
+    let (a, b) = (world.start("a"), world.start("b"));
+    fs::write(a.join("old"), "old").unwrap();
+    world.wait_until_safe("a");
+    wait("the other device", || b.join("old").exists());
+    world.kill("b");
+    let root = world.root.clone();
+    let copy = |from: &str, to: &str| {
+        let status = Command::new("cp").arg("-a").arg(root.join(from)).arg(root.join(to)).status();
+        assert!(status.unwrap().success());
+    };
+    world.kill_server();
+    copy("server", "backup");
+    world.start_server();
+    fs::write(a.join("lost"), "confirmed, but not in the backup").unwrap();
+    world.wait_until_safe("a");
+    world.kill("a");
+
+    world.kill_server();
+    fs::remove_dir_all(world.root.join("server")).unwrap();
+    copy("backup", "server");
+    world.start_server();
+    // This device has lost nothing. It gets the server past the old position.
+    let b = world.start("b");
+    (0..5).for_each(|n| fs::write(b.join(format!("new {n}")), "new").unwrap());
+    world.wait_until_safe("b");
+    let a = world.start("a");
+    wait_or("the warning", || world.status("a").contains("restored from a backup"), || world.status("a"));
+    assert!(a.join("lost").exists() && !a.join("new 0").exists());
+}
+
+#[test]
 fn a_token_works_with_one_data_folder_only() {
     if !isolated("a_token_works_with_one_data_folder_only") {
         return;

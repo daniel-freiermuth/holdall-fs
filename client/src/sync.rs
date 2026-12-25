@@ -44,13 +44,13 @@ impl Shared {
             Envelope {
                 installation: state.installation,
                 server: state.server,
-                cursor: known.cursor,
+                reached: known.reached,
                 next_change: known.next_change,
                 requests,
             }
         };
-        let (server, seq, responses) = match self.remote.exchange(&envelope)? {
-            Reply::Ok { server, seq, responses } => (server, seq, responses),
+        let (server, position, responses) = match self.remote.exchange(&envelope)? {
+            Reply::Ok { server, position, responses } => (server, position, responses),
             Reply::Halt(halt) => return Err(halted(halt).into()),
         };
         let mut state = self.lock();
@@ -59,13 +59,15 @@ impl Shared {
             state.server = Some(server);
         }
         state.repair().map_err(|_| "local storage failed")?;
-        for response in responses {
-            if state.client.handle(response).is_err() {
-                state.broken = true;
-                return Err("local storage failed".into());
-            }
+        let handle = || {
+            state.client.reach(position)?;
+            responses.into_iter().try_for_each(|response| state.client.handle(response))
+        };
+        if handle().is_err() {
+            state.broken = true;
+            return Err("local storage failed".into());
         }
-        Ok(seq)
+        Ok(position.seq)
     }
 
     /// Returns whether there may be more to do right away.

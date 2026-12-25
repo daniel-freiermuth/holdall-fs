@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 pub(crate) struct Trees {
     folder: PathBuf,
@@ -27,8 +27,12 @@ impl Trees {
         self.folder.join(format!("{}.{}", blake3::Hash::from_bytes(content.hash).to_hex(), content.size))
     }
 
-    pub(crate) fn write(&self, content: Content, tree: &[Hash]) -> io::Result<()> {
-        if tree.is_empty() { Ok(()) } else { fs::write(self.path(content), tree.as_flattened()) }
+    pub(crate) fn write(&self, content: Content, tree: &[Hash]) {
+        if !tree.is_empty()
+            && let Err(e) = fs::write(self.path(content), tree.as_flattened())
+        {
+            eprintln!("can't save the hashes of {content:?}: {e}");
+        }
     }
 
     fn proof(&self, content: Content, part: u64) -> io::Result<Vec<Hash>> {
@@ -53,7 +57,7 @@ impl Trees {
         if let Some(proof) = proven() {
             return Ok(Part { proof, bytes });
         }
-        let _one = self.calculating.lock().expect("calculating has crashed");
+        let _one = self.calculating.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(proof) = proven() {
             return Ok(Part { proof, bytes });
         }
@@ -61,8 +65,35 @@ impl Trees {
         if found != content {
             return Err(io::Error::other(format!("stored content {content:?} is damaged")));
         }
-        self.write(content, &tree)?;
-        let proof = proven().ok_or_else(|| io::Error::other(format!("{content:?} can't be proven")))?;
+        self.write(content, &tree);
+        // Not read back, since there may be no space for saving it.
+        let hashes = proof(part, content.size).into_iter().map(|at| tree.get(at as usize).copied());
+        let proof = hashes.collect::<Option<Vec<Hash>>>().filter(|p| is_part(content, part, &bytes, p));
+        let proof = proof.ok_or_else(|| io::Error::other(format!("{content:?} can't be proven")))?;
         Ok(Part { proof, bytes })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashes_that_cannot_be_saved_are_still_used() {
+        let folder = std::env::temp_dir().join(format!("fileserver-trees-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        let trees = Trees::open(folder.join("trees")).unwrap();
+        let bytes: Vec<u8> = (0..PART * 2 + 7).map(|n| (n % 251) as u8).collect();
+        let (file, content) = (folder.join("file"), Content::of(&bytes));
+        fs::write(&file, &bytes).unwrap();
+        fs::remove_dir(folder.join("trees")).unwrap();
+        for part in 0..3 {
+            let read = trees.read_part(&file, content, part).unwrap();
+            assert!(is_part(content, part, &read.bytes, &read.proof), "part {part}");
+        }
+        let damaged = [&bytes[1..], &[0]].concat();
+        fs::write(&file, damaged).unwrap();
+        assert!(trees.read_part(&file, content, 0).is_err());
+        fs::remove_dir_all(&folder).unwrap();
     }
 }

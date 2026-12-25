@@ -190,7 +190,7 @@ impl World {
 
 fn run(seed: u64) {
     let limits = client::Limits { part_size: PART, upload_per_poll: 4 * PART };
-    let server = Server::start(Disk::default(), Limits { part_size: PART, feed_nodes: 3 });
+    let server = Server::start(Disk::default(), Limits { part_size: PART, feed_nodes: 3 }, [1; 16]);
     let (honest, _) = Client::start(SimDisk::default(), HONEST, limits).expect("no crash armed");
     let mut world = World {
         rng: Rng::new(seed),

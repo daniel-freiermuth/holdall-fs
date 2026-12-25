@@ -24,7 +24,7 @@ fn send(to: SocketAddr, path: &str, token: &str, body: &[u8]) -> u16 {
 }
 
 fn envelope(requests: Vec<Request>) -> Vec<u8> {
-    let envelope = Envelope { installation: [1; 16], server: None, cursor: 0, next_change: u64::MAX, requests };
+    let envelope = Envelope { installation: [1; 16], server: None, reached: None, next_change: u64::MAX, requests };
     postcard::to_stdvec(&envelope).unwrap()
 }
 

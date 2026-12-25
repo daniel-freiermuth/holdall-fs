@@ -122,7 +122,7 @@ struct World {
 }
 
 pub fn run(seed: u64, config: Config) -> Stats {
-    let server = Server::start(SimDisk::default(), SERVER).expect("no crash armed");
+    let server = Server::start(SimDisk::default(), SERVER, [1; 16]).expect("no crash armed");
     let machines = (0..config.clients).map(|i| Machine::new(i as u32 + 1, 0)).collect();
     let mut rng = Rng::new(seed);
     let mut world = World {

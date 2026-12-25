@@ -26,12 +26,14 @@ impl Write for ServerWrite {
 
     const SCHEMA: &'static str = SCHEMA;
 
-    const UPGRADES: &'static [Upgrade] = &[];
+    /// `Run` was added; nothing old changes.
+    const UPGRADES: &'static [Upgrade] = &[|_| Ok(())];
 
     fn store(&self, to: &Connection) -> rusqlite::Result<()> {
         match self {
             ServerWrite::Counters { .. } => put(to, &0u8, self),
             ServerWrite::Installation(device, _) => put(to, &(1u8, device), self),
+            ServerWrite::Run(start) => put(to, &(2u8, start.run), self),
             ServerWrite::Node(n) => nodes::put(to, n),
             ServerWrite::Content(c) => {
                 execute(to, "INSERT OR IGNORE INTO contents VALUES (?1, ?2)", (c.hash, c.size as i64))

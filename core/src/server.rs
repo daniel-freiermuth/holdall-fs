@@ -6,14 +6,17 @@
 use crate::disk::{Result, ServerDisk, ServerLists};
 use crate::places::Places;
 use crate::protocol::{
-    Action, Attributes, Change, ChangeId, Content, Envelope, Halt, Id, Kind, Node, NodeId, Outcome, ROOT, Refusal,
-    Reply, Request, Response, Seq,
+    Action, Attributes, Change, ChangeId, Content, Envelope, Halt, Id, Kind, Node, NodeId, Outcome, Position, ROOT,
+    Refusal, Reply, Request, Response, Seq,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Enough for a client to go on; it asks again for the rest.
 const MAX_OFFSETS: usize = 1_000;
+/// The same for everything sent at once, or small requests could have answers
+/// that don't fit into memory.
+const MAX_ALL_OFFSETS: usize = 20_000;
 const MAX_NAME: usize = 255;
 /// 16 TB, the most that common file systems can store in one file.
 const MAX_CONTENT: u64 = 1 << 44;
@@ -38,11 +41,13 @@ pub struct ServerState {
     pub next_node: u32,
     /// The data folder each device was first used with.
     pub installations: BTreeMap<u32, Id>,
+    /// Every start of the server and the last change before it.
+    pub runs: BTreeMap<u32, (Id, Seq)>,
 }
 
 impl Default for ServerState {
     fn default() -> Self {
-        Self { seq: 0, next_node: 1, installations: BTreeMap::new() }
+        Self { seq: 0, next_node: 1, installations: BTreeMap::new(), runs: BTreeMap::new() }
     }
 }
 
@@ -74,6 +79,7 @@ pub enum ServerWrite {
     Applied(ChangeId, Outcome),
     Merged(NodeId, NodeId),
     Installation(u32, Id),
+    Run(Position),
 }
 
 impl ServerState {
@@ -86,6 +92,9 @@ impl ServerState {
             }
             ServerWrite::Installation(device, id) => {
                 self.installations.insert(*device, *id);
+            }
+            ServerWrite::Run(start) => {
+                self.runs.insert(start.run, (start.run_id, start.seq));
             }
             ServerWrite::Node(_)
             | ServerWrite::Content(_)
@@ -100,13 +109,16 @@ pub struct Server<D> {
     pub disk: D,
     state: ServerState,
     limits: Limits,
+    run_id: Id,
     /// Received parts of uploads in progress. Losing them only costs time.
-    staged: BTreeMap<Content, BTreeSet<u64>>,
+    /// Each device has its own, so none can spoil the upload of another.
+    staged: BTreeMap<(u32, Content), BTreeSet<u64>>,
 }
 
 impl<D: ServerDisk> Server<D> {
-    pub fn start(disk: D, limits: Limits) -> Result<Self> {
-        let mut server = Self { disk, state: ServerState::default(), limits, staged: BTreeMap::new() };
+    /// `run_id` must be new and random.
+    pub fn start(disk: D, limits: Limits, run_id: Id) -> Result<Self> {
+        let mut server = Self { disk, state: ServerState::default(), limits, run_id, staged: BTreeMap::new() };
         server.restart()?;
         Ok(server)
     }
@@ -115,8 +127,32 @@ impl<D: ServerDisk> Server<D> {
     pub fn restart(&mut self) -> Result<()> {
         self.state = self.disk.load()?;
         self.staged.clear();
+        let last = self.state.runs.last_key_value();
+        if last.is_none_or(|(_, (id, _))| *id != self.run_id) {
+            let run = last.map_or(1, |(run, _)| run + 1);
+            let write = ServerWrite::Run(Position { run, run_id: self.run_id, seq: self.state.seq });
+            self.disk.commit(std::slice::from_ref(&write))?;
+            self.state.apply(&write);
+        }
         // The loaded state may still be waiting to reach the disk.
         self.disk.sync_db()
+    }
+
+    /// The last change and the run that made it. Naming the current run instead
+    /// would stop clients that a restored backup took nothing from.
+    pub fn position(&self) -> Position {
+        let seq = self.state.seq;
+        let mut runs = self.state.runs.iter();
+        let made_it = runs.clone().rfind(|(_, (_, start))| *start < seq).or_else(|| runs.next());
+        let (run, (run_id, _)) = made_it.expect("every start adds a run");
+        Position { run: *run, run_id: *run_id, seq }
+    }
+
+    /// Whether this server still knows everything it did up to there.
+    fn has_passed(&self, position: Position) -> bool {
+        let known = self.state.runs.get(&position.run).is_some_and(|(id, _)| *id == position.run_id);
+        let end = self.state.runs.get(&position.run.saturating_add(1)).map_or(self.state.seq, |(_, start)| *start);
+        known && position.seq <= end
     }
 
     pub fn state(&self) -> &ServerState {
@@ -135,10 +171,11 @@ impl<D: ServerDisk> Server<D> {
             self.state.apply(&write);
         }
         let mut responses = Vec::new();
+        let mut offsets = MAX_ALL_OFFSETS;
         for request in envelope.requests {
-            responses.extend(self.handle(may_write, device, request)?);
+            responses.extend(self.answer(may_write, device, request, &mut offsets)?);
         }
-        Ok(Reply::Ok { server: own_id, seq: self.state.seq, responses })
+        Ok(Reply::Ok { server: own_id, position: self.position(), responses })
     }
 
     /// Both sides count on numbers never being used twice. After a reset or a
@@ -149,7 +186,7 @@ impl<D: ServerDisk> Server<D> {
             Some(Halt::OtherServer)
         } else if self.state.installations.get(&device).is_some_and(|id| *id != envelope.installation) {
             Some(Halt::OtherInstallation)
-        } else if envelope.cursor > self.state.seq {
+        } else if envelope.reached.is_some_and(|p| !self.has_passed(p)) {
             Some(Halt::ServerIsOlder)
         } else if self.disk.lists().last_answer(device).is_some_and(|number| number >= envelope.next_change) {
             Some(Halt::ClientIsOlder)
@@ -160,6 +197,18 @@ impl<D: ServerDisk> Server<D> {
 
     /// Handles one request of an authenticated device.
     pub fn handle(&mut self, may_write: bool, device: u32, request: Request) -> Result<Option<Response>> {
+        self.answer(may_write, device, request, &mut MAX_ALL_OFFSETS.clone())
+    }
+
+    /// `offsets` is how many may still be sent. One is always possible, because
+    /// none would mean that the content is complete.
+    fn answer(
+        &mut self,
+        may_write: bool,
+        device: u32,
+        request: Request,
+        offsets: &mut usize,
+    ) -> Result<Option<Response>> {
         Ok(match request {
             Request::Feed { since } => Some(self.feed(since)),
             Request::Folder { folder, after } => Some(self.folder(folder, after)),
@@ -167,10 +216,14 @@ impl<D: ServerDisk> Server<D> {
             Request::Offer { content } if !may_write || content.size > MAX_CONTENT => {
                 Some(Response::Denied { content })
             }
-            Request::Offer { content } => Some(Response::Missing { content, offsets: self.missing(content) }),
+            Request::Offer { content } => {
+                let missing = self.missing(device, content, (*offsets).clamp(1, MAX_OFFSETS));
+                *offsets = offsets.saturating_sub(missing.len());
+                Some(Response::Missing { content, offsets: missing })
+            }
             Request::Part { content, offset, bytes } => {
                 if may_write {
-                    self.receive(content, offset, &bytes)?;
+                    self.receive(device, content, offset, &bytes)?;
                 }
                 None
             }
@@ -215,15 +268,15 @@ impl<D: ServerDisk> Server<D> {
         (0..size.max(1)).step_by(self.limits.part_size as usize)
     }
 
-    fn missing(&self, content: Content) -> Vec<u64> {
+    fn missing(&self, device: u32, content: Content, limit: usize) -> Vec<u64> {
         if self.disk.lists().has_content(content) {
             return Vec::new();
         }
-        let staged = self.staged.get(&content);
-        self.offsets(content.size).filter(|o| staged.is_none_or(|s| !s.contains(o))).take(MAX_OFFSETS).collect()
+        let staged = self.staged.get(&(device, content));
+        self.offsets(content.size).filter(|o| staged.is_none_or(|s| !s.contains(o))).take(limit).collect()
     }
 
-    fn receive(&mut self, content: Content, offset: u64, bytes: &[u8]) -> Result<()> {
+    fn receive(&mut self, device: u32, content: Content, offset: u64, bytes: &[u8]) -> Result<()> {
         let part = self.limits.part_size;
         let expected = content.size.saturating_sub(offset).min(part);
         let in_range = offset == 0 || offset < content.size;
@@ -235,30 +288,35 @@ impl<D: ServerDisk> Server<D> {
         {
             return Ok(());
         }
-        self.disk.put_part(content, offset, bytes)?;
-        self.staged.entry(content).or_default().insert(offset);
+        self.disk.put_part(device, content, offset, bytes)?;
+        self.staged.entry((device, content)).or_default().insert(offset);
         Ok(())
     }
 
     /// Whether parts of an unfinished upload are kept.
-    pub fn is_receiving(&self, content: Content) -> bool {
-        self.staged.contains_key(&content)
+    pub fn is_receiving(&self, device: u32, content: Content) -> bool {
+        self.staged.contains_key(&(device, content))
     }
 
     /// Checks a complete upload.
-    fn finish(&mut self, content: Content) -> Result<bool> {
-        if !self.missing(content).is_empty() {
+    fn finish(&mut self, device: u32, content: Content) -> Result<bool> {
+        if !self.missing(device, content, 1).is_empty() {
             return Ok(false);
         }
-        self.staged.remove(&content);
-        self.disk.finish_upload(content)
+        self.staged.remove(&(device, content));
+        self.disk.finish_upload(device, content)
     }
 
     fn commit(&mut self, may_write: bool, device: u32, changes: Vec<Change>) -> Result<Vec<(ChangeId, Outcome)>> {
         let mut results = Vec::with_capacity(changes.len());
         let mut runnable = Vec::new();
         let mut stored = BTreeSet::new();
+        let mut handled = BTreeSet::new();
         for change in changes {
+            // The answer to a repeated change is not in the lists yet.
+            if !handled.insert(change.id) {
+                continue;
+            }
             if !is_own(&change, device) {
                 results.push((change.id, Outcome::Refused(Refusal::NoAccess)));
                 continue;
@@ -276,7 +334,7 @@ impl<D: ServerDisk> Server<D> {
                 && !stored.contains(&content)
                 && !self.disk.lists().has_content(content)
             {
-                if !self.finish(content)? {
+                if !self.finish(device, content)? {
                     results.push((change.id, Outcome::NeedContent));
                     continue;
                 }

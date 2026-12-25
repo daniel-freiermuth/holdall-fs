@@ -12,7 +12,8 @@
 use crate::disk::{ClientDisk, ClientLists, Result, Stopped};
 use crate::places::Places;
 use crate::protocol::{
-    Action, Attributes, Change, ChangeId, Content, Kind, Node, NodeId, Outcome, ROOT, Refusal, Request, Response, Seq,
+    Action, Attributes, Change, ChangeId, Content, Kind, Node, NodeId, Outcome, Position, ROOT, Refusal, Request,
+    Response, Seq,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -125,6 +126,9 @@ pub struct ClientState {
     pub next_node: u32,
     pub next_change: u64,
     pub cursor: Seq,
+    /// The last position the server has told us. Changes it confirmed may be
+    /// newer than `cursor`.
+    pub reached: Option<Position>,
     /// The complete list was received once. Until then, a folder may contain
     /// more than is known here.
     pub listed: bool,
@@ -149,6 +153,7 @@ pub enum ClientWrite {
     DropRecord(NodeId),
     Trash(Content),
     DropTrash(Content),
+    Reached(Position),
 }
 
 impl ClientState {
@@ -159,6 +164,7 @@ impl ClientState {
                 self.next_change = *next_change;
             }
             ClientWrite::Cursor(seq) => self.cursor = *seq,
+            ClientWrite::Reached(position) => self.reached = Some(*position),
             ClientWrite::Listed => self.listed = true,
             ClientWrite::Synced(_) => {}
             ClientWrite::Record(r) => {
@@ -1123,6 +1129,15 @@ impl<D: ClientDisk> Client<D> {
 
     fn news(&self, nodes: Vec<Node>) -> Vec<ClientWrite> {
         nodes.into_iter().filter(|n| self.is_news(n)).map(ClientWrite::Synced).collect()
+    }
+
+    /// Must be called before handling the answers that came with it. Without it,
+    /// a server restored from a backup would not be noticed.
+    pub fn reach(&mut self, position: Position) -> Result<()> {
+        if self.state.reached.is_some_and(|p| p.seq >= position.seq) {
+            return Ok(()); // An old answer, or nothing new.
+        }
+        self.commit(vec![ClientWrite::Reached(position)])
     }
 
     pub fn handle(&mut self, response: Response) -> Result<()> {

@@ -12,6 +12,8 @@ const SYNC_ONE_BY_ONE: usize = 16;
 /// A folder of content files named after their checksum and size.
 pub struct Contents {
     root: PathBuf,
+    /// Kept open, because it hears of failed writes only while it is.
+    opened: File,
 }
 
 impl Contents {
@@ -19,8 +21,12 @@ impl Contents {
         for n in 0..=255u8 {
             fs::create_dir_all(root.join(format!("{n:02x}")))?;
         }
-        sync_folder(&root)?;
-        Ok(Self { root })
+        let opened = File::open(&root)?;
+        opened.sync_all()?;
+        if let Some(parent) = root.parent() {
+            sync_folder(parent)?;
+        }
+        Ok(Self { root, opened })
     }
 
     pub fn path(&self, content: Content) -> PathBuf {
@@ -34,12 +40,18 @@ impl Contents {
     pub fn adopt(&self, file: &Path, content: Content) -> io::Result<()> {
         // Others may rely on an intact copy, which may be synced already while
         // the new one is not. A power cut may have damaged it, though.
-        if self.is_intact(content)? { fs::remove_file(file) } else { fs::rename(file, self.path(content)) }
+        if self.is_intact(content)? { fs::remove_file(file) } else { self.replace(file, content) }
+    }
+
+    /// Like `adopt`, for content nobody relies on yet. A copy left behind by a
+    /// failed attempt looks intact but may never have reached the disk.
+    pub fn replace(&self, file: &Path, content: Content) -> io::Result<()> {
+        fs::rename(file, self.path(content))
     }
 
     pub fn sync(&self, contents: &[Content]) -> io::Result<()> {
         if contents.len() > SYNC_ONE_BY_ONE {
-            rustix::fs::syncfs(File::open(&self.root)?)?;
+            rustix::fs::syncfs(&self.opened)?;
             return Ok(());
         }
         let mut folders = BTreeSet::new();

@@ -5,7 +5,7 @@ use std::fmt;
 
 /// Client and server only talk if this is the same on both sides. Increase it
 /// with every change to the messages; `server/tests/protocol.rs` notices them.
-pub const PROTOCOL: u32 = 3;
+pub const PROTOCOL: u32 = 4;
 /// The HTTP header that carries it, in every request and every answer.
 pub const PROTOCOL_HEADER: &str = "fileserver-protocol";
 
@@ -14,6 +14,18 @@ pub type Seq = u64;
 
 /// Identifies one database, chosen at random when it is created.
 pub type Id = [u8; 16];
+
+/// Position in the history of one particular server.
+///
+/// A server restored from a backup goes on with the same numbers for other
+/// changes. Each start of the server gets a random ID, which tells them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Position {
+    /// The start during which the server got there.
+    pub run: u32,
+    pub run_id: Id,
+    pub seq: Seq,
+}
 
 /// Unchangeable file content, identified by its BLAKE3 checksum.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -235,7 +247,8 @@ pub struct Envelope {
     pub installation: Id,
     /// The server this client has worked with so far.
     pub server: Option<Id>,
-    pub cursor: Seq,
+    /// The last position this client has heard of.
+    pub reached: Option<Position>,
     pub next_change: u64,
     pub requests: Vec<Request>,
 }
@@ -245,7 +258,7 @@ pub struct Envelope {
 pub enum Reply {
     Ok {
         server: Id,
-        seq: Seq,
+        position: Position,
         responses: Vec<Response>,
     },
     /// Nothing was done. Going on could lose data.

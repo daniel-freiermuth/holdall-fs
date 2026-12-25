@@ -5,7 +5,9 @@ use crate::protocol::{ChangeId, Content, Node, NodeId, Outcome, Seq};
 use crate::server::{ServerState, ServerWrite};
 
 /// The disk failed or the process is being stopped. Memory may differ from the
-/// disk now, so the caller must `restart` before going on.
+/// disk now, so the caller must `restart` before going on. Something that could
+/// not be synced must be written again, because the system reports such an error
+/// only once and then acts as if all was well.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stopped;
 
@@ -83,10 +85,10 @@ pub trait ClientDisk: Database<State = ClientState, Write = ClientWrite, Lists: 
 
 /// The server's storage for content.
 pub trait ServerDisk: Database<State = ServerState, Write = ServerWrite, Lists: ServerLists> {
-    fn put_part(&mut self, content: Content, offset: u64, bytes: &[u8]) -> Result<()>;
-    /// Puts the received parts together if they match the checksum. Otherwise
-    /// they are discarded.
-    fn finish_upload(&mut self, content: Content) -> Result<bool>;
+    fn put_part(&mut self, device: u32, content: Content, offset: u64, bytes: &[u8]) -> Result<()>;
+    /// Puts the parts from this device together if they match the checksum.
+    /// Otherwise they are discarded. Only for content that isn't stored yet.
+    fn finish_upload(&mut self, device: u32, content: Content) -> Result<bool>;
     /// All finished uploads survive a power cut from now on.
     fn sync_uploads(&mut self) -> Result<()>;
 }

@@ -65,13 +65,17 @@ fn actions() -> Vec<Action> {
 
 const REFUSALS: [Refusal; 4] = [Refusal::NoAccess, Refusal::UnknownNode, Refusal::InvalidName, Refusal::Unreadable];
 
-fn client_samples() -> Vec<ClientWrite> {
+/// Without what the format didn't have yet.
+fn client_samples(format: i64) -> Vec<ClientWrite> {
     let mut writes = vec![
         ClientWrite::Counters { next_node: 1_000, next_change: 1 << 40 },
         ClientWrite::Cursor(12_345),
         ClientWrite::Listed,
         ClientWrite::Trash(content(9)),
     ];
+    if format > 2 {
+        writes.push(ClientWrite::Reached(Position { run: 3, run_id: [4; 16], seq: 12_400 }));
+    }
     writes.extend((1..9).map(|n| ClientWrite::Synced(node(n))));
     for (n, action) in actions().into_iter().enumerate() {
         let number = 20 + n as u32;
@@ -98,12 +102,15 @@ fn client_samples() -> Vec<ClientWrite> {
     writes
 }
 
-fn server_samples() -> Vec<ServerWrite> {
+fn server_samples(format: i64) -> Vec<ServerWrite> {
     let mut writes = vec![
         ServerWrite::Counters { seq: 400, next_node: 50 },
         ServerWrite::Installation(300, [3; 16]),
         ServerWrite::Merged(id(40), id(4)),
     ];
+    if format > 2 {
+        writes.push(ServerWrite::Run(Position { run: 3, run_id: [4; 16], seq: 390 }));
+    }
     writes.extend((1..9).map(|n| ServerWrite::Node(node(n))));
     writes.extend((1..5).map(|n| ServerWrite::Content(content(n))));
     writes.extend((1..5).map(|n| ServerWrite::Version(id(4), n.into(), content(n))));
@@ -166,9 +173,9 @@ fn new_schema<W: fileserver_storage::Write>(side: &str) -> Vec<String> {
 
 #[test]
 fn every_client_format_is_readable() {
-    let mut tables = ClientTables::default();
-    client_samples().iter().for_each(|w| tables.write(w));
     for format in OLDEST..=Db::<ClientWrite>::format() {
+        let mut tables = ClientTables::default();
+        client_samples(format).iter().for_each(|w| tables.write(w));
         let path = copy("client", format);
         let db = Db::<ClientWrite>::open(&path).unwrap();
         assert_eq!(db.load().unwrap(), *tables.state(), "format {format}");
@@ -181,9 +188,9 @@ fn every_client_format_is_readable() {
 
 #[test]
 fn every_server_format_is_readable() {
-    let mut tables = ServerTables::default();
-    server_samples().iter().for_each(|w| tables.write(w));
     for format in OLDEST..=Db::<ServerWrite>::format() {
+        let mut tables = ServerTables::default();
+        server_samples(format).iter().for_each(|w| tables.write(w));
         let path = copy("server", format);
         let db = Db::<ServerWrite>::open(&path).unwrap();
         assert_eq!(db.load().unwrap(), *tables.state(), "format {format}");
@@ -207,12 +214,14 @@ fn every_server_format_is_readable() {
 #[ignore = "writes samples"]
 fn write_samples_of_the_current_format() {
     // Existing samples must never change.
-    let path = sample("client", Db::<ClientWrite>::format());
+    let format = Db::<ClientWrite>::format();
+    let path = sample("client", format);
     if !path.exists() {
-        Db::<ClientWrite>::open(&path).unwrap().commit(&client_samples()).unwrap();
+        Db::<ClientWrite>::open(&path).unwrap().commit(&client_samples(format)).unwrap();
     }
-    let path = sample("server", Db::<ServerWrite>::format());
+    let format = Db::<ServerWrite>::format();
+    let path = sample("server", format);
     if !path.exists() {
-        Db::<ServerWrite>::open(&path).unwrap().commit(&server_samples()).unwrap();
+        Db::<ServerWrite>::open(&path).unwrap().commit(&server_samples(format)).unwrap();
     }
 }

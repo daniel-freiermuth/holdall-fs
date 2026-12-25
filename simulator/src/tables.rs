@@ -97,7 +97,7 @@ impl Tables for ServerTables {
             ServerWrite::Merged(id, node) => {
                 self.merged.insert(*id, *node);
             }
-            ServerWrite::Counters { .. } | ServerWrite::Installation(..) => {}
+            ServerWrite::Counters { .. } | ServerWrite::Installation(..) | ServerWrite::Run(_) => {}
         }
     }
 }

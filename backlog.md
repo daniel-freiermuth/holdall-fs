@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 57.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 60.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -28,15 +28,10 @@ Nothing in progress.
 
 ## Next
 
-### 51. Read and question the level 1 code once, line by line
+### 52. Real power cuts and failing disks
 
-- **Why:** the first look with a hostile client in mind found three serious mistakes within minutes, although all tests passed.
-- **Done when:** `core`, `storage` and `server` were read completely, every rule in `design.md`, section 2, has a test that fails without it, and all findings are fixed or in this list.
-
-### 52. Real power cuts
-
-- **Why:** power cuts are only simulated so far. Whether SQLite, our `fsync` calls and the file system really keep what they promise is an assumption.
-- **Done when:** client and server survive cuts at random moments on a virtual disk that drops unsynced writes, for example `dm-flakey` or `dm-log-writes`, on Btrfs and ext4.
+- **Why:** power cuts are only simulated so far. Whether SQLite, our `fsync` calls and the file system really keep what they promise is an assumption. A failed `fsync` is worse: the system reports it only once, and the next one succeeds without writing anything. The server and both databases write such data again, but no test covers that. The client's pending content is not written again yet.
+- **Done when:** client and server survive cuts at random moments on a virtual disk that drops unsynced writes, for example `dm-flakey` or `dm-log-writes`, on Btrfs and ext4. The same with writes that fail, including pending content on the client.
 
 ### 7. Documentation, starting with the simulator
 
@@ -57,9 +52,9 @@ Nothing in progress.
 - **12. Encrypted connection.** Required before the server is reachable from another machine. Compare HTTP/1.1 and HTTP/2 along the way, at 1 MB/s with some packet loss, and keep the faster one. HTTP/3 only once phones matter.
 - **13. Upload only changed parts** of large files.
 - **14. Priorities:** opened files before bulk transfers. Also for parts read ahead: at 1 MB/s, opening another file right after playing a movie took 2 s.
-- **15. Server restored from a backup.** It is detected, but the clients can't send missing changes again yet.
+- **15. Server restored from a backup.** Clients that know more than the backup stop, but can't send the missing changes again yet.
 - **16. Upload files that stay open for a long time.** Currently they wait until they are closed.
-- **17. Copy in millions of files at once.** Pending changes are kept in memory, so this may need too much.
+- **17. Copy in millions of files at once.** Pending changes are kept in memory, so this may need too much. All changes also go into one message, which the server refuses above 32 MB: with several hundred thousand at once, nothing would be uploaded any more. Nothing is lost, but it doesn't recover by itself.
 - **18. Faster copying of many small files.** 10,000 files take about 16 s, a plain disk needs 0.7 s.
 - **19. Instant moving and copying inside the folder.** Moving already is, except between shared folders later. Copies could reuse the content instead of reading and storing it again.
 - **20. Bad connections with real processes:** delay, lost packets, 1 MB/s. So far mostly simulated.
@@ -68,7 +63,7 @@ Nothing in progress.
 
 ### Milestone 3: users, sharing, old versions
 
-- **23. Users and permissions.** Currently every device sees and may change everything.
+- **23. Users and permissions.** Currently every device sees and may change everything. Knowing a checksum must neither reveal that some content exists nor give access to it, also not through `Offer`, `Create` and `SetContent`.
 - **24. Share folders** with chosen users, without an admin.
 - **25. List and restore old versions and deleted files.**
 - **26. Clean up unused content on the server.** Dangerous, see `design.md`, section 6. Until then, nothing is deleted.
@@ -86,12 +81,15 @@ Nothing in progress.
 
 - **46. Versions of the programs themselves.** Protocol and databases have their own numbers. Still open: numbers for client and server, the layout of the content folders, and what may be combined with what.
 - **44. Old database copies** are kept after every upgrade and never removed. Remove them once the new version has worked for a while.
-- **53. Limits for slow and very many connections**, so one client can't use up all of the server's.
+- **53. Limits for slow and very many connections**, so one client can't use up all of the server's. Also check the token before reading up to 32 MB of a request.
 - **33. Installation, updates and monitoring** of client and server as services.
 - **34. Separate backup**, including a tested restore.
 
 ### Any time
 
+- **57. Large uploads block everyone at the end.** The server checks the checksum of the complete file while nobody else is served. For 10 GB from a slow disk, that could be a minute.
+- **58. A full disk on the server** makes it forget which parts of all unfinished uploads it has, so they start again. Nothing is lost.
+- **59. Old answers are never removed.** The server keeps its answer to every change, to recognize repeated ones. Clients could say which they no longer need.
 - **35. Mutation testing for `storage`, `server` and `core/src/client.rs`.** Done for the rest of `core`. In `core/src/server.rs` it found 42 changes that no test noticed.
 - **54. Fuzzing guided by coverage** (`cargo-fuzz`) for everything that reads foreign bytes. Our random tests don't know which inputs reach new code.
 - **55. Run the checks automatically** once the project is hosted somewhere, and the long simulation every night.

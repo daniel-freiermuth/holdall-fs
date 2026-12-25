@@ -60,6 +60,9 @@ pub(crate) fn must<T, E: std::fmt::Display>(read: Result<T, E>) -> T {
 /// A SQLite database that no other process can open at the same time.
 pub struct Db<W> {
     connection: Connection,
+    /// Something may look synced but isn't: a sync failed, or we don't know what
+    /// happened before this start.
+    doubtful: bool,
     writes: PhantomData<fn(W)>,
 }
 
@@ -126,7 +129,7 @@ impl<W: Write> Db<W> {
             upgrade::<W>(&connection, path, found)?;
         }
         connection.pragma_update(None, "synchronous", "NORMAL").map_err(error)?;
-        Ok(Self { connection, writes: PhantomData })
+        Ok(Self { connection, doubtful: true, writes: PhantomData })
     }
 
     pub fn connection(&self) -> &Connection {
@@ -175,6 +178,9 @@ impl<W: Write> Db<W> {
     /// In this journal mode SQLite writes in order but syncs only when asked
     /// to: one synced transaction takes all earlier ones along.
     pub fn sync(&mut self) -> io::Result<()> {
+        if std::mem::replace(&mut self.doubtful, true) {
+            self.write_again()?;
+        }
         let run = || -> rusqlite::Result<()> {
             self.connection.pragma_update(None, "synchronous", "FULL")?;
             let written =
@@ -182,7 +188,18 @@ impl<W: Write> Db<W> {
             self.connection.pragma_update(None, "synchronous", "NORMAL")?;
             written.map(|_| ())
         };
-        run().map_err(error)
+        run().map_err(error)?;
+        self.doubtful = false;
+        Ok(())
+    }
+
+    /// A failed sync is reported only once, and the next one succeeds without
+    /// writing anything. Moving everything from the journal into the database
+    /// file writes it a second time.
+    fn write_again(&self) -> io::Result<()> {
+        let sql = "PRAGMA wal_checkpoint(TRUNCATE)";
+        let blocked: bool = self.connection.query_row(sql, [], |r| r.get(0)).map_err(error)?;
+        if blocked { Err(io::Error::other("the journal of the database is in use")) } else { Ok(()) }
     }
 }
 
