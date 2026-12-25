@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 
 /// Index from folder and name to nodes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Places(BTreeSet<(NodeId, String, NodeId)>);
+pub struct Places(BTreeSet<(NodeId, String, NodeId)>);
 
 const FIRST: NodeId = NodeId { device: 0, number: 0 };
 const LAST: NodeId = NodeId { device: u32::MAX, number: u32::MAX };

@@ -2,7 +2,7 @@
 
 use crate::files::{OpenFile, Shared, State, errno, now};
 use fileserver_core::client::View;
-use fileserver_core::protocol::{Attributes, Kind, NodeId, ROOT};
+use fileserver_core::protocol::{Attributes, Kind, ROOT};
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, InitFlags, KernelConfig,
     LockOwner, Mode, MountOption, OpenAccMode, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
@@ -34,12 +34,13 @@ struct Listings {
     open: HashMap<u64, Arc<Vec<Entry>>>,
 }
 
+#[derive(Clone)]
 struct Folder {
     shared: Arc<Shared>,
     uid: u32,
     gid: u32,
     /// Listings are fixed when a program starts reading them.
-    listings: Mutex<Listings>,
+    listings: Arc<Mutex<Listings>>,
 }
 
 fn time(nanos: i64) -> SystemTime {
@@ -114,29 +115,34 @@ impl Folder {
     }
 
     fn look_up(&self, parent: u64, name: &OsStr) -> Result<FileAttr, Errno> {
-        let mut state = self.shared.lock();
-        let parent = state.node(parent);
-        let view = state.client.lookup(parent, text(name)?).ok_or(Errno::ENOENT)?;
-        let inode = state.inode(&view);
-        self.attr_of_inode(&state, inode)
+        let name = text(name)?;
+        self.shared.with_folders(|state| {
+            let parent = state.node(parent);
+            let view = state.look_up(parent, name)?.ok_or(Errno::ENOENT)?;
+            let inode = state.inode(&view);
+            self.attr_of_inode(state, inode)
+        })
     }
 
     fn make_folder(&self, parent: u64, name: &OsStr) -> Result<FileAttr, Errno> {
-        let mut state = self.shared.lock();
-        state.repair()?;
-        let parent = state.node(parent);
-        let attributes = Attributes { modified: now(), executable: false };
-        let State { client, disk, .. } = &mut *state;
-        let id = client.create_folder(disk, parent, text(name)?, attributes).map_err(|e| state.failed(e))?;
-        let view = state.client.get(id).ok_or(Errno::EIO)?;
-        let inode = state.inode(&view);
-        Ok(self.attr_of(inode, &view))
+        let name = text(name)?;
+        self.shared.with_folders(|state| {
+            state.repair()?;
+            let parent = state.node(parent);
+            let attributes = Attributes { modified: now(), executable: false };
+            let id = state.client.create_folder(parent, name, attributes).map_err(|e| state.failed(e))?;
+            let view = state.client.get(id).ok_or(Errno::EIO)?;
+            let inode = state.inode(&view);
+            Ok(self.attr_of(inode, &view))
+        })
     }
 
     fn remove(&self, parent: u64, name: &OsStr, kind: Kind) -> Result<(), Errno> {
-        let mut state = self.shared.lock();
-        let parent = state.node(parent);
-        state.remove(parent, text(name)?, kind)
+        let name = text(name)?;
+        self.shared.with_folders(|state| {
+            let parent = state.node(parent);
+            state.remove(parent, name, kind)
+        })
     }
 
     fn move_to(
@@ -150,23 +156,26 @@ impl Folder {
         if !RenameFlags::RENAME_NOREPLACE.contains(flags) {
             return Err(Errno::EINVAL);
         }
-        let new_name = text(new_name)?;
+        let (name, new_name) = (text(name)?, text(new_name)?);
         loop {
-            let mut state = self.shared.lock();
-            let (parent, new_parent) = (state.node(parent), state.node(new_parent));
-            let view = state.client.lookup(parent, text(name)?).ok_or(Errno::ENOENT)?;
-            if !flags.is_empty() && state.client.lookup(new_parent, new_name).is_some() {
-                return Err(Errno::EEXIST);
-            }
             // Some programs rename before they close. What they wrote belongs
             // to the new name, so it must not replace a file half-finished.
-            let inode = state.inode(&view);
-            if state.open_file(inode).is_some_and(OpenFile::is_dirty) {
-                drop(state);
-                self.shared.save(inode)?;
-                continue;
+            let unsaved = self.shared.with_folders(|state| {
+                let (parent, new_parent) = (state.node(parent), state.node(new_parent));
+                let view = state.look_up(parent, name)?.ok_or(Errno::ENOENT)?;
+                if !flags.is_empty() && state.look_up(new_parent, new_name)?.is_some() {
+                    return Err(Errno::EEXIST);
+                }
+                let inode = state.inode(&view);
+                if state.open_file(inode).is_some_and(OpenFile::is_dirty) {
+                    return Ok(Some(inode));
+                }
+                state.rename(view.id, new_parent, new_name).map(|()| None)
+            })?;
+            match unsaved {
+                Some(inode) => self.shared.save(inode)?,
+                None => return Ok(()),
             }
-            return state.rename(view.id, new_parent, new_name);
         }
     }
 
@@ -209,8 +218,7 @@ impl Folder {
                     executable: executable.unwrap_or(old.executable),
                 };
                 state.repair()?;
-                let State { client, disk, .. } = &mut *state;
-                client.set_attributes(disk, node, attributes).map_err(|e| state.failed(e))?;
+                state.client.set_attributes(node, attributes).map_err(|e| state.failed(e))?;
                 self.shared.changed.notify_all();
             }
         }
@@ -218,32 +226,40 @@ impl Folder {
     }
 
     fn list(&self, inode: u64) -> Result<Vec<Entry>, Errno> {
-        let mut state = self.shared.lock();
-        let folder = state.view(inode)?;
-        let parent = if folder.id == ROOT { None } else { state.client.get(folder.parent) };
-        let above = parent.map_or(1, |p| state.inode(&p));
-        // Two nodes can share a name for a moment; `lookup` decides.
-        let mut views: BTreeMap<String, View> = BTreeMap::new();
-        for view in state.client.children(folder.id) {
-            if views.contains_key(&view.name) {
-                views.extend(state.client.lookup(folder.id, &view.name).map(|v| (v.name.clone(), v)));
-            } else {
-                views.insert(view.name.clone(), view);
+        self.shared.with_folders(|state| {
+            let folder = state.view(inode)?;
+            let parent = if folder.id == ROOT { None } else { state.client.get(folder.parent) };
+            let above = parent.map_or(1, |p| state.inode(&p));
+            // Two nodes can share a name for a moment; `lookup` decides.
+            let mut views: BTreeMap<String, View> = BTreeMap::new();
+            for view in state.client.children(folder.id).map_err(|e| state.failed(e))? {
+                if views.contains_key(&view.name) {
+                    views.extend(state.look_up(folder.id, &view.name)?.map(|v| (v.name.clone(), v)));
+                } else {
+                    views.insert(view.name.clone(), view);
+                }
             }
-        }
-        let dots = [(inode, "."), (above, "..")];
-        let dots = dots.map(|(inode, name)| Entry { inode, kind: FileType::Directory, name: name.into() });
-        let mut entries = Vec::from(dots);
-        entries.extend(views.into_values().map(|v| Entry {
-            inode: state.inode(&v),
-            kind: file_type(v.kind),
-            name: v.name,
-        }));
-        Ok(entries)
+            let dots = [(inode, "."), (above, "..")];
+            let dots = dots.map(|(inode, name)| Entry { inode, kind: FileType::Directory, name: name.into() });
+            let mut entries = Vec::from(dots);
+            entries.extend(views.into_values().map(|v| Entry {
+                inode: state.inode(&v),
+                kind: file_type(v.kind),
+                name: v.name,
+            }));
+            Ok(entries)
+        })
     }
 
-    fn node(&self, inode: INodeNo) -> NodeId {
-        self.shared.lock().node(inode.0)
+    /// Until the complete list is known, looking into a folder may have to wait
+    /// for the network.
+    fn run(&self, work: impl FnOnce(&Folder) + Send + 'static) {
+        if self.shared.lock().client.state().listed {
+            work(self)
+        } else {
+            let this = self.clone();
+            elsewhere(move || work(&this))
+        }
     }
 }
 
@@ -274,7 +290,8 @@ impl Filesystem for Folder {
     }
 
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        entry(reply, self.look_up(parent.0, name));
+        let name = name.to_owned();
+        self.run(move |this| entry(reply, this.look_up(parent.0, &name)));
     }
 
     fn getattr(&self, _: &Request, inode: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
@@ -313,18 +330,27 @@ impl Filesystem for Folder {
         _: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
-        entry(reply, self.make_folder(parent.0, name));
-        self.shared.changed.notify_all();
+        let name = name.to_owned();
+        self.run(move |this| {
+            entry(reply, this.make_folder(parent.0, &name));
+            this.shared.changed.notify_all();
+        });
     }
 
     fn unlink(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        answer(reply, self.remove(parent.0, name, Kind::File));
-        self.shared.changed.notify_all();
+        let name = name.to_owned();
+        self.run(move |this| {
+            answer(reply, this.remove(parent.0, &name, Kind::File));
+            this.shared.changed.notify_all();
+        });
     }
 
     fn rmdir(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        answer(reply, self.remove(parent.0, name, Kind::Folder));
-        self.shared.changed.notify_all();
+        let name = name.to_owned();
+        self.run(move |this| {
+            answer(reply, this.remove(parent.0, &name, Kind::Folder));
+            this.shared.changed.notify_all();
+        });
     }
 
     fn rename(
@@ -338,8 +364,11 @@ impl Filesystem for Folder {
         _: Option<Owner>,
         reply: ReplyEmpty,
     ) {
-        answer(reply, self.move_to(parent.0, name, new_parent.0, new_name, flags));
-        self.shared.changed.notify_all();
+        let (name, new_name) = (name.to_owned(), new_name.to_owned());
+        self.run(move |this| {
+            answer(reply, this.move_to(parent.0, &name, new_parent.0, &new_name, flags));
+            this.shared.changed.notify_all();
+        });
     }
 
     fn open(&self, _: &Request, inode: INodeNo, flags: OpenFlags, _: bool, reply: ReplyOpen) {
@@ -366,15 +395,20 @@ impl Filesystem for Folder {
         _: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
-        let parent = self.node(parent);
+        let name = name.to_owned();
         let executable = mode.contains(Mode::S_IXUSR);
-        match text(name).and_then(|name| self.shared.lock().create(parent, name, executable)) {
-            Ok((view, inode, fh)) => {
-                let attr = self.attr_of(inode, &view);
-                reply.created(&TTL, &attr, Generation(0), FileHandle(fh), FopenFlags::empty());
+        self.run(move |this| {
+            let created = text(&name).and_then(|name| {
+                this.shared.with_folders(|state| state.create(state.node(parent.0), name, executable))
+            });
+            match created {
+                Ok((view, inode, fh)) => {
+                    let attr = this.attr_of(inode, &view);
+                    reply.created(&TTL, &attr, Generation(0), FileHandle(fh), FopenFlags::empty());
+                }
+                Err(e) => reply.error(e),
             }
-            Err(e) => reply.error(e),
-        }
+        });
     }
 
     fn read(
@@ -460,16 +494,16 @@ impl Filesystem for Folder {
     }
 
     fn opendir(&self, _: &Request, inode: INodeNo, _: OpenFlags, reply: ReplyOpen) {
-        match self.list(inode.0) {
+        self.run(move |this| match this.list(inode.0) {
             Ok(entries) => {
-                let mut listings = self.listings.lock().expect("never held while failing");
+                let mut listings = this.listings.lock().expect("never held while failing");
                 listings.last += 1;
                 let fh = listings.last;
                 listings.open.insert(fh, Arc::new(entries));
                 reply.opened(FileHandle(fh), FopenFlags::empty());
             }
             Err(e) => reply.error(e),
-        }
+        });
     }
 
     fn readdir(&self, _: &Request, _: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
@@ -509,12 +543,6 @@ impl Filesystem for Folder {
     }
 }
 
-impl Clone for Folder {
-    fn clone(&self) -> Self {
-        Self { shared: self.shared.clone(), uid: self.uid, gid: self.gid, listings: Mutex::default() }
-    }
-}
-
 /// Shows the folder until it is unmounted. `mounted` receives a function that
 /// does this from another thread.
 pub fn mount(shared: Arc<Shared>, mountpoint: &Path, mounted: impl FnOnce(Box<dyn FnMut() + Send>)) -> io::Result<()> {
@@ -532,7 +560,7 @@ pub fn mount(shared: Arc<Shared>, mountpoint: &Path, mounted: impl FnOnce(Box<dy
         shared,
         uid: rustix::process::getuid().as_raw(),
         gid: rustix::process::getgid().as_raw(),
-        listings: Mutex::default(),
+        listings: Arc::default(),
     };
     let mut session = Session::new(folder, mountpoint, &config)?;
     let mut unmounter = session.unmount_callable();

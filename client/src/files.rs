@@ -47,13 +47,14 @@ struct Use {
 }
 
 pub struct State {
-    pub client: Client,
-    pub disk: Disk,
+    pub client: Client<Disk>,
     pub folder: PathBuf,
     /// Memory may differ from the disk after a failure.
     pub broken: bool,
     pub installation: Id,
     pub server: Option<Id>,
+    /// The last operation failed only because this folder isn't known yet.
+    not_loaded: Option<NodeId>,
     /// Why there is no connection.
     pub problem: Option<String>,
     /// Pending content without a record, found at the start.
@@ -94,15 +95,13 @@ impl State {
     fn stopped(&mut self) -> Errno {
         self.broken = true;
         let _ = self.repair();
-        Errno::from_i32(self.disk.failure.take().unwrap_or(libc::EIO))
+        Errno::from_i32(self.client.disk.failure.take().unwrap_or(libc::EIO))
     }
 
     /// After a failure, only what is on the disk counts.
     pub fn repair(&mut self) -> Result<(), Errno> {
         if self.broken {
-            let device = self.client.device();
-            let (client, _) = Client::start(&mut self.disk, device, Limits::default()).map_err(|_| Errno::EIO)?;
-            self.client = client;
+            self.client.restart().map_err(|_| Errno::EIO)?;
             self.broken = false;
         }
         Ok(())
@@ -115,12 +114,20 @@ impl State {
             Error::Exists => Errno::EEXIST,
             Error::NotEmpty => Errno::ENOTEMPTY,
             Error::Invalid => Errno::EINVAL,
+            Error::NotLoaded(folder) => {
+                self.not_loaded = Some(folder);
+                Errno::EAGAIN
+            }
         }
+    }
+
+    pub fn look_up(&mut self, parent: NodeId, name: &str) -> Result<Option<View>, Errno> {
+        self.client.lookup(parent, name).map_err(|e| self.failed(e))
     }
 
     pub fn flush(&mut self) -> Result<(), Errno> {
         self.repair()?;
-        self.client.flush(&mut self.disk).map_err(|_| self.stopped())
+        self.client.flush().map_err(|_| self.stopped())
     }
 
     pub fn being_written(&self) -> Vec<NodeId> {
@@ -210,10 +217,10 @@ impl State {
             let content = view.content.ok_or(Errno::EISDIR)?;
             let handle = self.client.open(view.id).map_err(|e| self.failed(e))?;
             let (copy, file) = if empty {
-                let (path, file) = self.disk.working_copy(&view.name).map_err(errno)?;
+                let (path, file) = self.client.disk.working_copy(&view.name).map_err(errno)?;
                 (Some(path), file)
             } else {
-                match self.disk.open_content(content) {
+                match self.client.disk.open_content(content) {
                     Some(file) => (None, file),
                     None => return Ok(Err((view.id, content))),
                 }
@@ -243,7 +250,7 @@ impl State {
         let f = self.files.get_mut(&inode).ok_or(Errno::EBADF)?;
         if f.copy.is_none() {
             let name = self.client.get(self.client.resolve(f.node)).map_or(String::new(), |v| v.name);
-            let (path, file) = self.disk.working_copy(&name).map_err(errno)?;
+            let (path, file) = self.client.disk.working_copy(&name).map_err(errno)?;
             if keep {
                 // Uses an instant copy if the file system supports it.
                 let copied = (&*f.file).rewind().and_then(|()| io::copy(&mut &*f.file, &mut &file));
@@ -290,11 +297,11 @@ impl State {
         let attributes = Attributes { modified: f.modified.unwrap_or(f.written), executable };
         let path = f.copy.clone().expect("just made");
         let handle = f.handle.clone();
-        let result = self.client.close(&mut self.disk, handle, Saved { path: path.clone(), content }, attributes);
+        let result = self.client.close(handle, Saved { path: path.clone(), content }, attributes);
         let node = match result {
             Ok(node) => node,
             Err(Error::NotFound) => {
-                self.disk.set_aside(&path).map_err(errno)?;
+                self.client.disk.set_aside(&path).map_err(errno)?;
                 self.detach(Some(inode));
                 self.files.get_mut(&inode).expect("still open").copy = None;
                 return Err(Errno::EIO);
@@ -323,13 +330,13 @@ impl State {
     /// A new empty file, open for writing.
     pub fn create(&mut self, parent: NodeId, name: &str, executable: bool) -> Result<(View, u64, u64), Errno> {
         self.repair()?;
-        if self.client.lookup(parent, name).is_some() {
+        if self.look_up(parent, name)?.is_some() {
             return Err(Errno::EEXIST);
         }
-        let (path, _) = self.disk.working_copy(name).map_err(errno)?;
+        let (path, _) = self.client.disk.working_copy(name).map_err(errno)?;
         let source = Saved { path: path.clone(), content: Content::of(&[]) };
         let attributes = Attributes { modified: now(), executable };
-        let created = self.client.create_file(&mut self.disk, parent, name, source, attributes);
+        let created = self.client.create_file(parent, name, source, attributes);
         let id = created.map_err(|e| {
             let _ = fs::remove_file(&path);
             self.failed(e)
@@ -342,14 +349,14 @@ impl State {
 
     pub fn remove(&mut self, parent: NodeId, name: &str, kind: Kind) -> Result<(), Errno> {
         self.repair()?;
-        let view = self.client.lookup(parent, name).ok_or(Errno::ENOENT)?;
+        let view = self.look_up(parent, name)?.ok_or(Errno::ENOENT)?;
         match (view.kind, kind) {
             (Kind::Folder, Kind::File) => return Err(Errno::EISDIR),
             (Kind::File, Kind::Folder) => return Err(Errno::ENOTDIR),
             _ => {}
         }
         let inode = self.known_inode(view.id);
-        self.client.remove(&mut self.disk, view.id).map_err(|e| self.failed(e))?;
+        self.client.remove(view.id).map_err(|e| self.failed(e))?;
         self.detach(inode);
         Ok(())
     }
@@ -360,7 +367,7 @@ impl State {
         if view.parent == parent && view.name == name {
             return Ok(());
         }
-        let target = self.client.lookup(parent, name);
+        let target = self.look_up(parent, name)?;
         match target.as_ref().map(|t| (view.kind, t.kind)) {
             Some((Kind::File, Kind::Folder)) => return Err(Errno::EISDIR),
             Some((Kind::Folder, Kind::File)) => return Err(Errno::ENOTDIR),
@@ -368,7 +375,7 @@ impl State {
         }
         let inode = self.inode(&view);
         let replaced = target.as_ref().and_then(|t| self.known_inode(t.id));
-        self.client.rename(&mut self.disk, id, parent, name).map_err(|e| self.failed(e))?;
+        self.client.rename(id, parent, name).map_err(|e| self.failed(e))?;
         self.detach(replaced);
         if let Some(target) = target
             && self.client.get(id).is_none()
@@ -389,17 +396,16 @@ impl State {
 
 impl Shared {
     pub fn open(folder: &Path, remote: Remote) -> io::Result<Self> {
-        let mut disk = Disk::open(folder)?;
-        let started = Client::start(&mut disk, remote.device(), Limits::default());
-        let (client, lost) = started.map_err(|_| io::Error::other("the local database can't be read"))?;
+        let started = Client::start(Disk::open(folder)?, remote.device(), Limits::default());
+        let (mut client, lost) = started.map_err(|_| io::Error::other("the local database can't be read"))?;
         let state = State {
-            installation: disk.identity()?,
-            server: disk.db().setting("server")?.and_then(|id| id.try_into().ok()),
-            lost: lost.into_iter().map(|c| disk.pending_path(c)).collect(),
+            installation: client.disk.identity()?,
+            server: client.disk.db().setting("server")?.and_then(|id| id.try_into().ok()),
+            lost: lost.into_iter().map(|c| client.disk.pending_path(c)).collect(),
             client,
-            disk,
             folder: folder.to_owned(),
             broken: false,
+            not_loaded: None,
             problem: None,
             published: String::new(),
             files: HashMap::new(),
@@ -420,6 +426,26 @@ impl Shared {
         })
     }
 
+    /// Does something with folders. If one of them isn't known yet, it is
+    /// fetched first; `work` must not have changed anything by then.
+    pub fn with_folders<T>(&self, work: impl Fn(&mut State) -> Result<T, Errno>) -> Result<T, Errno> {
+        loop {
+            let missing = {
+                let mut state = self.lock();
+                state.not_loaded = None;
+                let result = work(&mut state);
+                match state.not_loaded.take() {
+                    Some(folder) if result.is_err() => folder,
+                    _ => return result,
+                }
+            };
+            self.load_folder(missing).map_err(|e| {
+                eprintln!("a folder can't be loaded yet: {e}");
+                Errno::ENETUNREACH
+            })?;
+        }
+    }
+
     pub fn status(&self) -> String {
         crate::status::text(&self.lock())
     }
@@ -438,7 +464,7 @@ impl Shared {
     pub fn flush(&self) -> Result<(), Errno> {
         let (pending, contents) = {
             let state = self.lock();
-            (state.disk.pending(), state.client.unsynced_contents())
+            (state.client.disk.pending(), state.client.unsynced_contents())
         };
         // Only a head start: whatever is missing or fails here comes again below.
         let _ = pending.sync(&contents);
@@ -463,11 +489,11 @@ impl Shared {
     pub fn is_local(&self, inode: u64) -> bool {
         let state = self.lock();
         state.files.contains_key(&inode)
-            || state.view(inode).is_ok_and(|v| v.content.is_none_or(|c| state.disk.open_content(c).is_some()))
+            || state.view(inode).is_ok_and(|v| v.content.is_none_or(|c| state.client.disk.open_content(c).is_some()))
     }
 
     fn download(&self, node: NodeId, content: Content) -> io::Result<()> {
-        let (path, file) = self.lock().disk.download()?;
+        let (path, file) = self.lock().client.disk.download()?;
         let fetch = || {
             let mut offset = 0;
             while offset < content.size {
@@ -485,7 +511,7 @@ impl Shared {
                 return Err(io::Error::other("the received content is damaged"));
             }
             file.sync_all()?;
-            self.lock().disk.add_to_cache(&path, content)
+            self.lock().client.disk.add_to_cache(&path, content)
         };
         fetch().inspect_err(|_| {
             let _ = fs::remove_file(&path);
@@ -531,7 +557,7 @@ impl Shared {
                     let _ = fs::remove_file(copy);
                 } else {
                     // It could not be saved, so at least keep it.
-                    state.disk.set_aside(&copy).map_err(errno)?;
+                    state.client.disk.set_aside(&copy).map_err(errno)?;
                 }
             }
         }

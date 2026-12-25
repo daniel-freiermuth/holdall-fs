@@ -26,7 +26,7 @@ fn main() -> io::Result<()> {
     let token = fs::read_to_string(&args.token_file)?;
     let remote = Remote::new(&args.server, token.trim())?;
     let shared = Arc::new(Shared::open(&args.data, remote)?);
-    shared.load_list()?;
+    shared.check_first_start()?;
     shared.run_in_background();
     mount(shared.clone(), &args.mountpoint, |unmount| {
         ctrlc::set_handler(unmount).expect("set only once");

@@ -11,3 +11,6 @@ postcard = { workspace = true }
 rusqlite = { workspace = true }
 rustix = { workspace = true }
 serde = { workspace = true }
+
+[dev-dependencies]
+fileserver-simulator = { path = "../simulator" }

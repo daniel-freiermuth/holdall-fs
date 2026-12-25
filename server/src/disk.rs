@@ -67,6 +67,7 @@ fn stop(e: io::Error) -> Stopped {
 impl Database for Disk {
     type State = ServerState;
     type Write = ServerWrite;
+    type Lists = Db<ServerWrite>;
 
     fn load(&mut self) -> Result<ServerState> {
         self.db.load().map_err(stop)
@@ -78,6 +79,10 @@ impl Database for Disk {
 
     fn sync_db(&mut self) -> Result<()> {
         self.db.sync().map_err(stop)
+    }
+
+    fn lists(&self) -> &Db<ServerWrite> {
+        &self.db
     }
 }
 

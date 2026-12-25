@@ -1,8 +1,8 @@
 //! Exchanges changes with the server in the background.
 
-use crate::files::{Shared, State};
+use crate::files::Shared;
 use crate::status::{halted, publish};
-use fileserver_core::protocol::{Envelope, Reply, Request};
+use fileserver_core::protocol::{Envelope, NodeId, Reply, Request};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -28,8 +28,7 @@ impl Shared {
         state.repair().map_err(|_| "local storage failed")?;
         let held = state.being_written().into_iter().collect();
         state.client.set_held(held);
-        let State { client, disk, .. } = &mut *state;
-        match client.poll(disk) {
+        match state.client.poll() {
             Ok(requests) => Ok(requests),
             Err(_) => {
                 state.broken = true;
@@ -56,13 +55,12 @@ impl Shared {
         };
         let mut state = self.lock();
         if state.server.is_none() {
-            state.disk.db().set("server", &server).map_err(|e| e.to_string())?;
+            state.client.disk.db().set("server", &server).map_err(|e| e.to_string())?;
             state.server = Some(server);
         }
         state.repair().map_err(|_| "local storage failed")?;
         for response in responses {
-            let State { client, disk, .. } = &mut *state;
-            if client.handle(disk, response).is_err() {
+            if state.client.handle(response).is_err() {
                 state.broken = true;
                 return Err("local storage failed".into());
             }
@@ -88,14 +86,21 @@ impl Shared {
         Ok(busy || self.lock().client.state().cursor < seq)
     }
 
-    /// Fetches the complete file list if that never happened before. Until
-    /// then the folder can't be shown: it would look empty.
-    pub fn load_list(&self) -> io::Result<()> {
-        if self.lock().disk.db().setting("listed")?.is_some() {
-            return Ok(());
+    /// Fails if the first contact with the server does, which usually means a
+    /// wrong address or token. Later the client also starts without a server.
+    pub fn check_first_start(&self) -> io::Result<()> {
+        if self.lock().server.is_none() {
+            self.exchange().map_err(io::Error::other)?;
         }
-        while self.exchange().map_err(io::Error::other)? {}
-        self.lock().disk.db().set("listed", &[])
+        Ok(())
+    }
+
+    /// Fetches a folder before the rest of the list.
+    pub fn load_folder(&self, folder: NodeId) -> Result<(), String> {
+        loop {
+            let Some(request) = self.lock().client.load_request(folder) else { return Ok(()) };
+            self.send(vec![request])?;
+        }
     }
 
     pub fn run_in_background(self: &Arc<Self>) {

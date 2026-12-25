@@ -143,6 +143,7 @@ impl Disk {
 impl Database for Disk {
     type State = ClientState;
     type Write = ClientWrite;
+    type Lists = Db<ClientWrite>;
 
     fn load(&mut self) -> Result<ClientState> {
         self.db.load().map_err(|e| self.stop(e))
@@ -154,6 +155,10 @@ impl Database for Disk {
 
     fn sync_db(&mut self) -> Result<()> {
         self.db.sync().map_err(|e| self.stop(e))
+    }
+
+    fn lists(&self) -> &Db<ClientWrite> {
+        &self.db
     }
 }
 

@@ -1,17 +1,19 @@
 //! Pending changes on the client.
 //!
-//! The local state has two layers: `synced` is what the server last said, and
-//! one [`Record`] per locally changed node lies on top. A record describes the
-//! wanted result, not the steps that led to it.
+//! What programs see has two layers: `synced` nodes are what the server last
+//! said and are read from the database when needed. One [`Record`] per locally
+//! changed node lies on top. A record describes the wanted result, not the
+//! steps that led to it.
 //!
 //! Once a change was sent, it stays in `inflight` unchanged until the server
 //! answers, because it may have been applied even if the answer was lost.
 //! Later edits are collected beside it and sent afterwards.
 
-use crate::disk::{ClientDisk, Result, Stopped};
+use crate::disk::{ClientDisk, ClientLists, Result, Stopped};
 use crate::places::Places;
 use crate::protocol::*;
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy)]
@@ -115,26 +117,31 @@ impl Record {
     }
 }
 
-/// The client's database. Held in memory here; the real client will read it
-/// from SQLite.
+/// The part of the client's database that is kept in memory: what is pending.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClientState {
     pub next_node: u32,
     pub next_change: u64,
     pub cursor: Seq,
-    pub synced: BTreeMap<NodeId, Node>,
+    /// The complete list was received once. Until then, a folder may contain
+    /// more than is known here.
+    pub listed: bool,
     pub records: BTreeMap<NodeId, Record>,
     /// Content that is no longer needed and can be deleted.
     pub trash: BTreeSet<Content>,
-    synced_places: Places,
     record_places: Places,
     sending: BTreeMap<ChangeId, NodeId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClientWrite {
-    Counters { next_node: u32, next_change: u64 },
+    Counters {
+        next_node: u32,
+        next_change: u64,
+    },
     Cursor(Seq),
+    Listed,
+    /// Only in the lists, not in the state.
     Synced(Node),
     Record(Record),
     DropRecord(NodeId),
@@ -150,12 +157,8 @@ impl ClientState {
                 self.next_change = *next_change;
             }
             ClientWrite::Cursor(seq) => self.cursor = *seq,
-            ClientWrite::Synced(n) => {
-                if let Some(old) = self.synced.insert(n.id, n.clone()) {
-                    self.synced_places.remove(old.parent, &old.name, old.id);
-                }
-                self.synced_places.add(n.parent, &n.name, n.id);
-            }
+            ClientWrite::Listed => self.listed = true,
+            ClientWrite::Synced(_) => {}
             ClientWrite::Record(r) => {
                 self.drop_record(r.id);
                 r.places().for_each(|(parent, name)| self.record_places.add(parent, name, r.id));
@@ -180,17 +183,10 @@ impl ClientState {
             }
         }
     }
-
-    /// Every node that is, was or will be in this folder.
-    fn around(&self, folder: NodeId) -> BTreeSet<NodeId> {
-        self.synced_places.inside(folder).chain(self.record_places.inside(folder)).collect()
-    }
-
-    /// The same for one name.
-    fn around_name(&self, folder: NodeId, name: &str) -> BTreeSet<NodeId> {
-        self.synced_places.named(folder, name).chain(self.record_places.named(folder, name)).collect()
-    }
 }
+
+/// Nodes with what the server last said about them.
+type Known = BTreeMap<NodeId, Option<Node>>;
 
 /// A node as programs see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,6 +214,8 @@ pub enum Error {
     Exists,
     NotEmpty,
     Invalid,
+    /// The content of this folder isn't known yet, see `load_request`.
+    NotLoaded(NodeId),
 }
 
 impl From<Stopped> for Error {
@@ -226,15 +224,14 @@ impl From<Stopped> for Error {
     }
 }
 
-type OpResult<T> = std::result::Result<T, Error>;
-
 enum Upload {
     Asking,
     Missing(Vec<u64>),
     Complete,
 }
 
-pub struct Client {
+pub struct Client<D> {
+    pub disk: D,
     device: u32,
     limits: Limits,
     state: ClientState,
@@ -246,33 +243,54 @@ pub struct Client {
     absorbed: BTreeSet<NodeId>,
     /// Files being written. Their content is sent when they are closed.
     held: BTreeSet<NodeId>,
+    /// Folders whose content was received before the complete list.
+    loaded: BTreeSet<NodeId>,
+    /// Folders of which only a part was received, and the last name in it.
+    loading: BTreeMap<NodeId, String>,
     /// Commits since the last sync.
     unsynced: bool,
 }
 
-impl Client {
-    /// Starts from the disk, also after a crash. Returns content that belongs
-    /// to no record; it must be shown to the user, never deleted.
-    pub fn start(disk: &mut impl ClientDisk, device: u32, limits: Limits) -> Result<(Self, Vec<Content>)> {
-        let state = disk.load()?;
+impl<D: ClientDisk> Client<D> {
+    /// See `restart` for the content it returns.
+    pub fn start(disk: D, device: u32, limits: Limits) -> Result<(Self, Vec<Content>)> {
         let mut client = Self {
+            disk,
             device,
             limits,
-            state,
+            state: ClientState::default(),
             uploads: BTreeMap::new(),
             merged: BTreeMap::new(),
             absorbed: BTreeSet::new(),
             held: BTreeSet::new(),
+            loaded: BTreeSet::new(),
+            loading: BTreeMap::new(),
             unsynced: true,
         };
+        let lost = client.restart()?;
+        Ok((client, lost))
+    }
+
+    /// Forgets everything that is not on the disk and repairs what a crash
+    /// left behind. Returns content that belongs to no record; it must be
+    /// shown to the user, never deleted.
+    pub fn restart(&mut self) -> Result<Vec<Content>> {
+        self.state = self.disk.load()?;
+        self.uploads.clear();
+        self.merged.clear();
+        self.absorbed.clear();
+        self.held.clear();
+        self.loaded.clear();
+        self.loading.clear();
+        self.unsynced = true;
 
         let mut writes = Vec::new();
-        for record in client.state.records.values().filter(|r| r.unsynced) {
+        for record in self.state.records.values().filter(|r| r.unsynced) {
             let mut record = record.clone();
             let sending = record.inflight.as_ref().and_then(|c| c.action.content());
             let mut usable = None;
             for hash in record.content.into_iter().chain(record.fallback.iter().rev().copied()) {
-                if disk.is_intact(hash)? {
+                if self.disk.is_intact(hash)? {
                     usable = Some(hash);
                     break;
                 }
@@ -304,17 +322,14 @@ impl Client {
             });
         }
         if !writes.is_empty() {
-            client.commit(disk, writes)?;
+            self.commit(writes)?;
             // Otherwise another power cut could undo what the user sees now.
-            disk.sync_db()?;
+            self.disk.sync_db()?;
         }
 
-        let lost = disk
-            .list_contents()?
-            .into_iter()
-            .filter(|h| !client.state.trash.contains(h) && !client.in_use(*h))
-            .collect();
-        Ok((client, lost))
+        let mut lost = self.disk.list_contents()?;
+        lost.retain(|h| !self.state.trash.contains(h) && !self.in_use(*h));
+        Ok(lost)
     }
 
     pub fn device(&self) -> u32 {
@@ -330,11 +345,11 @@ impl Client {
         !self.unsynced
     }
 
-    fn commit(&mut self, disk: &mut impl ClientDisk, writes: Vec<ClientWrite>) -> Result<()> {
+    fn commit(&mut self, writes: Vec<ClientWrite>) -> Result<()> {
         if writes.is_empty() {
             return Ok(());
         }
-        disk.commit(&writes)?;
+        self.disk.commit(&writes)?;
         self.unsynced = true;
         for write in &writes {
             self.state.apply(write);
@@ -351,43 +366,78 @@ impl Client {
         self.state.records.values().filter(|r| r.own_content() && !r.deleted).filter_map(|r| r.content)
     }
 
+    // ---- What the server said ----
+
+    fn synced(&self, id: NodeId) -> Option<Node> {
+        self.disk.lists().synced(id)
+    }
+
+    fn known(&self, synced: Vec<Node>, records: impl Iterator<Item = NodeId>) -> Known {
+        let mut known: Known = synced.into_iter().map(|n| (n.id, Some(n))).collect();
+        for id in records {
+            known.entry(id).or_insert_with(|| self.synced(id));
+        }
+        known
+    }
+
+    /// Every node that is, was or will be in this folder.
+    fn around(&self, folder: NodeId) -> Known {
+        self.known(self.disk.lists().synced_inside(folder), self.state.record_places.inside(folder))
+    }
+
+    /// The same for one name.
+    fn around_name(&self, folder: NodeId, name: &str) -> Known {
+        self.known(self.disk.lists().synced_named(folder, name), self.state.record_places.named(folder, name))
+    }
+
+    /// Whether everything in this folder is known, apart from recent changes.
+    fn is_loaded(&self, folder: NodeId) -> bool {
+        self.state.listed || self.loaded.contains(&folder) || self.state.records.get(&folder).is_some_and(|r| r.created)
+    }
+
+    /// Asks for the next part of a folder that isn't completely known yet.
+    pub fn load_request(&self, folder: NodeId) -> Option<Request> {
+        let after = || self.loading.get(&folder).cloned().unwrap_or_default();
+        (!self.is_loaded(folder)).then(|| Request::Folder { folder, after: after() })
+    }
+
     // ---- What programs see ----
 
-    fn view(&self, id: NodeId) -> Option<(View, bool)> {
-        let synced = self.state.synced.get(&id);
+    fn view(&self, id: NodeId, synced: Option<Node>) -> Option<(View, bool)> {
         let Some(r) = self.state.records.get(&id) else {
             let n = synced?;
-            let (name, attributes) = (n.name.clone(), n.attributes);
-            let view = View { id, parent: n.parent, name, kind: n.kind, content: n.content, attributes };
+            let view =
+                View { id, parent: n.parent, name: n.name, kind: n.kind, content: n.content, attributes: n.attributes };
             return Some((view, !n.deleted));
         };
-        let (parent, name) = match synced {
-            Some(n) if !r.own_place() => (n.parent, &n.name),
-            _ => (r.parent, &r.name),
-        };
-        let content = match synced {
+        let gone = synced.as_ref().is_some_and(|n| n.deleted) && !r.own_content();
+        let content = match &synced {
             Some(n) if !r.own_content() => n.content,
             _ => r.content,
         };
-        let attributes = match synced {
+        let attributes = match &synced {
             Some(n) if !r.own_attributes() => n.attributes,
             _ => r.attributes,
         };
-        let gone = synced.is_some_and(|n| n.deleted) && !r.own_content();
-        Some((View { id, parent, name: name.clone(), kind: r.kind, content, attributes }, !r.deleted && !gone))
+        let (parent, name) = match synced {
+            Some(n) if !r.own_place() => (n.parent, n.name),
+            _ => (r.parent, r.name.clone()),
+        };
+        Some((View { id, parent, name, kind: r.kind, content, attributes }, !r.deleted && !gone))
     }
 
     /// A folder deleted elsewhere stays visible while it holds local changes.
     fn holds_changes(&self, folder: NodeId, depth: u32) -> bool {
         depth > 0
-            && self.state.around(folder).into_iter().any(|id| {
+            && self.around(folder).into_iter().any(|(id, synced)| {
                 let deeper = || self.holds_changes(id, depth - 1);
+                let gone = |n: &Node| n.deleted && n.kind == Kind::Folder && n.parent == folder && id != folder;
+                let gone = synced.as_ref().is_some_and(gone);
                 let changed = self.state.records.contains_key(&id)
                     && self
-                        .view(id)
+                        .view(id, synced)
                         .is_some_and(|(v, live)| v.parent == folder && (live || (v.kind == Kind::Folder && deeper())));
-                let gone = |n: &Node| n.deleted && n.kind == Kind::Folder && n.parent == folder && id != folder;
-                changed || (self.state.synced.get(&id).is_some_and(gone) && deeper())
+                changed || (gone && deeper())
             })
     }
 
@@ -401,11 +451,11 @@ impl Client {
     }
 
     pub fn get(&self, id: NodeId) -> Option<View> {
-        self.live(id)
+        self.live(id, self.synced(id))
     }
 
-    fn live(&self, id: NodeId) -> Option<View> {
-        let (view, live) = self.view(id)?;
+    fn live(&self, id: NodeId, synced: Option<Node>) -> Option<View> {
+        let (view, live) = self.view(id, synced)?;
         let kept = || {
             view.kind == Kind::Folder
                 && !self.state.records.get(&id).is_some_and(|r| r.deleted)
@@ -414,50 +464,69 @@ impl Client {
         (live || kept()).then_some(view)
     }
 
-    pub fn children(&self, folder: NodeId) -> Vec<View> {
-        let around = self.state.around(folder).into_iter().filter(|id| *id != ROOT);
-        around.filter_map(|id| self.live(id)).filter(|v| v.parent == folder).collect()
+    pub fn children(&self, folder: NodeId) -> Result<Vec<View>, Error> {
+        if self.is_loaded(folder) { Ok(self.known_children(folder)) } else { Err(Error::NotLoaded(folder)) }
     }
 
-    /// If two nodes share a name for a moment, the local one is meant.
-    pub fn lookup(&self, folder: NodeId, name: &str) -> Option<View> {
-        let around = self.state.around_name(folder, name).into_iter().filter(|id| *id != ROOT);
-        around
-            .filter_map(|id| self.live(id))
-            .filter(|v| v.parent == folder && v.name == name)
-            .min_by_key(|v| !self.state.records.contains_key(&v.id))
+    /// Like `children`, but there may be more. Never show this to programs.
+    pub fn known_children(&self, folder: NodeId) -> Vec<View> {
+        let around = self.around(folder).into_iter().filter(|(id, _)| *id != ROOT);
+        around.filter_map(|(id, synced)| self.live(id, synced)).filter(|v| v.parent == folder).collect()
+    }
+
+    /// If two nodes share a name for a moment, the local one is meant, or else
+    /// the one the server changed last.
+    pub fn lookup(&self, folder: NodeId, name: &str) -> Result<Option<View>, Error> {
+        let around = self.around_name(folder, name).into_iter().filter(|(id, _)| *id != ROOT);
+        let found = around
+            .filter_map(|(id, synced)| {
+                // Deleted and still visible means that it holds local changes.
+                let local = self.state.records.contains_key(&id) || synced.as_ref().is_some_and(|n| n.deleted);
+                let seq = synced.as_ref().map_or(0, |n| n.seq);
+                Some((self.live(id, synced)?, (!local, Reverse(seq))))
+            })
+            .filter(|(v, _)| v.parent == folder && v.name == name)
+            .min_by_key(|(_, rank)| *rank)
+            .map(|(v, _)| v);
+        if found.is_none() && !self.is_loaded(folder) { Err(Error::NotLoaded(folder)) } else { Ok(found) }
     }
 
     // ---- What programs do ----
 
-    fn folder(&self, id: NodeId) -> OpResult<()> {
-        if id == ROOT || self.live(id).is_some_and(|v| v.kind == Kind::Folder) { Ok(()) } else { Err(Error::NotFound) }
+    fn folder(&self, id: NodeId) -> Result<(), Error> {
+        if id == ROOT || self.get(id).is_some_and(|v| v.kind == Kind::Folder) { Ok(()) } else { Err(Error::NotFound) }
     }
 
     /// The record for a node, or a new one based on what is visible now.
-    fn record(&self, id: NodeId) -> OpResult<Record> {
+    fn record(&self, id: NodeId) -> Result<Record, Error> {
         match self.state.records.get(&id) {
             Some(r) => Ok(r.clone()),
-            None => self.state.synced.get(&id).map(Record::of).ok_or(Error::NotFound),
+            None => self.synced(id).as_ref().map(Record::of).ok_or(Error::NotFound),
         }
     }
 
-    fn save_record(&mut self, disk: &mut impl ClientDisk, record: Record, mut writes: Vec<ClientWrite>) -> Result<()> {
+    /// Only for nodes that are visible and have no own content or place: then
+    /// the server knows them.
+    fn versions(&self, id: NodeId) -> (Seq, Seq) {
+        let node = self.synced(id).expect("everything visible is on the server or has a record");
+        (node.content_version, node.place_version)
+    }
+
+    fn save_record(&mut self, record: Record, mut writes: Vec<ClientWrite>) -> Result<()> {
         writes.push(ClientWrite::Record(record));
-        self.commit(disk, writes)
+        self.commit(writes)
     }
 
     fn create(
         &mut self,
-        disk: &mut impl ClientDisk,
         parent: NodeId,
         name: &str,
         kind: Kind,
         content: Option<Content>,
         attributes: Attributes,
-    ) -> OpResult<NodeId> {
+    ) -> Result<NodeId, Error> {
         self.folder(parent)?;
-        if self.lookup(parent, name).is_some() {
+        if self.lookup(parent, name)?.is_some() {
             return Err(Error::Exists);
         }
         let id = NodeId { device: self.device, number: self.state.next_node };
@@ -482,34 +551,27 @@ impl Client {
         };
         let counters =
             ClientWrite::Counters { next_node: self.state.next_node + 1, next_change: self.state.next_change };
-        self.save_record(disk, record, vec![counters])?;
+        self.save_record(record, vec![counters])?;
         Ok(id)
     }
 
-    pub fn create_folder(
-        &mut self,
-        disk: &mut impl ClientDisk,
-        parent: NodeId,
-        name: &str,
-        attributes: Attributes,
-    ) -> OpResult<NodeId> {
-        self.create(disk, parent, name, Kind::Folder, None, attributes)
+    pub fn create_folder(&mut self, parent: NodeId, name: &str, attributes: Attributes) -> Result<NodeId, Error> {
+        self.create(parent, name, Kind::Folder, None, attributes)
     }
 
-    pub fn create_file<D: ClientDisk>(
+    pub fn create_file(
         &mut self,
-        disk: &mut D,
         parent: NodeId,
         name: &str,
         source: D::Source,
         attributes: Attributes,
-    ) -> OpResult<NodeId> {
+    ) -> Result<NodeId, Error> {
         self.folder(parent)?;
-        if self.lookup(parent, name).is_some() {
+        if self.lookup(parent, name)?.is_some() {
             return Err(Error::Exists);
         }
-        let content = disk.put_content(source)?;
-        self.create(disk, parent, name, Kind::File, Some(content), attributes)
+        let content = self.disk.put_content(source)?;
+        self.create(parent, name, Kind::File, Some(content), attributes)
     }
 
     /// The content of these files isn't sent for now.
@@ -517,27 +579,21 @@ impl Client {
         self.held = held;
     }
 
-    pub fn open(&self, id: NodeId) -> OpResult<Handle> {
-        let view = self.live(id).filter(|v| v.kind == Kind::File).ok_or(Error::NotFound)?;
+    pub fn open(&self, id: NodeId) -> Result<Handle, Error> {
+        let view = self.get(id).filter(|v| v.kind == Kind::File).ok_or(Error::NotFound)?;
         let base = match self.state.records.get(&id) {
             Some(r) if r.own_content() => r.base_content,
-            _ => self.state.synced.get(&id).map_or(0, |n| n.content_version),
+            _ => self.versions(id).0,
         };
         Ok(Handle { node: id, seen: view.content, base })
     }
 
     /// Replaces the content of an open file. Works even if the file was
     /// deleted elsewhere in the meantime. Returns where the content is now.
-    pub fn close<D: ClientDisk>(
-        &mut self,
-        disk: &mut D,
-        handle: Handle,
-        source: D::Source,
-        attributes: Attributes,
-    ) -> OpResult<NodeId> {
+    pub fn close(&mut self, handle: Handle, source: D::Source, attributes: Attributes) -> Result<NodeId, Error> {
         let id = self.resolve(handle.node);
         let mut record = self.record(id)?;
-        let hash = disk.put_content(source)?;
+        let hash = self.disk.put_content(source)?;
         let unseen = record.own_content() && record.content != handle.seen;
         if unseen && handle.node == id && self.absorbed.contains(&id) {
             let ours = Record {
@@ -550,34 +606,34 @@ impl Client {
             };
             let mut writes = Vec::new();
             let id = self.as_new_file(ours, &mut writes);
-            self.commit(disk, writes)?;
+            self.commit(writes)?;
             return Ok(id);
         }
         if !record.own_content() {
             // If the server's content is still what the program saw, its
             // version is the right base even if the number has changed.
-            record.base_content = match self.state.synced.get(&id) {
+            record.base_content = match self.synced(id) {
                 Some(n) if n.content == handle.seen => n.content_version,
                 _ => handle.base,
             };
         }
         Self::replace_content(&mut record, hash, attributes);
-        self.save_record(disk, record, Vec::new())?;
+        self.save_record(record, Vec::new())?;
         Ok(id)
     }
 
     /// Changes attributes without touching the content, which may not even be
     /// on this device.
-    pub fn set_attributes(&mut self, disk: &mut impl ClientDisk, id: NodeId, attributes: Attributes) -> OpResult<()> {
-        let view = self.live(self.resolve(id)).ok_or(Error::NotFound)?;
+    pub fn set_attributes(&mut self, id: NodeId, attributes: Attributes) -> Result<(), Error> {
+        let view = self.get(self.resolve(id)).ok_or(Error::NotFound)?;
         let mut record = self.record(view.id)?;
         if !record.own_content() {
-            record.base_content = self.state.synced[&view.id].content_version;
+            record.base_content = self.versions(view.id).0;
         }
         record.attributes = attributes;
         // Otherwise they go along with the content.
         record.touched = !(record.edited || (record.created && record.inflight.is_none()));
-        Ok(self.save_record(disk, record, Vec::new())?)
+        Ok(self.save_record(record, Vec::new())?)
     }
 
     fn replace_content(record: &mut Record, hash: Content, attributes: Attributes) {
@@ -599,12 +655,13 @@ impl Client {
 
     fn inside(&self, id: NodeId, folder: NodeId) -> bool {
         let mut at = id;
+        let mut passed = BTreeSet::new();
         // Half-received moves can form a loop for a moment.
-        for _ in 0..=self.state.synced.len() + self.state.records.len() {
+        while passed.insert(at) {
             if at == folder {
                 return true;
             }
-            match self.view(at) {
+            match self.view(at, self.synced(at)) {
                 Some((v, _)) if at != ROOT => at = v.parent,
                 _ => return false,
             }
@@ -613,13 +670,13 @@ impl Client {
     }
 
     /// Moves or renames, replacing a file or empty folder at the target.
-    pub fn rename(&mut self, disk: &mut impl ClientDisk, id: NodeId, parent: NodeId, name: &str) -> OpResult<()> {
-        let source = self.live(id).ok_or(Error::NotFound)?;
+    pub fn rename(&mut self, id: NodeId, parent: NodeId, name: &str) -> Result<(), Error> {
+        let source = self.get(id).ok_or(Error::NotFound)?;
         self.folder(parent)?;
         if self.inside(parent, id) {
             return Err(Error::Invalid);
         }
-        let target = self.lookup(parent, name).filter(|t| t.id != id);
+        let target = self.lookup(parent, name)?.filter(|t| t.id != id);
         let mut record = self.record(id)?;
         let mut writes = Vec::new();
         if let Some(target) = target {
@@ -630,28 +687,28 @@ impl Client {
                 // Saving through a temporary file: a new version of the target.
                 let mut kept = self.record(target.id)?;
                 if !kept.own_content() {
-                    kept.base_content = self.state.synced[&target.id].content_version;
+                    kept.base_content = self.versions(target.id).0;
                 }
                 let content = record.content.expect("files have content");
                 Self::replace_content(&mut kept, content, record.attributes);
                 kept.fallback.extend(record.fallback.iter().filter(|h| **h != content));
                 writes.push(ClientWrite::DropRecord(id));
-                return Ok(self.save_record(disk, kept, writes)?);
+                return Ok(self.save_record(kept, writes)?);
             }
             writes = self.removal(target.id)?;
         }
         if !record.own_place() {
-            record.base_place = self.state.synced[&id].place_version;
+            record.base_place = self.versions(id).1;
         }
         record.moved = record.moved || !record.created || record.inflight.is_some();
         record.parent = parent;
         record.name = name.to_owned();
-        Ok(self.save_record(disk, record, writes)?)
+        Ok(self.save_record(record, writes)?)
     }
 
-    fn removal(&self, id: NodeId) -> OpResult<Vec<ClientWrite>> {
-        let view = self.live(id).ok_or(Error::NotFound)?;
-        if view.kind == Kind::Folder && !self.children(id).is_empty() {
+    fn removal(&self, id: NodeId) -> Result<Vec<ClientWrite>, Error> {
+        let view = self.get(id).ok_or(Error::NotFound)?;
+        if view.kind == Kind::Folder && !self.children(id)?.is_empty() {
             return Err(Error::NotEmpty);
         }
         let mut record = self.record(id)?;
@@ -675,7 +732,7 @@ impl Client {
             return Ok(writes);
         }
         if !record.own_content() {
-            record.base_content = self.state.synced[&id].content_version;
+            record.base_content = self.versions(id).0;
         }
         record.deleted = true;
         record.content = record.inflight.as_ref().and_then(|c| c.action.content()).or(record.content);
@@ -687,9 +744,9 @@ impl Client {
         Ok(writes)
     }
 
-    pub fn remove(&mut self, disk: &mut impl ClientDisk, id: NodeId) -> OpResult<()> {
+    pub fn remove(&mut self, id: NodeId) -> Result<(), Error> {
         let writes = self.removal(id)?;
-        Ok(self.commit(disk, writes)?)
+        Ok(self.commit(writes)?)
     }
 
     /// Content that `flush` has to sync. Syncing it earlier makes `flush` faster.
@@ -699,7 +756,7 @@ impl Client {
 
     /// Makes everything done so far survive a power cut: content first, then
     /// the records that point to it. Only then is old content deleted.
-    pub fn flush(&mut self, disk: &mut impl ClientDisk) -> Result<()> {
+    pub fn flush(&mut self) -> Result<()> {
         if !self.unsynced {
             return Ok(());
         }
@@ -710,20 +767,20 @@ impl Client {
             writes.extend(record.fallback.iter().copied().map(ClientWrite::Trash));
             writes.push(ClientWrite::Record(Record { unsynced: false, fallback: Vec::new(), ..record.clone() }));
         }
-        disk.sync_contents(&contents)?;
-        self.commit(disk, writes)?;
-        disk.sync_db()?;
+        self.disk.sync_contents(&contents)?;
+        self.commit(writes)?;
+        self.disk.sync_db()?;
         self.unsynced = false;
 
         let trash: Vec<Content> = self.state.trash.iter().copied().collect();
         for hash in &trash {
             if !self.in_use(*hash) {
-                disk.delete_content(*hash)?;
+                self.disk.delete_content(*hash)?;
             }
         }
         if !trash.is_empty() {
-            self.commit(disk, trash.into_iter().map(ClientWrite::DropTrash).collect())?;
-            disk.sync_db()?;
+            self.commit(trash.into_iter().map(ClientWrite::DropTrash).collect())?;
+            self.disk.sync_db()?;
             self.unsynced = false;
         }
         Ok(())
@@ -732,7 +789,7 @@ impl Client {
     // ---- Talking to the server ----
 
     /// Tries refused changes again.
-    pub fn retry(&mut self, disk: &mut impl ClientDisk) -> Result<()> {
+    pub fn retry(&mut self) -> Result<()> {
         let writes = self
             .state
             .records
@@ -740,7 +797,7 @@ impl Client {
             .filter(|r| r.attention.is_some())
             .map(|r| ClientWrite::Record(Record { attention: None, ..r.clone() }))
             .collect();
-        self.commit(disk, writes)
+        self.commit(writes)
     }
 
     /// The next change for a record without one, if it can be sent now.
@@ -765,9 +822,9 @@ impl Client {
 
     /// Everything worth sending now. Safe to call at any time and to lose:
     /// the next call sends again whatever is still unanswered.
-    pub fn poll(&mut self, disk: &mut impl ClientDisk) -> Result<Vec<Request>> {
+    pub fn poll(&mut self) -> Result<Vec<Request>> {
         // Nothing may be sent that a power cut could still undo here.
-        self.flush(disk)?;
+        self.flush()?;
         let mut requests = vec![Request::Feed { since: self.state.cursor }];
         let mut wanted = BTreeSet::new();
         let mut batch: BTreeMap<NodeId, Action> = BTreeMap::new();
@@ -812,8 +869,8 @@ impl Client {
         }
         if !writes.is_empty() {
             writes.push(ClientWrite::Counters { next_node: self.state.next_node, next_change: number });
-            self.commit(disk, writes)?;
-            self.flush(disk)?;
+            self.commit(writes)?;
+            self.flush()?;
         }
         if !changes.is_empty() {
             requests.push(Request::Commit { changes });
@@ -824,7 +881,7 @@ impl Client {
         wanted.sort_by_key(|c| c.size);
         let mut budget = self.limits.upload_per_poll;
         for content in wanted {
-            self.upload(disk, content, &mut budget, &mut requests)?;
+            self.upload(content, &mut budget, &mut requests)?;
         }
         Ok(requests)
     }
@@ -867,19 +924,22 @@ impl Client {
     }
 
     /// Folders above a node on the server once this batch is done.
-    fn parents_after<'a>(
-        &'a self,
-        id: NodeId,
-        batch: &'a BTreeMap<NodeId, Action>,
-    ) -> impl Iterator<Item = NodeId> + 'a {
-        let up = move |id: &NodeId| match batch.get(id) {
-            _ if *id == ROOT => None,
-            Some(Action::Create { parent, .. } | Action::Move { parent, .. }) => Some(*parent),
-            _ => self.state.synced.get(id).map(|n| n.parent),
-        };
-        // Moves made elsewhere can form a loop here until the server decides.
-        let limit = self.state.synced.len() + self.state.records.len();
-        std::iter::successors(up(&id), up).take(limit)
+    fn parents_after(&self, id: NodeId, batch: &BTreeMap<NodeId, Action>) -> Vec<NodeId> {
+        let mut above = Vec::new();
+        let mut at = id;
+        while at != ROOT {
+            let parent = match batch.get(&at) {
+                Some(Action::Create { parent, .. } | Action::Move { parent, .. }) => Some(*parent),
+                _ => self.synced(at).map(|n| n.parent),
+            };
+            match parent {
+                // Moves made elsewhere can form a loop here until the server decides.
+                Some(parent) if !above.contains(&parent) => above.push(parent),
+                _ => break,
+            }
+            at = above[above.len() - 1];
+        }
+        above
     }
 
     /// The new parent lies inside this node and has yet to be moved out.
@@ -913,8 +973,9 @@ impl Client {
         // A change sent before only waits for others sent before. Newer ones
         // may be waiting for it.
         let sent = self.state.records[&id].inflight.is_some();
-        let around = self.state.around_name(parent, name);
-        around.iter().filter_map(|at| self.state.records.get(at)).filter(|r| r.id != id).any(|r| {
+        let around = self.around_name(parent, name);
+        let records = around.iter().filter_map(|(at, synced)| Some((self.state.records.get(at)?, synced)));
+        records.filter(|(r, _)| r.id != id).any(|(r, synced)| {
             let leaving = || {
                 if sent {
                     r.sending(|a| matches!(a, Action::Move { .. } | Action::Delete { .. }))
@@ -922,8 +983,7 @@ impl Client {
                     r.deleted || r.own_place()
                 }
             };
-            let there =
-                self.state.synced.get(&r.id).is_some_and(|n| !n.deleted && n.parent == parent && n.name == name);
+            let there = synced.as_ref().is_some_and(|n| !n.deleted && n.parent == parent && n.name == name);
             // A change on its way may already have taken the name.
             let arriving = r.sending(|a| match a {
                 Action::Create { parent: p, name: n, .. } | Action::Move { parent: p, name: n, .. } => {
@@ -937,17 +997,17 @@ impl Client {
 
     /// A folder can go only when everything we moved or deleted from it goes too.
     fn still_filled(&self, folder: NodeId, batch: &BTreeMap<NodeId, Action>) -> bool {
-        let around = self.state.around(folder);
+        let around = self.around(folder);
         let sent = self.state.records[&folder].inflight.is_some();
-        let mut others = around.iter().filter_map(|at| self.state.records.get(at)).filter(|r| r.id != folder);
-        others.any(|r| {
+        let records = around.iter().filter_map(|(at, synced)| Some((self.state.records.get(at)?, synced)));
+        records.filter(|(r, _)| r.id != folder).any(|(r, synced)| {
             if sent && !r.sending(|a| matches!(a, Action::Move { .. } | Action::Delete { .. })) {
                 // As with names: a change sent before never waits for newer
                 // ones. If something was added meanwhile, the folder stays.
                 return false;
             }
             let inside = r.parent == folder
-                || self.state.synced.get(&r.id).is_some_and(|n| !n.deleted && n.parent == folder)
+                || synced.as_ref().is_some_and(|n| !n.deleted && n.parent == folder)
                 || r.sending(
                     |a| matches!(a, Action::Create { parent, .. } | Action::Move { parent, .. } if *parent == folder),
                 );
@@ -969,11 +1029,11 @@ impl Client {
                 let new = |id: &NodeId| matches!(batch.get(id), Some(Action::Create { .. }));
                 let above = self.parents_after(*id, &batch);
                 match action {
-                    Action::Create { .. } => (0, above.take_while(new).count(), *id),
+                    Action::Create { .. } => (0, above.iter().take_while(|id| new(id)).count(), *id),
                     Action::Move { .. } | Action::SetContent { .. } | Action::SetAttributes { .. } => {
-                        (1, above.count(), *id)
+                        (1, above.len(), *id)
                     }
-                    Action::Delete { .. } => (2, usize::MAX - above.count(), *id),
+                    Action::Delete { .. } => (2, usize::MAX - above.len(), *id),
                 }
             })
             .collect();
@@ -981,22 +1041,16 @@ impl Client {
         order.into_iter().map(|(_, _, id)| (id, batch.remove(&id).expect("each once"))).collect()
     }
 
-    fn upload(
-        &mut self,
-        disk: &mut impl ClientDisk,
-        content: Content,
-        budget: &mut u64,
-        requests: &mut Vec<Request>,
-    ) -> Result<()> {
+    fn upload(&mut self, content: Content, budget: &mut u64, requests: &mut Vec<Request>) -> Result<()> {
         if let Some(Upload::Missing(offsets)) = self.uploads.get(&content) {
             for offset in offsets {
                 if *budget == 0 {
                     break;
                 }
                 let len = content.size.saturating_sub(*offset).min(self.limits.part_size);
-                let Some(bytes) = disk.read_content(content, *offset, len)? else {
+                let Some(bytes) = self.disk.read_content(content, *offset, len)? else {
                     // Something outside this program has damaged it.
-                    return self.not_uploaded(disk, content, Refusal::Unreadable);
+                    return self.not_uploaded(content, Refusal::Unreadable);
                 };
                 *budget = budget.saturating_sub(len.max(1));
                 requests.push(Request::Part { content, offset: *offset, bytes });
@@ -1008,25 +1062,48 @@ impl Client {
     }
 
     /// Stops trying until the user asks for it.
-    fn not_uploaded(&mut self, disk: &mut impl ClientDisk, content: Content, reason: Refusal) -> Result<()> {
+    fn not_uploaded(&mut self, content: Content, reason: Refusal) -> Result<()> {
         self.uploads.remove(&content);
         let affected = self.state.records.values().filter(|r| r.uses(content));
         let writes = affected.map(|r| ClientWrite::Record(Record { attention: Some(reason), ..r.clone() })).collect();
-        self.commit(disk, writes)
+        self.commit(writes)
     }
 
-    pub fn handle(&mut self, disk: &mut impl ClientDisk, response: Response) -> Result<()> {
+    fn news(&self, nodes: Vec<Node>) -> Vec<ClientWrite> {
+        nodes.into_iter().filter(|n| self.is_news(n)).map(ClientWrite::Synced).collect()
+    }
+
+    pub fn handle(&mut self, response: Response) -> Result<()> {
         match response {
-            Response::Feed { since, upto, nodes } => {
+            Response::Feed { since, upto, complete, nodes } => {
                 if since != self.state.cursor {
                     return Ok(()); // An old answer.
                 }
-                let mut writes: Vec<ClientWrite> =
-                    nodes.into_iter().filter(|n| self.is_news(n)).map(ClientWrite::Synced).collect();
+                let mut writes = self.news(nodes);
                 if upto != since {
                     writes.push(ClientWrite::Cursor(upto));
                 }
-                self.commit(disk, writes)
+                if complete && !self.state.listed {
+                    writes.push(ClientWrite::Listed);
+                    self.loaded.clear();
+                    self.loading.clear();
+                }
+                self.commit(writes)
+            }
+            Response::Folder { folder, after, complete, nodes } => {
+                if self.is_loaded(folder) || self.loading.get(&folder).map_or("", String::as_str) != after {
+                    return Ok(()); // An old answer.
+                }
+                // The folder itself may follow after what is inside.
+                let last = nodes.iter().rfind(|n| n.id != folder).map(|n| n.name.clone());
+                self.commit(self.news(nodes))?;
+                if complete {
+                    self.loading.remove(&folder);
+                    self.loaded.insert(folder);
+                } else {
+                    self.loading.extend(last.map(|name| (folder, name)));
+                }
+                Ok(())
             }
             Response::Missing { content, offsets } => {
                 if let Some(upload) = self.uploads.get_mut(&content) {
@@ -1034,10 +1111,10 @@ impl Client {
                 }
                 Ok(())
             }
-            Response::Denied { content } => self.not_uploaded(disk, content, Refusal::NoAccess),
+            Response::Denied { content } => self.not_uploaded(content, Refusal::NoAccess),
             Response::Results(results) => {
                 for (id, outcome) in results {
-                    self.answered(disk, id, outcome)?;
+                    self.answered(id, outcome)?;
                 }
                 Ok(())
             }
@@ -1045,10 +1122,10 @@ impl Client {
     }
 
     fn is_news(&self, node: &Node) -> bool {
-        self.state.synced.get(&node.id).is_none_or(|old| node.seq > old.seq)
+        self.synced(node.id).is_none_or(|old| node.seq > old.seq)
     }
 
-    fn answered(&mut self, disk: &mut impl ClientDisk, id: ChangeId, outcome: Outcome) -> Result<()> {
+    fn answered(&mut self, id: ChangeId, outcome: Outcome) -> Result<()> {
         let Some(node) = self.state.sending.get(&id) else {
             return Ok(()); // Answered before.
         };
@@ -1063,8 +1140,8 @@ impl Client {
             Outcome::NeedContent => {
                 if let Some(content) = record.inflight.and_then(|c| c.action.content()) {
                     self.uploads.remove(&content);
-                    if !disk.is_intact(content)? {
-                        return self.not_uploaded(disk, content, Refusal::Unreadable);
+                    if !self.disk.is_intact(content)? {
+                        return self.not_uploaded(content, Refusal::Unreadable);
                     }
                 }
                 return Ok(());
@@ -1072,7 +1149,7 @@ impl Client {
             Outcome::Refused(reason) => {
                 // The change stays as it is, so sending it again is safe.
                 record.attention = Some(*reason);
-                return self.save_record(disk, record, writes);
+                return self.save_record(record, writes);
             }
             _ => {}
         }
@@ -1086,6 +1163,9 @@ impl Client {
                 match change.action {
                     Action::Create { .. } => {
                         record.created = false;
+                        if node.kind == Kind::Folder && !self.state.listed {
+                            self.loaded.insert(node.id);
+                        }
                         record.base_content = node.content_version;
                         record.base_place = node.place_version;
                     }
@@ -1119,7 +1199,7 @@ impl Client {
                     } else {
                         writes.push(ClientWrite::Record(ours));
                     }
-                } else if record.deleted && !self.state.synced.contains_key(&copy.id) {
+                } else if record.deleted && self.synced(copy.id).is_none() {
                     writes.push(ClientWrite::Record(Record { deleted: true, ..Record::of(&copy) }));
                 } else if record.touched && !self.state.records.contains_key(&copy.id) {
                     let attributes = record.attributes;
@@ -1134,11 +1214,11 @@ impl Client {
             Outcome::Merged(node) => {
                 learn(&mut writes, &node);
                 self.merge(record, &node, &mut writes);
-                return self.commit(disk, writes);
+                return self.commit(writes);
             }
         }
         writes.push(if record.finished() { ClientWrite::DropRecord(record.id) } else { ClientWrite::Record(record) });
-        self.commit(disk, writes)
+        self.commit(writes)
     }
 
     /// Keeps the content of a record as a new file. It always gets a new ID:

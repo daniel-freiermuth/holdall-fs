@@ -5,6 +5,6 @@
 
 pub mod client;
 pub mod disk;
-mod places;
+pub mod places;
 pub mod protocol;
 pub mod server;

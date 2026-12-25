@@ -3,7 +3,10 @@
 //! Every test runs in its own namespace, so it needs no special rights and
 //! leaves no mounts behind. `SEED=42` repeats one random run.
 
+use fileserver_core::protocol::{Attributes, Content, Kind, Node, NodeId, ROOT};
+use fileserver_core::server::ServerWrite;
 use fileserver_simulator::Rng;
+use fileserver_storage::Db;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -25,7 +28,7 @@ fn isolated(test: &str) -> bool {
         .args(["--user", "--map-root-user", "--mount", "--net", "--pid", "--fork", "--kill-child", "--mount-proc"])
         .args(["sh", "-c", "ip link set lo up && exec \"$0\" \"$@\""])
         .arg(std::env::current_exe().expect("a test has a path"))
-        .args(["--exact", test, "--nocapture"])
+        .args(["--exact", test, "--nocapture", "--include-ignored"])
         .env(INSIDE, "1")
         .status()
         .expect("unshare is installed");
@@ -451,6 +454,151 @@ fn a_kill_during_a_write_keeps_the_old_file_and_the_new_part() {
     drop(file);
     let one = world.start("one");
     assert_eq!(fs::read(one.join("report.txt")).unwrap(), b"new, complete");
+}
+
+/// Fills the server's database without the detour through a client. The last
+/// folder is the one the client hears of last.
+fn seed_server(world: &mut World, folders: u32, files: u32) {
+    world.kill_server();
+    fs::create_dir_all(world.root.join("server")).unwrap();
+    let mut db: Db<ServerWrite> = Db::open(&world.root.join("server/server.db")).unwrap();
+    let mut seq = 0;
+    let mut writes = Vec::new();
+    let mut number = 0;
+    let mut add = |db: &mut Db<ServerWrite>, last: bool, parent, name, content: Option<Content>| {
+        seq += 1;
+        number += 1;
+        let id = NodeId { device: 0, number };
+        let kind = if content.is_some() { Kind::File } else { Kind::Folder };
+        let attributes = Attributes { modified: 1, executable: false };
+        let versions = (seq, seq);
+        writes.push(ServerWrite::Node(Node {
+            id,
+            parent,
+            name,
+            kind,
+            content,
+            attributes,
+            deleted: false,
+            content_version: versions.0,
+            place_version: versions.1,
+            seq,
+        }));
+        if let Some(content) = content {
+            writes.push(ServerWrite::Content(content));
+            writes.push(ServerWrite::Version(id, seq, content));
+        }
+        if writes.len() > 100_000 || last {
+            writes.push(ServerWrite::Counters { seq, next_node: number + 1 });
+            db.commit(&writes).unwrap();
+            writes.clear();
+        }
+        id
+    };
+    for folder in 0..folders {
+        // The first one is large.
+        let files = if folder == 0 { 10_000 } else { files };
+        let id = add(&mut db, false, ROOT, format!("Folder {folder:06}"), None);
+        for file in 0..files {
+            let name = format!("Holiday {folder} photo {file:05}.jpg");
+            let content = Content::of(name.as_bytes());
+            add(&mut db, folder + 1 == folders && file + 1 == files, id, name, Some(content));
+        }
+    }
+    drop(db);
+    world.start_server();
+}
+
+#[test]
+fn folders_open_before_the_list_is_complete() {
+    if !isolated("folders_open_before_the_list_is_complete") {
+        return;
+    }
+    let mut world = World::new("loading");
+    seed_server(&mut world, 3_000, 100);
+    let one = world.start("one");
+    let loading = |world: &World| world.status("one").contains("Still loading");
+
+    let last = one.join("Folder 002999");
+    assert_eq!(fs::read_dir(&last).unwrap().count(), 100);
+    assert!(last.join("Holiday 2999 photo 00042.jpg").exists());
+    fs::write(last.join("new.txt"), "early").unwrap();
+    fs::create_dir(one.join("own")).unwrap();
+    fs::write(one.join("own/new.txt"), "early").unwrap();
+    assert_eq!(fs::read_dir(one.join("own")).unwrap().count(), 1);
+
+    // What isn't known must be an error, never an empty folder.
+    world.kill_server();
+    wait_or("the lost connection", || world.status("one").contains("Not connected"), || world.status("one"));
+    assert!(loading(&world), "too fast to test anything: {}", world.status("one"));
+    let unknown = one.join("Folder 002998");
+    fs::read_dir(&unknown).expect_err("the content isn't known");
+    fs::write(unknown.join("new.txt"), "?").expect_err("the name may be taken");
+    fs::remove_dir(&unknown).expect_err("it isn't empty");
+    assert_eq!(fs::read_dir(&last).unwrap().count(), 101);
+
+    // Also after a restart without a connection.
+    world.kill("one");
+    world.start("one");
+    fs::read_dir(&unknown).expect_err("the content isn't known");
+    assert_eq!(fs::read(last.join("new.txt")).unwrap(), b"early");
+
+    world.start_server();
+    world.wait_until_safe("one");
+    assert_eq!(fs::read_dir(&unknown).unwrap().count(), 100);
+    assert_eq!(fs::read_dir(&last).unwrap().count(), 101);
+    assert_eq!(fs::read_dir(&one).unwrap().count(), 3_001);
+}
+
+/// Measures instead of testing. `cargo test --release -p fileserver-client
+/// --test folder millions -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn millions_of_files() {
+    if std::env::var_os(INSIDE).is_none() {
+        isolated("millions_of_files");
+        return;
+    }
+    fn timed<T>(what: &str, work: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let result = work();
+        println!("{what:<50} {:>10.1} ms", start.elapsed().as_secs_f64() * 1000.0);
+        result
+    }
+    fn memory(process: &Child) -> String {
+        let status = fs::read_to_string(format!("/proc/{}/status", process.id())).unwrap();
+        status.lines().filter(|l| l.starts_with("VmHWM") || l.starts_with("VmRSS")).collect::<Vec<_>>().join(", ")
+    }
+    let mut world = World::new("millions");
+    timed("creating 3 million files", || seed_server(&mut world, 250_000, 12));
+    let started = Instant::now();
+    let one = timed("first start until the folder is there", || world.start("one"));
+    let count = |folder: &str| fs::read_dir(one.join(folder)).unwrap().count();
+    assert_eq!(timed("folder with 10,000 files, not loaded yet", || count("Folder 000000")), 10_000);
+    assert_eq!(timed("last folder, not loaded yet", || count("Folder 249999")), 12);
+    timed("saving a file there", || fs::write(one.join("Folder 249999/new.txt"), "early").unwrap());
+    while world.status("one") != "Connected\nAll safe\n" {
+        assert!(started.elapsed() < Duration::from_secs(900), "{}", world.status("one"));
+        sleep(Duration::from_millis(100));
+    }
+    println!("complete list after {:.1} s", started.elapsed().as_secs_f64());
+    println!("client: {}", memory(&world.clients["one"]));
+    println!("server: {}", memory(world.server.as_ref().unwrap()));
+    assert_eq!(timed("folder with 10,000 files", || count("Folder 000000")), 10_000);
+    assert_eq!(timed("typical folder", || count("Folder 123456")), 12);
+    assert_eq!(timed("root with 250,000 folders", || count("")), 250_000);
+    timed("saving a file", || fs::write(one.join("Folder 123456/new.txt"), "new").unwrap());
+    let sizes = [world.data("one").join("client.db"), world.root.join("server/server.db")];
+    println!("databases: {:?} MB", sizes.map(|p| fs::metadata(p).unwrap().len() / 1_000_000));
+    world.kill("one");
+    timed("starting again", || world.start("one"));
+    world.kill_server();
+    timed("starting the server again", || {
+        world.start_server();
+        while std::net::TcpStream::connect("127.0.0.1:7070").is_err() {
+            sleep(Duration::from_millis(5));
+        }
+    });
 }
 
 /// Numbers of a new data folder start again. Without the check, the server

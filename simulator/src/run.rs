@@ -1,8 +1,10 @@
 use crate::Rng;
 use crate::disk::{Crash, SimDisk};
-use fileserver_core::client::{self, Client, ClientState, Error, View};
+use crate::tables::{ClientTables, ServerTables};
+use fileserver_core::client::{self, Client, Error, View};
+use fileserver_core::disk::{ClientLists, Database};
 use fileserver_core::protocol::*;
-use fileserver_core::server::{self, Server, ServerState};
+use fileserver_core::server::{self, Server};
 use std::collections::{BTreeMap, BTreeSet};
 
 const PART: u64 = 5;
@@ -34,6 +36,10 @@ pub struct Stats {
     pub conflict_copies: usize,
     pub merges: usize,
     pub deletes_undone: usize,
+    pub new_devices: usize,
+    pub folders_requested: usize,
+    /// Operations before the complete list was known.
+    pub early_operations: usize,
 }
 
 impl std::ops::AddAssign for Stats {
@@ -49,6 +55,9 @@ impl std::ops::AddAssign for Stats {
         self.conflict_copies += o.conflict_copies;
         self.merges += o.merges;
         self.deletes_undone += o.deletes_undone;
+        self.new_devices += o.new_devices;
+        self.folders_requested += o.folders_requested;
+        self.early_operations += o.early_operations;
     }
 }
 
@@ -65,11 +74,23 @@ struct Effect {
 }
 
 struct Machine {
-    disk: SimDisk<ClientState>,
-    client: Client,
+    /// Changes when a new laptop takes the place of an old one.
+    device: u32,
+    client: Client<SimDisk<ClientTables>>,
+    /// The server's last change when this device was added.
+    added: Seq,
+    /// The server's last change when each folder was first asked for.
+    asked: BTreeMap<NodeId, Seq>,
     /// Effects a power cut may still undo.
     recent: Vec<Effect>,
     has_access: bool,
+}
+
+impl Machine {
+    fn new(device: u32, added: Seq) -> Self {
+        let (client, _) = Client::start(SimDisk::default(), device, CLIENT).expect("no crash armed");
+        Self { device, client, added, asked: BTreeMap::new(), recent: Vec::new(), has_access: true }
+    }
 }
 
 enum Message {
@@ -83,9 +104,9 @@ struct World {
     /// Messages delivered per network step; varies between runs.
     network_speed: usize,
     machines: Vec<Machine>,
-    server_disk: SimDisk<ServerState>,
-    server: Server,
+    server: Server<SimDisk<ServerTables>>,
     network: Vec<Message>,
+    last_device: u32,
     next_token: u64,
     /// Everything ever saved, computed from what the user wrote.
     written: BTreeSet<Content>,
@@ -97,24 +118,17 @@ struct World {
 }
 
 pub fn run(seed: u64, config: Config) -> Stats {
-    let mut server_disk = SimDisk::default();
-    let server = Server::start(&mut server_disk, SERVER).expect("no crash armed");
-    let machines = (0..config.clients)
-        .map(|i| {
-            let mut disk = SimDisk::default();
-            let (client, _) = Client::start(&mut disk, i as u32 + 1, CLIENT).expect("no crash armed");
-            Machine { disk, client, recent: Vec::new(), has_access: true }
-        })
-        .collect();
+    let server = Server::start(SimDisk::default(), SERVER).expect("no crash armed");
+    let machines = (0..config.clients).map(|i| Machine::new(i as u32 + 1, 0)).collect();
     let mut rng = Rng::new(seed);
     let mut world = World {
         network_speed: [1, 3, 12][rng.below(3)],
         rng,
         config,
         machines,
-        server_disk,
         server,
         network: Vec::new(),
+        last_device: config.clients as u32,
         next_token: 0,
         written: BTreeSet::from([Content::of(COMMON)]),
         saved: BTreeMap::new(),
@@ -129,9 +143,9 @@ pub fn run(seed: u64, config: Config) -> Stats {
     world.stats
 }
 
-fn tree(client: &Client) -> Tree {
-    fn walk(client: &Client, folder: NodeId, path: &str, out: &mut Tree) {
-        for v in client.children(folder) {
+fn tree(client: &Client<SimDisk<ClientTables>>) -> Tree {
+    fn walk(client: &Client<SimDisk<ClientTables>>, folder: NodeId, path: &str, out: &mut Tree) {
+        for v in client.known_children(folder) {
             let path = format!("{path}/{}", v.name);
             assert!(out.insert(path.clone(), (v.content, v.attributes)).is_none(), "two entries named {path}");
             if v.kind == Kind::Folder {
@@ -155,9 +169,10 @@ impl World {
                     self.deliver();
                 }
             }
-            86..87 => {
+            86 if self.config.clients > 1 && self.rng.percent(60) => self.replace_device(i),
+            86 => {
                 let m = &mut self.machines[i];
-                if m.client.retry(&mut m.disk).is_err() {
+                if m.client.retry().is_err() {
                     self.crash_client(i, None);
                 }
             }
@@ -168,7 +183,7 @@ impl World {
             }
             88..91 => {
                 let m = &mut self.machines[i];
-                if m.client.flush(&mut m.disk).is_err() {
+                if m.client.flush().is_err() {
                     self.crash_client(i, None);
                 } else {
                     m.recent.clear();
@@ -176,17 +191,28 @@ impl World {
             }
             91..94 => {
                 let n = self.rng.below(25);
-                self.machines[i].disk.arm(n);
+                self.machines[i].client.disk.arm(n);
             }
             94..95 => self.crash_client(i, None),
             95..97 => {
                 let n = self.rng.below(12);
-                self.server_disk.arm(n);
+                self.server.disk.arm(n);
             }
             97..98 => self.crash_server(),
             // Access comes back faster than it goes, or little would happen.
             98 => self.machines[i].has_access = false,
             _ => self.machines.iter_mut().for_each(|m| m.has_access = true),
+        }
+    }
+
+    /// A new laptop starts with an empty list.
+    fn replace_device(&mut self, i: usize) {
+        let m = &self.machines[i];
+        if m.client.state().records.is_empty() && m.client.is_durable() {
+            self.stats.new_devices += 1;
+            self.last_device += 1;
+            self.machines[i] = Machine::new(self.last_device, self.server.state().seq);
+            self.network.retain(|m| !matches!(m, Message::ToServer(at, _) | Message::ToClient(at, _) if *at == i));
         }
     }
 
@@ -211,7 +237,7 @@ impl World {
         let mut all = Vec::new();
         let mut folders = vec![ROOT];
         while let Some(folder) = folders.pop() {
-            for v in self.machines[i].client.children(folder) {
+            for v in self.machines[i].client.known_children(folder) {
                 if v.kind == Kind::Folder {
                     folders.push(v.id);
                 }
@@ -229,7 +255,46 @@ impl World {
         }
     }
 
+    /// What a program sees may be old, but never incomplete.
+    fn check_folders(&self, i: usize) {
+        let Machine { client, asked, device, added, .. } = &self.machines[i];
+        let server = &self.server.disk.lists().nodes;
+        let synced = |id| client.disk.lists().synced(id);
+        let state = client.state();
+        assert!(!state.listed || state.cursor >= *added, "the list was taken for complete too early");
+        let folders = server.values().filter(|n| n.kind == Kind::Folder).map(|n| n.id);
+        for folder in folders.chain([ROOT]) {
+            let nothing = client.lookup(folder, "never used");
+            if client.children(folder).is_err() {
+                assert_eq!(nothing, Err(Error::NotLoaded(folder)), "a missing name may be unknown");
+                continue;
+            }
+            assert_eq!(nothing, Ok(None));
+            let known_until = match asked.get(&folder) {
+                _ if state.listed => state.cursor,
+                Some(seq) => *seq,
+                // Our own new folder.
+                None if folder.device == *device => 0,
+                None => panic!("{folder:?} was never asked for"),
+            };
+            if let Some(n) = server.get(&folder).filter(|n| n.seq <= known_until) {
+                assert_eq!(synced(folder).as_ref(), Some(n), "an opened folder is outdated");
+            }
+            for n in server.values().filter(|n| n.parent == folder && !n.deleted && n.seq <= known_until) {
+                assert_eq!(synced(n.id).as_ref(), Some(n), "an opened folder is incomplete");
+                if !state.records.contains_key(&n.id) {
+                    let found = client.lookup(folder, &n.name).expect("loaded").expect("it exists");
+                    let local = |id| state.records.contains_key(&id) || synced(id).is_some_and(|n| n.deleted);
+                    assert!(found.id == n.id || local(found.id), "found an old file");
+                }
+            }
+        }
+    }
+
     fn operate(&mut self, i: usize) {
+        if !self.machines[i].client.state().listed || self.rng.percent(5) {
+            self.check_folders(i);
+        }
         self.stats.operations += 1;
         let before = self.expected.is_some().then(|| tree(&self.machines[i].client));
         let mut effect = Effect::default();
@@ -241,19 +306,20 @@ impl World {
             0..2 => {
                 let folder = self.any_folder(i);
                 let m = &mut self.machines[i];
-                m.client.create_folder(&mut m.disk, folder, name, attributes).map(|_| ())
+                m.client.create_folder(folder, name, attributes).map(|_| ())
             }
             2..7 => {
                 let folder = self.any_folder(i);
                 let bytes = self.token();
                 effect.saved = Some(Content::of(&bytes));
                 match self.machines[i].client.lookup(folder, name) {
-                    None => {
+                    Err(e) => Err(e),
+                    Ok(None) => {
                         let m = &mut self.machines[i];
-                        m.client.create_file(&mut m.disk, folder, name, bytes, attributes).map(|_| ())
+                        m.client.create_file(folder, name, bytes, attributes).map(|_| ())
                     }
-                    Some(v) if v.kind == Kind::Folder => Err(Error::Exists),
-                    Some(v) => {
+                    Ok(Some(v)) if v.kind == Kind::Folder => Err(Error::Exists),
+                    Ok(Some(v)) => {
                         effect.replaced = v.content;
                         effect.node = Some(v.id);
                         let handle = self.machines[i].client.open(v.id).expect("just seen");
@@ -262,7 +328,7 @@ impl World {
                             self.deliver_to_open(i);
                         }
                         let m = &mut self.machines[i];
-                        m.client.close(&mut m.disk, handle, bytes, attributes).map(|_| ())
+                        m.client.close(handle, bytes, attributes).map(|_| ())
                     }
                 }
             }
@@ -270,11 +336,12 @@ impl World {
                 None => Ok(()),
                 Some(v) => {
                     let folder = self.any_folder(i);
-                    let target = self.machines[i].client.lookup(folder, name).filter(|t| t.id != v.id);
+                    let target = self.machines[i].client.lookup(folder, name).ok().flatten();
+                    let target = target.filter(|t| t.id != v.id);
                     effect.node = target.as_ref().map(|t| t.id);
                     effect.replaced = target.and_then(|t| t.content);
                     let m = &mut self.machines[i];
-                    m.client.rename(&mut m.disk, v.id, folder, name)
+                    m.client.rename(v.id, folder, name)
                 }
             },
             9 => match self.any_node(i) {
@@ -283,19 +350,20 @@ impl World {
                     effect.replaced = v.content;
                     effect.node = Some(v.id);
                     let m = &mut self.machines[i];
-                    m.client.remove(&mut m.disk, v.id)
+                    m.client.remove(v.id)
                 }
             },
             _ => match self.any_node(i) {
                 None => Ok(()),
                 Some(v) => {
                     let m = &mut self.machines[i];
-                    m.client.set_attributes(&mut m.disk, v.id, attributes)
+                    m.client.set_attributes(v.id, attributes)
                 }
             },
         };
         match result {
             Ok(()) => {
+                self.stats.early_operations += usize::from(!self.machines[i].client.state().listed);
                 self.happened(&effect);
                 self.machines[i].recent.push(effect);
                 if self.expected.is_some() {
@@ -318,6 +386,13 @@ impl World {
                     );
                     self.expected = Some(now);
                 }
+            }
+            Err(Error::NotLoaded(folder)) => {
+                self.stats.folders_requested += 1;
+                let seq = self.server.state().seq;
+                self.machines[i].asked.entry(folder).or_insert(seq);
+                let request = self.machines[i].client.load_request(folder).expect("it isn't loaded");
+                self.network.push(Message::ToServer(i, request));
             }
             Err(_) => {}
         }
@@ -342,11 +417,17 @@ impl World {
             Crash::Power => self.stats.power_cuts += 1,
         }
         let m = &mut self.machines[i];
-        m.disk.crash(crash, &mut self.rng);
-        let (client, _) = Client::start(&mut m.disk, i as u32 + 1, CLIENT).expect("no crash armed");
-        m.client = client;
+        m.client.disk.crash(crash, &mut self.rng);
+        m.client.restart().expect("no crash armed");
+        m.asked.clear();
+        // Nobody waits for these any more.
+        self.network.retain(|message| match message {
+            Message::ToServer(to, Request::Folder { .. }) | Message::ToClient(to, Response::Folder { .. }) => *to != i,
+            _ => true,
+        });
+        let m = &mut self.machines[i];
         for hash in m.client.unconfirmed() {
-            let intact = m.disk.peek(hash).is_some_and(|b| Content::of(b) == hash);
+            let intact = m.client.disk.peek(hash).is_some_and(|b| Content::of(b) == hash);
             assert!(intact, "pending content {hash:?} is damaged after a restart");
         }
 
@@ -380,15 +461,15 @@ impl World {
     fn crash_server(&mut self) {
         self.stats.server_crashes += 1;
         let crash = if self.config.power_cuts && self.rng.percent(50) { Crash::Power } else { Crash::Process };
-        self.server_disk.crash(crash, &mut self.rng);
-        self.server = Server::start(&mut self.server_disk, SERVER).expect("no crash armed");
+        self.server.disk.crash(crash, &mut self.rng);
+        self.server.restart().expect("no crash armed");
     }
 
     // ---- Network ----
 
     fn poll(&mut self, i: usize) {
         let m = &mut self.machines[i];
-        match m.client.poll(&mut m.disk) {
+        match m.client.poll() {
             Err(_) => self.crash_client(i, None),
             Ok(requests) => {
                 assert!(m.client.is_durable(), "sent something that is not durable");
@@ -432,8 +513,8 @@ impl World {
         };
         let Message::ToClient(_, response) = self.network.swap_remove(at) else { unreachable!() };
         let m = &mut self.machines[i];
-        m.disk.disarm();
-        m.client.handle(&mut m.disk, response).expect("no crash armed");
+        m.client.disk.disarm();
+        m.client.handle(response).expect("no crash armed");
     }
 
     fn receive(&mut self, message: Message) {
@@ -446,7 +527,7 @@ impl World {
                     }
                     _ => Vec::new(),
                 };
-                match self.server.handle(&mut self.server_disk, access, i as u32 + 1, request) {
+                match self.server.handle(access, self.machines[i].device, request) {
                     Err(_) => self.crash_server(),
                     Ok(None) => {}
                     Ok(Some(response)) => {
@@ -472,7 +553,7 @@ impl World {
             }
             Message::ToClient(i, response) => {
                 let m = &mut self.machines[i];
-                if m.client.handle(&mut m.disk, response).is_err() {
+                if m.client.handle(response).is_err() {
                     self.crash_client(i, None);
                 }
             }
@@ -483,9 +564,9 @@ impl World {
 
     /// Everything works again; all changes must now reach everyone.
     fn settle(&mut self) {
-        self.server_disk.disarm();
+        self.server.disk.disarm();
         for m in &mut self.machines {
-            m.disk.disarm();
+            m.client.disk.disarm();
             m.client.set_held(BTreeSet::new());
             m.has_access = true;
         }
@@ -496,9 +577,13 @@ impl World {
             }
             let seq = self.server.state().seq;
             for m in &mut self.machines {
-                m.client.retry(&mut m.disk).expect("no crash armed");
+                m.client.retry().expect("no crash armed");
             }
-            if self.machines.iter().all(|m| m.client.state().records.is_empty() && m.client.state().cursor == seq) {
+            let done = |m: &Machine| {
+                let state = m.client.state();
+                state.records.is_empty() && state.listed && state.cursor == seq
+            };
+            if self.machines.iter().all(done) {
                 return;
             }
             for i in 0..self.machines.len() {
@@ -510,20 +595,20 @@ impl World {
     }
 
     fn check(&mut self) {
-        let state = self.server.state();
-        let live: Vec<&Node> = state.nodes.values().filter(|n| !n.deleted && n.id != ROOT).collect();
+        let tables = self.server.disk.lists();
+        let live: Vec<&Node> = tables.nodes.values().filter(|n| !n.deleted && n.id != ROOT).collect();
 
-        for (_, _, hash) in &state.versions {
-            let bytes = self.server_disk.peek(*hash).expect("a version has lost its content");
+        for (_, _, hash) in &tables.versions {
+            let bytes = self.server.disk.peek(*hash).expect("a version has lost its content");
             assert_eq!(Content::of(bytes), *hash, "stored content is damaged");
         }
         for n in &live {
-            assert!(!state.nodes[&n.parent].deleted, "{n:?} lies in a deleted folder");
+            assert!(n.parent == ROOT || !tables.nodes[&n.parent].deleted, "{n:?} lies in a deleted folder");
             let (mut at, mut depth) = (n.id, 0);
             while at != ROOT {
-                at = state.nodes[&at].parent;
+                at = tables.nodes[&at].parent;
                 depth += 1;
-                assert!(depth <= state.nodes.len(), "{n:?} lies in a loop");
+                assert!(depth <= tables.nodes.len(), "{n:?} lies in a loop");
             }
             if let Some(content) = n.content {
                 assert!(self.written.contains(&content), "nobody wrote the content of {n:?}");
@@ -546,17 +631,33 @@ impl World {
         if let Some(expected) = &self.expected {
             assert_eq!(*expected, trees[0], "result differs from what the user did");
         }
+        let mut new = Machine::new(self.last_device + 1, 0);
+        let mut folders = vec![ROOT];
+        while let Some(folder) = folders.pop() {
+            assert_eq!(new.client.children(folder), Err(Error::NotLoaded(folder)), "shown before it is known");
+            load(&mut self.server, &mut new, folder);
+            let children = new.client.children(folder).expect("just loaded");
+            folders.extend(children.iter().filter(|v| v.kind == Kind::Folder).map(|v| v.id));
+        }
+        assert_eq!(tree(&new.client), trees[0], "folders opened before the complete list differ");
         for m in &self.machines {
             assert!(m.client.state().trash.is_empty() || !m.client.is_durable(), "content is never cleaned up");
         }
     }
 }
 
-fn visible_files(client: &Client) -> BTreeSet<(NodeId, Content)> {
+fn load(server: &mut Server<SimDisk<ServerTables>>, machine: &mut Machine, folder: NodeId) {
+    while let Some(request) = machine.client.load_request(folder) {
+        let response = server.handle(true, machine.device, request).expect("no crash armed");
+        machine.client.handle(response.expect("always answered")).expect("no crash armed");
+    }
+}
+
+fn visible_files(client: &Client<SimDisk<ClientTables>>) -> BTreeSet<(NodeId, Content)> {
     let mut found = BTreeSet::new();
     let mut folders = vec![ROOT];
     while let Some(folder) = folders.pop() {
-        for v in client.children(folder) {
+        for v in client.known_children(folder) {
             found.extend(v.content.map(|c| (v.id, c)));
             if v.kind == Kind::Folder {
                 folders.push(v.id);

@@ -264,7 +264,9 @@ Real names compress differently, and file IDs add a little. For the first connec
 3. **Checksums are sent only when needed**, for example when a file is opened.
 4. Afterwards the client only asks for changes since its last known number.
 
-**A folder that isn't loaded yet is never shown as empty.** The client loads it first or, without a connection, reports an error. Otherwise programs could mistake missing knowledge for missing files.
+**A folder that isn't loaded yet is never shown as empty.** The client loads it first or, without a connection, reports an error. Otherwise programs could mistake missing knowledge for missing files. The same applies to a single name: until the folder is loaded, the client doesn't claim that a name is free.
+
+**Lists are never kept in memory completely**, neither on the client nor on the server. Only pending changes are. If the database can't be read, the process ends: treating the failure as "no such file" could lose data, while a crash is safe.
 
 The server doesn't need a separate change log. Every file and folder, including deleted ones, stores the number of its last change, so the client receives everything with a higher number. This works after any time offline, and a file changed 50 times is sent once.
 
@@ -401,10 +403,7 @@ Each milestone must pass before the next one starts.
 | 4 | **Web access, links, thumbnails** | Works on phones; links stop when a user is disabled |
 | 5 | **Trial** | Several weeks of daily use with **copies** of real files, without unexplained differences |
 
-**Status of milestone 0:** the simulator, a minimal server and a usable test folder exist. Normal programs can work in the folder, and pending changes survive kills of client and server. Still missing for this milestone:
-
-- a list of 3 million files: it is stored in SQLite, but client and server also keep it in memory,
-- working before the first list is loaded completely.
+**Status: milestone 0 is reached.** The simulator, a minimal server and a usable test folder exist. Normal programs can work in the folder, pending changes survive kills of client and server, and opened folders can be used while the first list is still loading.
 
 Limits of the test version, to be solved in later milestones:
 
@@ -414,10 +413,29 @@ Limits of the test version, to be solved in later milestones:
 - Old versions are kept, but can't be restored yet. Nothing on the server is ever deleted.
 - Symbolic links, hard links, extended attributes and permissions other than "executable" are not supported.
 - A file that stays open for a long time is not uploaded until it is closed.
+- The list is sent uncompressed and with checksums, so the first one takes several times longer over the internet than planned in section 4.
+- Pending changes are kept in memory. Copying in millions of files at once is untested.
 
-Measured on one machine without network delay: 10,000 files of 4 KB are copied into the folder in 14 s and are safe on the server almost immediately after. A 1.5 GB file takes 2 s to copy and 7 s to upload. The client needs about 25 MB of memory.
+Measured on one machine without network delay: 10,000 files of 4 KB are copied into the folder in about 16 s and are safe on the server almost immediately after. A 1.5 GB file takes 2 s to copy and 7 s to upload.
 
-**Tests:** `cargo test` runs the simulator and real processes with a real folder, which are killed at random. `SEEDS=20000 cargo test -p fileserver-simulator` runs more simulated sequences, `SEEDS=25 cargo test -p fileserver-client` more real ones, and `SEED=42` repeats one. The folder tests need `unshare`, but no special rights.
+With 3 million files in 250,000 folders:
+
+| Measured | Result |
+|---|---|
+| First start until the folder can be used | 0.2 s |
+| Opening a folder with 10,000 files that isn't loaded yet | 0.1 s |
+| Complete list | 19 s |
+| Folder with 10,000 files, once loaded | 17 ms |
+| Typical folder, once loaded | under 1 ms |
+| Starting again | 21 ms |
+| Memory of client and server | 60 MB and 48 MB |
+| Database of client and server | 472 MB and 788 MB |
+
+**Tests:** `cargo test` runs the simulator and real processes with a real folder, which are killed at random. `SEEDS=20000 cargo test -p fileserver-simulator` runs more simulated sequences, `SEEDS=25 cargo test -p fileserver-client` more real ones, and `SEED=42` repeats one. The folder tests need `unshare`, but no special rights. The measurement with 3 million files needs 2 GB of free space:
+
+```sh
+cargo test --release -p fileserver-client --test folder millions -- --ignored --nocapture
+```
 
 **Try it** with generated files only:
 

@@ -1,0 +1,145 @@
+//! The databases in memory: simple enough to be obviously right.
+
+use fileserver_core::client::{ClientState, ClientWrite};
+use fileserver_core::disk::{ClientLists, ServerLists};
+use fileserver_core::places::Places;
+use fileserver_core::protocol::*;
+use fileserver_core::server::{ServerState, ServerWrite};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub trait Tables: Clone + Default {
+    type State: Clone;
+    type Write: Clone;
+
+    fn state(&self) -> &Self::State;
+    fn write(&mut self, write: &Self::Write);
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ClientTables {
+    state: ClientState,
+    synced: BTreeMap<NodeId, Node>,
+    places: Places,
+}
+
+impl Tables for ClientTables {
+    type State = ClientState;
+    type Write = ClientWrite;
+
+    fn state(&self) -> &ClientState {
+        &self.state
+    }
+
+    fn write(&mut self, write: &ClientWrite) {
+        self.state.apply(write);
+        if let ClientWrite::Synced(n) = write {
+            if let Some(old) = self.synced.insert(n.id, n.clone()) {
+                self.places.remove(old.parent, &old.name, old.id);
+            }
+            self.places.add(n.parent, &n.name, n.id);
+        }
+    }
+}
+
+impl ClientLists for ClientTables {
+    fn synced(&self, id: NodeId) -> Option<Node> {
+        self.synced.get(&id).cloned()
+    }
+
+    fn synced_inside(&self, folder: NodeId) -> Vec<Node> {
+        self.places.inside(folder).map(|id| self.synced[&id].clone()).collect()
+    }
+
+    fn synced_named(&self, folder: NodeId, name: &str) -> Vec<Node> {
+        self.places.named(folder, name).map(|id| self.synced[&id].clone()).collect()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ServerTables {
+    state: ServerState,
+    pub nodes: BTreeMap<NodeId, Node>,
+    places: Places,
+    contents: BTreeSet<Content>,
+    pub versions: BTreeSet<(NodeId, Seq, Content)>,
+    answers: BTreeMap<ChangeId, Outcome>,
+    merged: BTreeMap<NodeId, NodeId>,
+}
+
+impl Tables for ServerTables {
+    type State = ServerState;
+    type Write = ServerWrite;
+
+    fn state(&self) -> &ServerState {
+        &self.state
+    }
+
+    fn write(&mut self, write: &ServerWrite) {
+        self.state.apply(write);
+        match write {
+            ServerWrite::Node(n) => {
+                if let Some(old) = self.nodes.insert(n.id, n.clone()) {
+                    self.places.remove(old.parent, &old.name, old.id);
+                }
+                if !n.deleted {
+                    self.places.add(n.parent, &n.name, n.id);
+                }
+            }
+            ServerWrite::Content(c) => {
+                self.contents.insert(*c);
+            }
+            ServerWrite::Version(node, seq, c) => {
+                self.versions.insert((*node, *seq, *c));
+            }
+            ServerWrite::Applied(id, outcome) => {
+                self.answers.insert(*id, outcome.clone());
+            }
+            ServerWrite::Merged(id, node) => {
+                self.merged.insert(*id, *node);
+            }
+            ServerWrite::Counters { .. } | ServerWrite::Installation(..) => {}
+        }
+    }
+}
+
+impl ServerLists for ServerTables {
+    fn node(&self, id: NodeId) -> Option<Node> {
+        self.nodes.get(&id).cloned()
+    }
+
+    fn named(&self, folder: NodeId, name: &str) -> Vec<Node> {
+        self.places.named(folder, name).map(|id| self.nodes[&id].clone()).collect()
+    }
+
+    fn inside(&self, folder: NodeId, after: &str, limit: usize) -> Vec<Node> {
+        let inside = self.places.inside(folder).map(|id| &self.nodes[&id]);
+        inside.filter(|n| n.name.as_str() > after).take(limit).cloned().collect()
+    }
+
+    fn changed(&self, since: Seq, limit: usize) -> Vec<Node> {
+        let mut nodes: Vec<Node> = self.nodes.values().filter(|n| n.seq > since).cloned().collect();
+        nodes.sort_by_key(|n| n.seq);
+        nodes.truncate(limit);
+        nodes
+    }
+
+    fn has_content(&self, content: Content) -> bool {
+        self.contents.contains(&content)
+    }
+
+    fn has_version(&self, node: NodeId, content: Content) -> bool {
+        self.versions.iter().any(|v| v.0 == node && v.2 == content)
+    }
+
+    fn answer(&self, change: ChangeId) -> Option<Outcome> {
+        self.answers.get(&change).cloned()
+    }
+
+    fn last_answer(&self, device: u32) -> Option<u64> {
+        self.answers.keys().filter(|id| id.device == device).map(|id| id.number).max()
+    }
+
+    fn merged(&self, id: NodeId) -> Option<NodeId> {
+        self.merged.get(&id).copied()
+    }
+}

@@ -157,6 +157,12 @@ pub enum Request {
     Feed {
         since: Seq,
     },
+    /// What is in this folder, from the name after `after` on. Lets a client
+    /// show a folder before it knows the complete list.
+    Folder {
+        folder: NodeId,
+        after: String,
+    },
     /// Which parts of this content are missing?
     Offer {
         content: Content,
@@ -177,6 +183,16 @@ pub enum Response {
     Feed {
         since: Seq,
         upto: Seq,
+        /// There is nothing after `upto`.
+        complete: bool,
+        nodes: Vec<Node>,
+    },
+    /// The first answer also contains the folder itself.
+    Folder {
+        folder: NodeId,
+        after: String,
+        /// There are no names after those in `nodes`.
+        complete: bool,
         nodes: Vec<Node>,
     },
     /// Offsets of missing parts, possibly not all of them; empty means the

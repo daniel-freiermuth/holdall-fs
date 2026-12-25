@@ -12,6 +12,7 @@ use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::post;
 use disk::Disk;
+use fileserver_core::disk::{Database, ServerLists};
 use fileserver_core::protocol::{Envelope, Id, ReadRequest, Reply};
 use fileserver_core::server::{Limits, Server};
 use std::fs::File;
@@ -26,7 +27,7 @@ const MAX_READ: u64 = 1024 * 1024;
 struct App {
     folder: PathBuf,
     id: Id,
-    core: Mutex<(Server, Disk)>,
+    core: Mutex<Server<Disk>>,
 }
 
 type Answer<T> = Result<T, StatusCode>;
@@ -34,10 +35,6 @@ type Answer<T> = Result<T, StatusCode>;
 fn broken(e: io::Error) -> StatusCode {
     eprintln!("request failed: {e}");
     StatusCode::INTERNAL_SERVER_ERROR
-}
-
-fn start(disk: &mut Disk) -> io::Result<Server> {
-    Server::start(disk, Limits::default()).map_err(|_| io::Error::other("the database can't be read"))
 }
 
 impl App {
@@ -48,17 +45,17 @@ impl App {
 
     fn exchange(&self, device: u32, body: &[u8]) -> Answer<Vec<u8>> {
         let envelope: Envelope = postcard::from_bytes(body).map_err(|_| StatusCode::BAD_REQUEST)?;
-        let mut core = self.core.lock().expect("a request has crashed");
-        let (server, disk) = &mut *core;
-        let reply: Reply = match server.exchange(disk, self.id, true, device, envelope) {
-            Ok(reply) => reply,
-            Err(_) => {
-                // Memory and disk may differ now; only the disk counts.
-                *server = start(disk).unwrap_or_else(|e| {
-                    eprintln!("{e}");
-                    std::process::exit(1)
-                });
-                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        let reply: Reply = {
+            let mut server = self.core.lock().expect("a request has crashed");
+            match server.exchange(self.id, true, device, envelope) {
+                Ok(reply) => reply,
+                Err(_) => {
+                    // Memory and disk may differ now; only the disk counts.
+                    if server.restart().is_err() {
+                        std::process::exit(1);
+                    }
+                    return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                }
             }
         };
         postcard::to_stdvec(&reply).map_err(|e| broken(io::Error::other(e)))
@@ -67,11 +64,11 @@ impl App {
     fn read(&self, body: &[u8]) -> Answer<Vec<u8>> {
         let request: ReadRequest = postcard::from_bytes(body).map_err(|_| StatusCode::BAD_REQUEST)?;
         let path = {
-            let core = self.core.lock().expect("a request has crashed");
-            if !core.0.has_version(request.node, request.content) {
+            let server = self.core.lock().expect("a request has crashed");
+            if !server.disk.lists().has_version(request.node, request.content) {
                 return Err(StatusCode::NOT_FOUND);
             }
-            core.1.path(request.content)
+            server.disk.path(request.content)
         };
         let len = request.content.size.saturating_sub(request.offset).min(MAX_READ);
         let mut bytes = vec![0; len as usize];
@@ -101,8 +98,9 @@ async fn read(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> A
 pub async fn serve(folder: &Path, listener: tokio::net::TcpListener) -> io::Result<()> {
     let mut disk = Disk::open(folder)?;
     let id = disk.identity()?;
-    let server = start(&mut disk)?;
-    let app = Arc::new(App { folder: folder.to_owned(), id, core: Mutex::new((server, disk)) });
+    let server = Server::start(disk, Limits::default());
+    let server = server.map_err(|_| io::Error::other("the database can't be read"))?;
+    let app = Arc::new(App { folder: folder.to_owned(), id, core: Mutex::new(server) });
     let router = Router::new()
         .route("/exchange", post(exchange))
         .route("/read", post(read))

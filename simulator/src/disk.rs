@@ -1,28 +1,8 @@
 use crate::Rng;
-use fileserver_core::client::{ClientState, ClientWrite};
+use crate::tables::{ClientTables, ServerTables, Tables};
 use fileserver_core::disk::{ClientDisk, Database, Result, ServerDisk, Stopped};
 use fileserver_core::protocol::Content;
-use fileserver_core::server::{ServerState, ServerWrite};
 use std::collections::BTreeMap;
-
-pub trait State: Clone + Default {
-    type Write: Clone;
-    fn write(&mut self, write: &Self::Write);
-}
-
-impl State for ClientState {
-    type Write = ClientWrite;
-    fn write(&mut self, write: &ClientWrite) {
-        self.apply(write);
-    }
-}
-
-impl State for ServerState {
-    type Write = ServerWrite;
-    fn write(&mut self, write: &ServerWrite) {
-        self.apply(write);
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Crash {
@@ -37,19 +17,22 @@ struct Stored {
     synced: bool,
 }
 
-pub struct SimDisk<S: State> {
-    durable: S,
-    unsynced: Vec<Vec<S::Write>>,
+pub struct SimDisk<T: Tables> {
+    durable: T,
+    /// Includes what is not synced yet.
+    current: T,
+    unsynced: Vec<Vec<T::Write>>,
     contents: BTreeMap<Content, Stored>,
     parts: BTreeMap<Content, BTreeMap<u64, Vec<u8>>>,
     /// Stops at this many more operations.
     fuse: Option<usize>,
 }
 
-impl<S: State> Default for SimDisk<S> {
+impl<T: Tables> Default for SimDisk<T> {
     fn default() -> Self {
         Self {
-            durable: S::default(),
+            durable: T::default(),
+            current: T::default(),
             unsynced: Vec::new(),
             contents: BTreeMap::new(),
             parts: BTreeMap::new(),
@@ -58,7 +41,7 @@ impl<S: State> Default for SimDisk<S> {
     }
 }
 
-impl<S: State> SimDisk<S> {
+impl<T: Tables> SimDisk<T> {
     pub fn arm(&mut self, operations: usize) {
         self.fuse = Some(operations);
     }
@@ -76,6 +59,7 @@ impl<S: State> SimDisk<S> {
         for writes in self.unsynced.drain(..).take(kept) {
             writes.iter().for_each(|w| self.durable.write(w));
         }
+        self.current = self.durable.clone();
         self.parts.clear();
         self.contents.retain(|_, c| {
             if !c.synced {
@@ -117,19 +101,23 @@ impl<S: State> SimDisk<S> {
     }
 }
 
-impl<S: State> Database for SimDisk<S> {
-    type State = S;
-    type Write = S::Write;
+impl<T: Tables> Database for SimDisk<T> {
+    type State = T::State;
+    type Write = T::Write;
+    type Lists = T;
 
-    fn load(&mut self) -> Result<S> {
+    fn load(&mut self) -> Result<T::State> {
         self.step()?;
-        let mut state = self.durable.clone();
-        self.unsynced.iter().flatten().for_each(|w| state.write(w));
-        Ok(state)
+        Ok(self.current.state().clone())
     }
 
-    fn commit(&mut self, writes: &[S::Write]) -> Result<()> {
+    fn lists(&self) -> &T {
+        &self.current
+    }
+
+    fn commit(&mut self, writes: &[T::Write]) -> Result<()> {
         self.step()?;
+        writes.iter().for_each(|w| self.current.write(w));
         self.unsynced.push(writes.to_vec());
         Ok(())
     }
@@ -143,7 +131,7 @@ impl<S: State> Database for SimDisk<S> {
     }
 }
 
-impl ClientDisk for SimDisk<ClientState> {
+impl ClientDisk for SimDisk<ClientTables> {
     type Source = Vec<u8>;
 
     fn put_content(&mut self, source: Vec<u8>) -> Result<Content> {
@@ -181,7 +169,7 @@ impl ClientDisk for SimDisk<ClientState> {
     }
 }
 
-impl ServerDisk for SimDisk<ServerState> {
+impl ServerDisk for SimDisk<ServerTables> {
     fn put_part(&mut self, content: Content, offset: u64, bytes: &[u8]) -> Result<()> {
         self.step()?;
         self.parts.entry(content).or_default().insert(offset, bytes.to_vec());

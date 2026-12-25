@@ -3,7 +3,7 @@
 //! Content is made durable first; one database transaction then makes the
 //! change valid. Nothing is answered before that transaction is durable.
 
-use crate::disk::{Result, ServerDisk};
+use crate::disk::{Result, ServerDisk, ServerLists};
 use crate::places::Places;
 use crate::protocol::*;
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,7 @@ const MAX_NAME: usize = 255;
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub part_size: u64,
+    /// Nodes in one answer.
     pub feed_nodes: usize,
 }
 
@@ -25,60 +26,45 @@ impl Default for Limits {
     }
 }
 
-/// The server's database. Held in memory here; the real server will read it
-/// from SQLite with indexes on parent+name and seq.
+/// The part of the server's database that is kept in memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerState {
     pub seq: Seq,
     pub next_node: u32,
-    pub nodes: BTreeMap<NodeId, Node>,
-    /// Content that is completely and durably stored.
-    pub contents: BTreeSet<Content>,
-    /// Every content a file ever had.
-    pub versions: BTreeSet<(NodeId, Seq, Content)>,
-    pub applied: BTreeMap<ChangeId, Outcome>,
-    /// New nodes that turned out to exist already. Clients may still use the
-    /// ID they picked until they learn about it.
-    pub merged: BTreeMap<NodeId, NodeId>,
     /// The data folder each device was first used with.
     pub installations: BTreeMap<u32, Id>,
-    /// Where the nodes are that are not deleted.
-    places: Places,
 }
 
 impl Default for ServerState {
     fn default() -> Self {
-        let root = Node {
-            id: ROOT,
-            parent: ROOT,
-            name: String::new(),
-            kind: Kind::Folder,
-            content: None,
-            attributes: Attributes::default(),
-            deleted: false,
-            content_version: 0,
-            place_version: 0,
-            seq: 0,
-        };
-        Self {
-            seq: 0,
-            next_node: 1,
-            nodes: BTreeMap::from([(ROOT, root)]),
-            contents: BTreeSet::new(),
-            versions: BTreeSet::new(),
-            applied: BTreeMap::new(),
-            merged: BTreeMap::new(),
-            installations: BTreeMap::new(),
-            places: Places::default(),
-        }
+        Self { seq: 0, next_node: 1, installations: BTreeMap::new() }
+    }
+}
+
+fn root() -> Node {
+    Node {
+        id: ROOT,
+        parent: ROOT,
+        name: String::new(),
+        kind: Kind::Folder,
+        content: None,
+        attributes: Attributes::default(),
+        deleted: false,
+        content_version: 0,
+        place_version: 0,
+        seq: 0,
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServerWrite {
-    Counters { seq: Seq, next_node: u32 },
+    Counters {
+        seq: Seq,
+        next_node: u32,
+    },
     Node(Node),
     Content(Content),
+    /// Every content a file ever had.
     Version(NodeId, Seq, Content),
     Applied(ChangeId, Outcome),
     Merged(NodeId, NodeId),
@@ -86,52 +72,46 @@ pub enum ServerWrite {
 }
 
 impl ServerState {
+    /// Everything else is only in the lists.
     pub fn apply(&mut self, write: &ServerWrite) {
         match write {
             ServerWrite::Counters { seq, next_node } => {
                 self.seq = *seq;
                 self.next_node = *next_node;
             }
-            ServerWrite::Node(n) => {
-                if let Some(old) = self.nodes.insert(n.id, n.clone()) {
-                    self.places.remove(old.parent, &old.name, old.id);
-                }
-                if !n.deleted {
-                    self.places.add(n.parent, &n.name, n.id);
-                }
-            }
-            ServerWrite::Content(h) => {
-                self.contents.insert(*h);
-            }
-            ServerWrite::Version(n, s, h) => {
-                self.versions.insert((*n, *s, *h));
-            }
-            ServerWrite::Applied(id, o) => {
-                self.applied.insert(*id, o.clone());
-            }
-            ServerWrite::Merged(from, to) => {
-                self.merged.insert(*from, *to);
-            }
             ServerWrite::Installation(device, id) => {
                 self.installations.insert(*device, *id);
             }
+            ServerWrite::Node(_)
+            | ServerWrite::Content(_)
+            | ServerWrite::Version(..)
+            | ServerWrite::Applied(..)
+            | ServerWrite::Merged(..) => {}
         }
     }
 }
 
-pub struct Server {
+pub struct Server<D> {
+    pub disk: D,
     state: ServerState,
     limits: Limits,
     /// Received parts of uploads in progress. Losing them only costs time.
     staged: BTreeMap<Content, BTreeSet<u64>>,
 }
 
-impl Server {
-    pub fn start(disk: &mut impl ServerDisk, limits: Limits) -> Result<Self> {
-        let state = disk.load()?;
+impl<D: ServerDisk> Server<D> {
+    pub fn start(disk: D, limits: Limits) -> Result<Self> {
+        let mut server = Self { disk, state: ServerState::default(), limits, staged: BTreeMap::new() };
+        server.restart()?;
+        Ok(server)
+    }
+
+    /// Forgets everything that is not on the disk.
+    pub fn restart(&mut self) -> Result<()> {
+        self.state = self.disk.load()?;
+        self.staged.clear();
         // The loaded state may still be waiting to reach the disk.
-        disk.sync_db()?;
-        Ok(Self { state, limits, staged: BTreeMap::new() })
+        self.disk.sync_db()
     }
 
     pub fn state(&self) -> &ServerState {
@@ -139,26 +119,19 @@ impl Server {
     }
 
     /// Handles everything one authenticated device sent at once.
-    pub fn exchange(
-        &mut self,
-        disk: &mut impl ServerDisk,
-        own_id: Id,
-        may_write: bool,
-        device: u32,
-        envelope: Envelope,
-    ) -> Result<Reply> {
+    pub fn exchange(&mut self, own_id: Id, may_write: bool, device: u32, envelope: Envelope) -> Result<Reply> {
         if let Some(halt) = self.mismatch(own_id, device, &envelope) {
             return Ok(Reply::Halt(halt));
         }
         if !self.state.installations.contains_key(&device) {
             let write = ServerWrite::Installation(device, envelope.installation);
-            disk.commit(std::slice::from_ref(&write))?;
-            disk.sync_db()?;
+            self.disk.commit(std::slice::from_ref(&write))?;
+            self.disk.sync_db()?;
             self.state.apply(&write);
         }
         let mut responses = Vec::new();
         for request in envelope.requests {
-            responses.extend(self.handle(disk, may_write, device, request)?);
+            responses.extend(self.handle(may_write, device, request)?);
         }
         Ok(Reply::Ok { server: own_id, seq: self.state.seq, responses })
     }
@@ -167,113 +140,108 @@ impl Server {
     /// restored backup that no longer holds, and a new change could be mistaken
     /// for an old one.
     fn mismatch(&self, own_id: Id, device: u32, envelope: &Envelope) -> Option<Halt> {
-        let first = ChangeId { device, number: 0 };
-        let last = ChangeId { device, number: u64::MAX };
         if envelope.server.is_some_and(|id| id != own_id) {
             Some(Halt::OtherServer)
         } else if self.state.installations.get(&device).is_some_and(|id| *id != envelope.installation) {
             Some(Halt::OtherInstallation)
         } else if envelope.cursor > self.state.seq {
             Some(Halt::ServerIsOlder)
-        } else if self.state.applied.range(first..=last).any(|(id, _)| id.number >= envelope.next_change) {
+        } else if self.disk.lists().last_answer(device).is_some_and(|number| number >= envelope.next_change) {
             Some(Halt::ClientIsOlder)
         } else {
             None
         }
     }
 
-    /// Whether this content is, or once was, the content of this file.
-    pub fn has_version(&self, node: NodeId, content: Content) -> bool {
-        let first = (node, 0, Content { hash: [0; 32], size: 0 });
-        self.state.versions.range(first..).take_while(|v| v.0 == node).any(|v| v.2 == content)
-    }
-
     /// Handles one request of an authenticated device.
-    pub fn handle(
-        &mut self,
-        disk: &mut impl ServerDisk,
-        may_write: bool,
-        device: u32,
-        request: Request,
-    ) -> Result<Option<Response>> {
+    pub fn handle(&mut self, may_write: bool, device: u32, request: Request) -> Result<Option<Response>> {
         Ok(match request {
             Request::Feed { since } => Some(self.feed(since)),
+            Request::Folder { folder, after } => Some(self.folder(folder, after)),
             Request::Offer { content } if !may_write => Some(Response::Denied { content }),
             Request::Offer { content } => Some(Response::Missing { content, offsets: self.missing(content) }),
             Request::Part { content, offset, bytes } => {
                 if may_write {
-                    self.receive(disk, content, offset, &bytes)?;
+                    self.receive(content, offset, &bytes)?;
                 }
                 None
             }
-            Request::Commit { changes } => Some(Response::Results(self.commit(disk, may_write, device, changes)?)),
+            Request::Commit { changes } => Some(Response::Results(self.commit(may_write, device, changes)?)),
         })
     }
 
     fn feed(&self, since: Seq) -> Response {
         if since >= self.state.seq {
-            return Response::Feed { since, upto: since, nodes: Vec::new() };
+            return Response::Feed { since, upto: since, complete: true, nodes: Vec::new() };
         }
-        let mut nodes: Vec<&Node> = self.state.nodes.values().filter(|n| n.seq > since).collect();
-        nodes.sort_by_key(|n| n.seq);
-        let complete = nodes.len() <= self.limits.feed_nodes;
-        nodes.truncate(self.limits.feed_nodes);
+        let (nodes, complete) = self.page(|limit| self.disk.lists().changed(since, limit));
         let upto = if complete { self.state.seq } else { nodes.last().map_or(since, |n| n.seq) };
-        Response::Feed { since, upto, nodes: nodes.into_iter().cloned().collect() }
+        Response::Feed { since, upto, complete, nodes }
     }
 
-    fn offsets(&self, size: u64) -> impl Iterator<Item = u64> + use<> {
+    fn folder(&self, folder: NodeId, after: String) -> Response {
+        let (mut nodes, complete) = self.page(|limit| self.disk.lists().inside(folder, &after, limit));
+        if after.is_empty() {
+            // It may have been moved or deleted since the client heard of it.
+            nodes.extend(self.disk.lists().node(folder));
+        }
+        Response::Folder { folder, after, complete, nodes }
+    }
+
+    /// At most `feed_nodes`, and whether that is all.
+    fn page(&self, read: impl Fn(usize) -> Vec<Node>) -> (Vec<Node>, bool) {
+        let mut nodes = read(self.limits.feed_nodes + 1);
+        let complete = nodes.len() <= self.limits.feed_nodes;
+        nodes.truncate(self.limits.feed_nodes);
+        (nodes, complete)
+    }
+
+    fn offsets(&self, size: u64) -> impl Iterator<Item = u64> {
         // Empty content still needs one (empty) part, so that it is offered.
         (0..size.max(1)).step_by(self.limits.part_size as usize)
     }
 
     fn missing(&self, content: Content) -> Vec<u64> {
-        if self.state.contents.contains(&content) {
+        if self.disk.lists().has_content(content) {
             return Vec::new();
         }
         let staged = self.staged.get(&content);
         self.offsets(content.size).filter(|o| staged.is_none_or(|s| !s.contains(o))).take(MAX_OFFSETS).collect()
     }
 
-    fn receive(&mut self, disk: &mut impl ServerDisk, content: Content, offset: u64, bytes: &[u8]) -> Result<()> {
+    fn receive(&mut self, content: Content, offset: u64, bytes: &[u8]) -> Result<()> {
         let part = self.limits.part_size;
         let expected = content.size.saturating_sub(offset).min(part);
         let in_range = offset == 0 || offset < content.size;
-        if self.state.contents.contains(&content)
-            || !in_range
+        if !in_range
             || !offset.is_multiple_of(part)
             || bytes.len() as u64 != expected
+            || self.disk.lists().has_content(content)
         {
             return Ok(());
         }
-        disk.put_part(content, offset, bytes)?;
+        self.disk.put_part(content, offset, bytes)?;
         self.staged.entry(content).or_default().insert(offset);
         Ok(())
     }
 
     /// Checks a complete upload.
-    fn finish(&mut self, disk: &mut impl ServerDisk, content: Content) -> Result<bool> {
+    fn finish(&mut self, content: Content) -> Result<bool> {
         if !self.staged.contains_key(&content) || !self.missing(content).is_empty() {
             return Ok(false);
         }
         self.staged.remove(&content);
-        disk.finish_upload(content)
+        self.disk.finish_upload(content)
     }
 
-    fn commit(
-        &mut self,
-        disk: &mut impl ServerDisk,
-        may_write: bool,
-        device: u32,
-        changes: Vec<Change>,
-    ) -> Result<Vec<(ChangeId, Outcome)>> {
+    fn commit(&mut self, may_write: bool, device: u32, changes: Vec<Change>) -> Result<Vec<(ChangeId, Outcome)>> {
         let mut results = Vec::with_capacity(changes.len());
         let mut runnable = Vec::new();
         let mut stored = BTreeSet::new();
         for change in changes {
             // A repeated change gets the old answer, even if access has ended.
-            if let Some(outcome) = self.state.applied.get(&change.id) {
-                results.push((change.id, outcome.clone()));
+            if let Some(outcome) = self.disk.lists().answer(change.id) {
+                results.push((change.id, outcome));
                 continue;
             }
             if !may_write || change.id.device != device {
@@ -281,10 +249,10 @@ impl Server {
                 continue;
             }
             if let Some(content) = change.action.content()
-                && !self.state.contents.contains(&content)
                 && !stored.contains(&content)
+                && !self.disk.lists().has_content(content)
             {
-                if !self.finish(disk, content)? {
+                if !self.finish(content)? {
                     results.push((change.id, Outcome::NeedContent));
                     continue;
                 }
@@ -296,10 +264,10 @@ impl Server {
             return Ok(results);
         }
         if !stored.is_empty() {
-            disk.sync_uploads()?;
+            self.disk.sync_uploads()?;
         }
 
-        let mut tx = Tx::new(&self.state, device);
+        let mut tx = Tx::new(self.disk.lists(), &self.state, device);
         let done = tx.run(runnable);
         let mut writes: Vec<ServerWrite> = stored.into_iter().map(ServerWrite::Content).collect();
         writes.extend(tx.finish());
@@ -309,8 +277,8 @@ impl Server {
             }
             results.push((id, outcome));
         }
-        disk.commit(&writes)?;
-        disk.sync_db()?;
+        self.disk.commit(&writes)?;
+        self.disk.sync_db()?;
         for write in &writes {
             self.state.apply(write);
         }
@@ -318,13 +286,15 @@ impl Server {
     }
 }
 
-/// One transaction: reads fall through to the state, writes stay here.
-struct Tx<'a> {
-    state: &'a ServerState,
+/// One transaction: reads fall through to the lists, writes stay here.
+struct Tx<'a, L> {
+    lists: &'a L,
     device: u32,
     seq: Seq,
     next_node: u32,
     nodes: BTreeMap<NodeId, Node>,
+    /// Where those of `nodes` are that are not deleted.
+    places: Places,
     versions: Vec<(NodeId, Seq, Content)>,
     merged: BTreeMap<NodeId, NodeId>,
     /// Nodes this batch is about to move or delete. Their old names are free,
@@ -332,14 +302,15 @@ struct Tx<'a> {
     leaving: BTreeSet<NodeId>,
 }
 
-impl<'a> Tx<'a> {
-    fn new(state: &'a ServerState, device: u32) -> Self {
+impl<'a, L: ServerLists> Tx<'a, L> {
+    fn new(lists: &'a L, state: &ServerState, device: u32) -> Self {
         Self {
-            state,
+            lists,
             device,
             seq: state.seq,
             next_node: state.next_node,
             nodes: BTreeMap::new(),
+            places: Places::default(),
             versions: Vec::new(),
             merged: BTreeMap::new(),
             leaving: BTreeSet::new(),
@@ -355,16 +326,21 @@ impl<'a> Tx<'a> {
     }
 
     fn resolve(&self, id: NodeId) -> NodeId {
-        self.merged.get(&id).or_else(|| self.state.merged.get(&id)).copied().unwrap_or(id)
+        self.merged.get(&id).copied().or_else(|| self.lists.merged(id)).unwrap_or(id)
     }
 
-    fn get(&self, id: NodeId) -> Option<&Node> {
-        self.nodes.get(&id).or_else(|| self.state.nodes.get(&id))
+    fn get(&self, id: NodeId) -> Option<Node> {
+        if id == ROOT { Some(root()) } else { self.nodes.get(&id).cloned().or_else(|| self.lists.node(id)) }
     }
 
     fn put(&mut self, mut node: Node) -> Node {
         node.seq = self.seq;
-        self.nodes.insert(node.id, node.clone());
+        if let Some(old) = self.nodes.insert(node.id, node.clone()) {
+            self.places.remove(old.parent, &old.name, old.id);
+        }
+        if !node.deleted {
+            self.places.add(node.parent, &node.name, node.id);
+        }
         node
     }
 
@@ -373,16 +349,20 @@ impl<'a> Tx<'a> {
         self.seq
     }
 
-    fn occupant(&self, parent: NodeId, name: &str, except: NodeId) -> Option<&Node> {
-        let old = self.state.places.named(parent, name).filter(|id| !self.nodes.contains_key(id));
-        let old = old.map(|id| &self.state.nodes[&id]);
-        let new = self.nodes.values().filter(|n| !n.deleted && n.parent == parent && n.name == name);
-        new.chain(old).find(|n| n.id != except && n.id != ROOT && !self.leaving.contains(&n.id))
+    fn occupant(&self, parent: NodeId, name: &str, except: NodeId) -> Option<Node> {
+        let stays = |n: &Node| n.id != except && !self.leaving.contains(&n.id);
+        let new = self.places.named(parent, name).map(|id| self.nodes[&id].clone()).find(stays);
+        new.or_else(|| {
+            let old = self.lists.named(parent, name).into_iter();
+            old.filter(|n| !self.nodes.contains_key(&n.id)).find(stays)
+        })
     }
 
     fn is_filled(&self, folder: NodeId) -> bool {
-        self.state.places.inside(folder).any(|id| !self.nodes.contains_key(&id))
-            || self.nodes.values().any(|n| !n.deleted && n.parent == folder)
+        // Whatever else is inside was moved away or deleted in this batch.
+        let enough = self.nodes.len() + 1;
+        self.places.inside(folder).next().is_some()
+            || self.lists.inside(folder, "", enough).iter().any(|n| !self.nodes.contains_key(&n.id))
     }
 
     fn free_name(&self, parent: NodeId, name: &str, id: NodeId) -> String {
@@ -440,7 +420,7 @@ impl<'a> Tx<'a> {
     /// Something still needs this folder, so deleting it (and its parents) is undone.
     fn revive(&mut self, folder: NodeId) {
         let mut at = folder;
-        while let Some(node) = self.get(at).filter(|n| n.deleted).cloned() {
+        while let Some(node) = self.get(at).filter(|n| n.deleted) {
             let version = self.next_seq();
             let name = self.free_name(node.parent, &node.name, node.id);
             at = node.parent;
@@ -467,7 +447,6 @@ impl<'a> Tx<'a> {
             && existing.kind == kind
             && existing.content == content
         {
-            let existing = existing.clone();
             self.merged.insert(id, existing.id);
             return Outcome::Merged(existing);
         }
@@ -491,7 +470,7 @@ impl<'a> Tx<'a> {
     }
 
     fn set_attributes(&mut self, id: NodeId, base: Seq, attributes: Attributes) -> Outcome {
-        let Some(node) = self.get(id).filter(|n| n.id != ROOT).cloned() else {
+        let Some(node) = self.get(id).filter(|n| n.id != ROOT) else {
             return Outcome::Refused(Refusal::UnknownNode);
         };
         if node.deleted || node.content_version != base || node.attributes == attributes {
@@ -502,7 +481,7 @@ impl<'a> Tx<'a> {
     }
 
     fn set_content(&mut self, id: NodeId, base: Seq, content: Content, attributes: Attributes) -> Outcome {
-        let Some(node) = self.get(id).filter(|n| n.kind == Kind::File).cloned() else {
+        let Some(node) = self.get(id).filter(|n| n.kind == Kind::File) else {
             return Outcome::Refused(Refusal::UnknownNode);
         };
         if node.content == Some(content) && !node.deleted {
@@ -557,7 +536,7 @@ impl<'a> Tx<'a> {
 
     fn move_to(&mut self, id: NodeId, base: Seq, parent: NodeId, name: String) -> Outcome {
         let parent = self.resolve(parent);
-        let Some(node) = self.get(id).cloned() else {
+        let Some(node) = self.get(id).filter(|n| n.id != ROOT) else {
             return Outcome::Refused(Refusal::UnknownNode);
         };
         if self.get(parent).is_none_or(|p| p.kind != Kind::Folder) {
@@ -576,7 +555,7 @@ impl<'a> Tx<'a> {
     }
 
     fn delete(&mut self, id: NodeId, base: Seq) -> Outcome {
-        let Some(node) = self.get(id).filter(|n| n.id != ROOT).cloned() else {
+        let Some(node) = self.get(id).filter(|n| n.id != ROOT) else {
             return Outcome::Refused(Refusal::UnknownNode);
         };
         let still_needed = match node.kind {

@@ -1,14 +1,16 @@
 //! Answers the most important question: can the laptop be put away?
 
+use crate::disk::Disk;
 use crate::files::State;
 use fileserver_core::client::{Client, Record};
 use fileserver_core::protocol::{Halt, NodeId, ROOT, Refusal};
 use std::fmt::Write;
 use std::fs;
+use std::path::PathBuf;
 
 const LISTED: usize = 50;
 
-fn path(client: &Client, id: NodeId) -> String {
+fn path(client: &Client<Disk>, id: NodeId) -> String {
     let mut names = Vec::new();
     let mut at = client.get(id);
     while let Some(view) = at.filter(|_| names.len() < 64) {
@@ -37,11 +39,11 @@ pub fn halted(halt: Halt) -> &'static str {
     }
 }
 
-fn describe(client: &Client, record: &Record) -> String {
+fn describe(client: &Client<Disk>, record: &Record) -> String {
     let what = if record.deleted { "deleted " } else { "" };
     match (path(client, record.id), record.attention) {
-        (path, None) => format!("  {what}{path}"),
-        (path, Some(refusal)) => format!("  {what}{path}: {}", reason(refusal)),
+        (path, None) => format!("{what}{path}"),
+        (path, Some(refusal)) => format!("{what}{path}: {}", reason(refusal)),
     }
 }
 
@@ -49,7 +51,7 @@ pub fn text(state: &State) -> String {
     let client = &state.client;
     let (attention, pending): (Vec<&Record>, Vec<&Record>) =
         client.state().records.values().partition(|r| r.attention.is_some());
-    let recovered = state.disk.recovered().unwrap_or_default();
+    let recovered = state.client.disk.recovered().unwrap_or_default();
     let writing = state.being_written();
     let unclear = attention.len() + recovered.len() + state.lost.len();
 
@@ -58,24 +60,29 @@ pub fn text(state: &State) -> String {
         Some(problem) => writeln!(out, "Not connected: {problem}"),
         None => writeln!(out, "Connected"),
     };
+    if !client.state().listed {
+        out.push_str("Still loading the file list; opened folders come first\n");
+    }
     if pending.is_empty() && unclear == 0 && writing.is_empty() {
         out.push_str("All safe\n");
         return out;
     }
-    let mut section = |title: &str, lines: Vec<String>| {
-        if !lines.is_empty() {
-            let _ = writeln!(out, "{} {title}", lines.len());
-            lines.iter().take(LISTED).for_each(|l| out.extend([l, "\n"]));
-            if lines.len() > LISTED {
-                let _ = writeln!(out, "  and {} more", lines.len() - LISTED);
+    // Finding the paths takes time, so only those that are shown count.
+    let mut section = |title: &str, count: usize, lines: &mut dyn Iterator<Item = String>| {
+        if count > 0 {
+            let _ = writeln!(out, "{count} {title}");
+            lines.take(LISTED).for_each(|l| out.extend(["  ", &l, "\n"]));
+            if count > LISTED {
+                let _ = writeln!(out, "  and {} more", count - LISTED);
             }
         }
     };
-    section("pending", pending.iter().map(|r| describe(client, r)).collect());
-    section("open, not uploaded", writing.iter().map(|id| format!("  {}", path(client, *id))).collect());
-    section("need attention", attention.iter().map(|r| describe(client, r)).collect());
-    section("recovered after a crash", recovered.iter().map(|p| format!("  {}", p.display())).collect());
-    section("without a name", state.lost.iter().map(|p| format!("  {}", p.display())).collect());
+    let file = |p: &PathBuf| p.display().to_string();
+    section("pending", pending.len(), &mut pending.iter().map(|r| describe(client, r)));
+    section("open, not uploaded", writing.len(), &mut writing.iter().map(|id| path(client, *id)));
+    section("need attention", attention.len(), &mut attention.iter().map(|r| describe(client, r)));
+    section("recovered after a crash", recovered.len(), &mut recovered.iter().map(file));
+    section("without a name", state.lost.len(), &mut state.lost.iter().map(file));
     out
 }
 
