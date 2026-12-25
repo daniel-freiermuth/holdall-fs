@@ -25,7 +25,9 @@ impl Contents {
 
     pub fn path(&self, content: Content) -> PathBuf {
         let hex = blake3::Hash::from_bytes(content.hash).to_hex();
-        self.root.join(&hex[..2]).join(format!("{hex}.{}", content.size))
+        // Two digits give 256 folders, so that none gets too large.
+        let (start, _) = hex.split_at(2);
+        self.root.join(start).join(format!("{hex}.{}", content.size))
     }
 
     /// Moves a file in, whose content the caller has checked.
@@ -98,7 +100,7 @@ pub fn hash_file(mut file: &File) -> io::Result<Content> {
     loop {
         match file.read(&mut buffer)? {
             0 => return Ok(Content { hash: *hasher.finalize().as_bytes(), size: hasher.count() }),
-            n => hasher.update(&buffer[..n]),
+            n => hasher.update(buffer.get(..n).expect("at most a buffer was read")),
         };
     }
 }

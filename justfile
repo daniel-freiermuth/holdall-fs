@@ -1,0 +1,33 @@
+# What to run and when: see "Quality" in design.md.
+
+export TMPDIR := justfile_directory() / "target"
+
+# Before every commit. Takes a few minutes at most.
+check: format lint dependencies test
+
+format:
+    cargo fmt --check
+
+lint:
+    cargo clippy --workspace --all-targets --quiet -- -D warnings
+
+# Known security problems, licenses and sources of all dependencies.
+dependencies:
+    cargo deny --log-level error check
+
+test:
+    cargo nextest run --workspace
+
+# Before every milestone and after changes to `core`: many random sequences.
+simulate seeds="100000" real="50":
+    SEEDS={{ seeds }} cargo nextest run --profile long -p fileserver-simulator
+    SEEDS={{ real }} cargo nextest run --profile long -p fileserver-client behaves
+
+# Changes the code in many small ways and shows which changes no test notices.
+# Try those again with more seeds before writing a test for them.
+mutants file seeds="500":
+    SEEDS={{ seeds }} cargo mutants --file {{ file }} --jobs 4 --output target/mutants
+
+# Which lines no test reaches.
+coverage:
+    cargo llvm-cov nextest --workspace --summary-only

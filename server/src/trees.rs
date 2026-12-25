@@ -11,14 +11,14 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub struct Trees {
+pub(crate) struct Trees {
     folder: PathBuf,
     /// Calculating takes long, so only one request does it.
     calculating: Mutex<()>,
 }
 
 impl Trees {
-    pub fn open(folder: PathBuf) -> io::Result<Self> {
+    pub(crate) fn open(folder: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&folder)?;
         Ok(Self { folder, calculating: Mutex::new(()) })
     }
@@ -27,7 +27,7 @@ impl Trees {
         self.folder.join(format!("{}.{}", blake3::Hash::from_bytes(content.hash).to_hex(), content.size))
     }
 
-    pub fn write(&self, content: Content, tree: &[Hash]) -> io::Result<()> {
+    pub(crate) fn write(&self, content: Content, tree: &[Hash]) -> io::Result<()> {
         if tree.is_empty() { Ok(()) } else { fs::write(self.path(content), tree.as_flattened()) }
     }
 
@@ -45,7 +45,7 @@ impl Trees {
     }
 
     /// Reads a part, which must exist. Never returns damaged data.
-    pub fn read_part(&self, file: &Path, content: Content, part: u64) -> io::Result<Part> {
+    pub(crate) fn read_part(&self, file: &Path, content: Content, part: u64) -> io::Result<Part> {
         let file = File::open(file)?;
         let mut bytes = vec![0; part_len(content.size, part) as usize];
         file.read_exact_at(&mut bytes, part * PART)?;

@@ -9,7 +9,7 @@ use std::{fs, io};
 /// The file `status` in the data folder tells what is still pending.
 #[derive(Parser)]
 struct Args {
-    /// For example http://127.0.0.1:7070
+    /// For example <http://127.0.0.1:7070>
     #[arg(long)]
     server: String,
     /// File with the token printed by the server's `add-device`.

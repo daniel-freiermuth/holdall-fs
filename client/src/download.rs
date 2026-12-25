@@ -241,7 +241,7 @@ impl Shared {
     fn finish(&self, download: &Download) -> io::Result<()> {
         download.file.sync_all()?;
         let mut state = self.lock();
-        if !state.downloads.get(&download.content).is_some_and(|d| std::ptr::eq(&**d, download)) {
+        if !state.downloads.get(&download.content).is_some_and(|d| std::ptr::eq(&raw const **d, download)) {
             return Ok(()); // Someone else was faster.
         }
         self.store.finish_download(download.content)?;
@@ -308,7 +308,7 @@ mod tests {
         fs::remove_file(&path).unwrap();
         let mut parts = Parts::new(COUNT * PART, None);
         for part in 0..COUNT / 2 {
-            file.write_all_at(&[7; PART as usize], part * PART).unwrap();
+            file.write_all_at(&vec![7; PART as usize], part * PART).unwrap();
             parts.add(part);
         }
         let progress = Progress { parts, loading: BTreeSet::new(), last: Some(15), ahead: 0, whole: 0 };

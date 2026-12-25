@@ -50,7 +50,7 @@ fn node_id(number: u64) -> NodeId {
     NodeId { device: (number >> 32) as u32, number: number as u32 }
 }
 
-pub fn serialize<S: Serializer>(nodes: &[Node], to: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn serialize<S: Serializer>(nodes: &[Node], to: S) -> Result<S::Ok, S::Error> {
     let mut columns = Columns::default();
     let (mut id, mut parent, mut modified, mut seq) = <(Last, Last, Last, Last)>::default();
     for n in nodes {
@@ -75,7 +75,7 @@ pub fn serialize<S: Serializer>(nodes: &[Node], to: S) -> Result<S::Ok, S::Error
     columns.serialize(to)
 }
 
-pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Node>, D::Error> {
+pub(crate) fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Node>, D::Error> {
     rows(Columns::deserialize(from)?).ok_or_else(|| D::Error::custom("the columns don't fit together"))
 }
 

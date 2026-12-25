@@ -204,7 +204,7 @@ fn every_server_format_is_readable() {
 
 /// Not a test, see the start of this file.
 #[test]
-#[ignore]
+#[ignore = "writes samples"]
 fn write_samples_of_the_current_format() {
     // Existing samples must never change.
     let path = sample("client", Db::<ClientWrite>::format());

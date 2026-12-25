@@ -352,6 +352,7 @@ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 name = "fileserver-client"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "clap",
  "ctrlc",
  "fileserver-core",

@@ -184,18 +184,15 @@ impl Folder {
             return Err(Errno::EPERM);
         }
         if let Some(size) = changes.size {
-            match fh {
-                Some(fh) => {
-                    let mut state = self.shared.lock();
-                    let inode = state.inode_of(fh)?;
-                    state.truncate(inode, size)?;
-                }
-                None => {
-                    let fh = self.shared.open_inode(inode, true, size == 0)?;
-                    let changed = if size == 0 { Ok(()) } else { self.shared.lock().truncate(inode, size) };
-                    let saved = self.shared.release(fh);
-                    changed.and(saved)?;
-                }
+            if let Some(fh) = fh {
+                let mut state = self.shared.lock();
+                let inode = state.inode_of(fh)?;
+                state.truncate(inode, size)?;
+            } else {
+                let fh = self.shared.open_inode(inode, true, size == 0)?;
+                let changed = if size == 0 { Ok(()) } else { self.shared.lock().truncate(inode, size) };
+                let saved = self.shared.release(fh);
+                changed.and(saved)?;
             }
         }
         let mut state = self.shared.lock();
@@ -255,10 +252,10 @@ impl Folder {
     /// for the network.
     fn run(&self, work: impl FnOnce(&Folder) + Send + 'static) {
         if self.shared.lock().client.state().listed {
-            work(self)
+            work(self);
         } else {
             let this = self.clone();
-            elsewhere(move || work(&this))
+            elsewhere(move || work(&this));
         }
     }
 }

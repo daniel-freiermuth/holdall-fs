@@ -17,7 +17,7 @@ const SCHEMA: &str = "
     -- What is kept in memory: read completely at the start.
     CREATE TABLE state (key BLOB PRIMARY KEY, value BLOB NOT NULL) STRICT, WITHOUT ROWID;";
 
-pub type Upgrade = fn(&Connection) -> rusqlite::Result<()>;
+pub(crate) type Upgrade = fn(&Connection) -> rusqlite::Result<()>;
 
 /// One write of a transaction. Those that belong to the state use `put` and
 /// `remove`, all others have their own tables.
@@ -40,17 +40,17 @@ fn bytes(value: &impl Serialize) -> Vec<u8> {
     postcard::to_stdvec(value).expect("plain data")
 }
 
-pub fn put(to: &Connection, key: &impl Serialize, value: &impl Serialize) -> rusqlite::Result<()> {
+pub(crate) fn put(to: &Connection, key: &impl Serialize, value: &impl Serialize) -> rusqlite::Result<()> {
     let sql = "INSERT OR REPLACE INTO state VALUES (?1, ?2)";
     to.prepare_cached(sql)?.execute((bytes(key), bytes(value))).map(|_| ())
 }
 
-pub fn remove(to: &Connection, key: &impl Serialize) -> rusqlite::Result<()> {
+pub(crate) fn remove(to: &Connection, key: &impl Serialize) -> rusqlite::Result<()> {
     to.prepare_cached("DELETE FROM state WHERE key = ?1")?.execute([bytes(key)]).map(|_| ())
 }
 
 /// Ends the process if the database can't be read, see `ClientLists`.
-pub fn must<T, E: std::fmt::Display>(read: Result<T, E>) -> T {
+pub(crate) fn must<T, E: std::fmt::Display>(read: Result<T, E>) -> T {
     read.unwrap_or_else(|e| {
         eprintln!("the database can't be read: {e}");
         std::process::exit(1)
@@ -87,7 +87,8 @@ fn upgrade<W: Write>(connection: &Connection, path: &Path, from: i64) -> io::Res
     let run = || -> rusqlite::Result<()> {
         connection.pragma_update(None, "synchronous", "FULL")?;
         let transaction = connection.unchecked_transaction()?;
-        W::UPGRADES[(from - OLDEST) as usize..].iter().try_for_each(|step| step(&transaction))?;
+        let done = (from - OLDEST) as usize;
+        W::UPGRADES.iter().skip(done).try_for_each(|step| step(&transaction))?;
         transaction.pragma_update(None, "user_version", Db::<W>::format())?;
         transaction.commit()
     };

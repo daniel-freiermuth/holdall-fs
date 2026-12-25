@@ -30,7 +30,7 @@ fn reason(refusal: Refusal) -> &'static str {
     }
 }
 
-pub fn halted(halt: Halt) -> &'static str {
+pub(crate) fn halted(halt: Halt) -> &'static str {
     match halt {
         Halt::OtherInstallation => "this device token belongs to another data folder; add a new device",
         Halt::OtherServer => "this is not the server this data folder belongs to",
@@ -47,7 +47,7 @@ fn describe(client: &Client<Disk>, record: &Record) -> String {
     }
 }
 
-pub fn text(state: &State) -> String {
+pub(crate) fn text(state: &State) -> String {
     let client = &state.client;
     let (attention, pending): (Vec<&Record>, Vec<&Record>) =
         client.state().records.values().partition(|r| r.attention.is_some());
@@ -87,7 +87,7 @@ pub fn text(state: &State) -> String {
 }
 
 /// Writes the status where it can be read without the client's help.
-pub fn publish(state: &mut State) {
+pub(crate) fn publish(state: &mut State) {
     let text = text(state);
     if text != state.published {
         let new = state.folder.join("status.new");

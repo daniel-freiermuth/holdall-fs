@@ -9,7 +9,7 @@ pub use disk::{Crash, SimDisk};
 pub use run::{Config, Stats, run};
 pub use tables::{ClientTables, ServerTables, Tables};
 
-/// SplitMix64: small, and stable across versions, so seeds stay valid.
+/// `SplitMix64`: small, and stable across versions, so seeds stay valid.
 pub struct Rng(u64);
 
 impl Rng {

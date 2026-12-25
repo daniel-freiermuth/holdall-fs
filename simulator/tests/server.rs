@@ -1,0 +1,259 @@
+//! Exact rules of the server that random sequences rarely or never reach.
+
+use fileserver_core::disk::{Database, ServerLists};
+use fileserver_core::protocol::*;
+use fileserver_core::server::{Limits, Server};
+use fileserver_simulator::{ServerTables, SimDisk};
+
+const PART: u64 = 5;
+const SERVER: Id = [9; 16];
+const CLIENT: Id = [1; 16];
+const ATTRIBUTES: Attributes = Attributes { modified: 5, executable: true };
+
+struct World {
+    server: Server<SimDisk<ServerTables>>,
+    changes: u64,
+}
+
+impl World {
+    fn new() -> Self {
+        let limits = Limits { part_size: PART, feed_nodes: 3 };
+        Self { server: Server::start(SimDisk::default(), limits).unwrap(), changes: 0 }
+    }
+
+    fn handle(&mut self, request: Request) -> Option<Response> {
+        self.server.handle(true, 1, request).unwrap()
+    }
+
+    fn missing(&mut self, content: Content) -> Vec<u64> {
+        match self.handle(Request::Offer { content }) {
+            Some(Response::Missing { offsets, .. }) => offsets,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn part(&mut self, content: Content, offset: u64, bytes: &[u8]) {
+        assert_eq!(self.handle(Request::Part { content, offset, bytes: bytes.into() }), None);
+    }
+
+    fn upload(&mut self, text: &str) -> Content {
+        let content = Content::of(text.as_bytes());
+        for offset in self.missing(content) {
+            let end = (offset + PART).min(content.size);
+            self.part(content, offset, &text.as_bytes()[offset as usize..end as usize]);
+        }
+        content
+    }
+
+    fn change(&mut self, node: NodeId, action: Action) -> Outcome {
+        self.changes += 1;
+        let id = ChangeId { device: 1, number: self.changes };
+        let changes = vec![Change { id, node, action }];
+        match self.handle(Request::Commit { changes }) {
+            Some(Response::Results(mut results)) => results.remove(0).1,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn done(&mut self, node: NodeId, action: Action) -> Node {
+        match self.change(node, action) {
+            Outcome::Done(node) => node,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn file(&mut self, number: u32, parent: NodeId, name: &str, text: &str) -> Node {
+        let content = Some(self.upload(text));
+        let action = Action::Create { parent, name: name.into(), kind: Kind::File, content, attributes: ATTRIBUTES };
+        self.done(id(number), action)
+    }
+
+    fn folder(&mut self, number: u32, parent: NodeId, name: &str) -> Node {
+        let kind = Kind::Folder;
+        self.done(id(number), Action::Create { parent, name: name.into(), kind, content: None, attributes: ATTRIBUTES })
+    }
+
+    fn node(&self, id: NodeId) -> Node {
+        self.server.disk.lists().node(id).unwrap()
+    }
+}
+
+fn id(number: u32) -> NodeId {
+    NodeId { device: 1, number }
+}
+
+#[test]
+fn only_fitting_parts_of_an_upload_count() {
+    let mut world = World::new();
+    let text = "0123456789ab";
+    let content = Content::of(text.as_bytes());
+    assert_eq!(world.missing(content), [0, 5, 10]);
+    world.part(content, 0, b"0123");
+    world.part(content, 0, b"012345");
+    world.part(content, 1, b"12345");
+    world.part(content, 10, b"ab\0");
+    world.part(content, 15, b"");
+    assert_eq!(world.missing(content), [0, 5, 10], "wrong parts were accepted");
+    world.part(content, 10, b"ab");
+    world.part(content, 0, b"01234");
+    assert_eq!(world.missing(content), [5]);
+    let create = Action::Create {
+        parent: ROOT,
+        name: "a".into(),
+        kind: Kind::File,
+        content: Some(content),
+        attributes: ATTRIBUTES,
+    };
+    assert_eq!(world.change(id(1), create.clone()), Outcome::NeedContent);
+    world.part(content, 5, b"56789");
+    assert_eq!(world.missing(content), [0u64; 0]);
+    assert!(matches!(world.change(id(1), create), Outcome::Done(_)));
+
+    let even = Content::of(b"0123456789");
+    world.part(even, 10, b"");
+    assert!(!world.server.is_receiving(even), "there is nothing after the end");
+    world.part(even, 5, b"56789");
+    assert!(world.server.is_receiving(even));
+
+    let empty = Content::of(b"");
+    assert_eq!(world.missing(empty), [0]);
+    world.part(empty, 5, b"");
+    assert_eq!(world.missing(empty), [0], "there is only one part");
+    world.part(empty, 0, b"");
+    assert_eq!(world.missing(empty), [0u64; 0]);
+}
+
+#[test]
+fn uploads_are_refused_without_access_or_above_the_limit() {
+    let mut world = World::new();
+    let largest = Content { hash: [0; 32], size: 1 << 44 };
+    let too_large = Content { size: largest.size + 1, ..largest };
+    assert_eq!(world.missing(largest).len(), 1_000);
+    assert_eq!(world.handle(Request::Offer { content: too_large }), Some(Response::Denied { content: too_large }));
+    let offer = |content| Request::Offer { content };
+    let denied = world.server.handle(false, 1, offer(largest)).unwrap();
+    assert_eq!(denied, Some(Response::Denied { content: largest }));
+    // The part would fit, only the content is too large.
+    world.part(too_large, 0, b"01234");
+    world.part(largest, 0, b"01234");
+    assert_eq!(world.missing(largest)[0], PART);
+    assert!(!world.server.is_receiving(too_large), "stored a part of something that is refused");
+}
+
+#[test]
+fn sides_that_do_not_fit_together_stop() {
+    let mut world = World::new();
+    world.file(1, ROOT, "a", "a");
+    let seq = world.server.state().seq;
+    let mut ask = |server, installation, cursor, next_change| {
+        let envelope = Envelope { installation, server, cursor, next_change, requests: Vec::new() };
+        match world.server.exchange(SERVER, true, 1, envelope).unwrap() {
+            Reply::Ok { server, .. } => {
+                assert_eq!(server, SERVER);
+                None
+            }
+            Reply::Halt(halt) => Some(halt),
+        }
+    };
+    let next = 2;
+    // The first contact binds the device to this data folder.
+    assert_eq!(ask(None, CLIENT, seq, next), None);
+    assert_eq!(ask(None, [2; 16], seq, next), Some(Halt::OtherInstallation));
+    assert_eq!(ask(Some(SERVER), CLIENT, seq, next), None);
+    assert_eq!(ask(Some([8; 16]), CLIENT, seq, next), Some(Halt::OtherServer));
+    assert_eq!(ask(Some(SERVER), CLIENT, seq - 1, next), None);
+    assert_eq!(ask(Some(SERVER), CLIENT, seq + 1, next), Some(Halt::ServerIsOlder));
+    assert_eq!(ask(Some(SERVER), CLIENT, seq, next - 1), Some(Halt::ClientIsOlder));
+    assert_eq!(ask(Some(SERVER), CLIENT, seq, next + 1), None);
+}
+
+#[test]
+fn conflict_names_keep_the_ending() {
+    let long = format!("a.{}", "x".repeat(31));
+    let longer = format!("a.{}", "x".repeat(32));
+    let cases = [
+        ("a.txt", "a (conflict, device 1).txt".to_owned()),
+        ("a.tar.gz", "a.tar (conflict, device 1).gz".to_owned()),
+        ("a", "a (conflict, device 1)".to_owned()),
+        (".hidden", ".hidden (conflict, device 1)".to_owned()),
+        (&long, format!("a (conflict, device 1).{}", "x".repeat(31))),
+        (&longer, format!("{longer} (conflict, device 1)")),
+    ];
+    for (name, expected) in cases {
+        let mut world = World::new();
+        world.file(1, ROOT, name, "one");
+        assert_eq!(world.file(2, ROOT, name, "two").name, expected);
+        assert!(world.file(3, ROOT, name, "three").name.contains("(conflict 2, device 1)"));
+    }
+}
+
+/// Moves are only applied to the place their sender knew. That only works if
+/// every new place has a new version, whatever the reason.
+#[test]
+fn every_new_place_has_a_new_version() {
+    let mut world = World::new();
+    let old = world.file(1, ROOT, "a", "one");
+    let moved = world.done(id(1), Action::Move { base: old.place_version, parent: ROOT, name: "b".into() });
+    assert!(moved.place_version > old.place_version);
+    let late = world.done(id(1), Action::Move { base: old.place_version, parent: ROOT, name: "c".into() });
+    assert_eq!(late, moved, "an outdated move was applied");
+
+    // A conflict copy is new.
+    let content = world.upload("two");
+    let set = Action::SetContent { base: moved.content_version - 1, content, attributes: Attributes::default() };
+    let Outcome::Conflict { original, copy } = world.change(id(1), set) else { panic!("no conflict") };
+    assert_eq!(original, moved);
+    assert_eq!((copy.content_version, copy.place_version), (copy.seq, copy.seq));
+    assert_eq!((copy.content, copy.attributes), (Some(content), Attributes::default()));
+
+    // Folders and files that come back.
+    let folder = world.folder(2, ROOT, "folder");
+    assert!(world.done(id(2), Action::Delete { base: folder.content_version }).deleted);
+    let inside = world.file(3, id(2), "inside", "three");
+    let back = world.node(id(2));
+    assert!(!back.deleted && back.place_version > folder.place_version);
+
+    assert!(world.done(id(3), Action::Delete { base: inside.content_version }).deleted);
+    let moving = Action::Move { base: inside.place_version, parent: ROOT, name: "moved".into() };
+    assert!(world.done(id(3), moving).deleted, "a move must not bring back a deleted file");
+    let content = world.upload("four");
+    let edit = Action::SetContent { base: inside.content_version, content, attributes: ATTRIBUTES };
+    let edited = world.done(id(3), edit);
+    assert!(!edited.deleted && edited.place_version > inside.place_version);
+}
+
+#[test]
+fn deleted_and_changed_files_ignore_old_attributes() {
+    let mut world = World::new();
+    let old = world.file(1, ROOT, "a", "one");
+    let other = Attributes { modified: 77, executable: false };
+    let content = world.upload("two");
+    let new = world.done(id(1), Action::SetContent { base: old.content_version, content, attributes: ATTRIBUTES });
+    let late = Action::SetAttributes { base: old.content_version, attributes: other };
+    assert_eq!(world.done(id(1), late), new, "attributes of the old content were applied");
+    let fitting = Action::SetAttributes { base: new.content_version, attributes: other };
+    assert_eq!(world.done(id(1), fitting.clone()).attributes, other);
+    let seq = world.server.state().seq;
+    assert_eq!(world.done(id(1), fitting).seq, seq, "nothing changed, so nobody has to hear of it");
+
+    let deleted = world.done(id(1), Action::Delete { base: new.content_version });
+    assert!(deleted.deleted);
+    let base = new.content_version;
+    assert_eq!(world.done(id(1), Action::SetAttributes { base, attributes: ATTRIBUTES }), deleted);
+    // The same content again is still an edit, and an edit wins over a delete.
+    let back = world.done(id(1), Action::SetContent { base, content, attributes: ATTRIBUTES });
+    assert!(!back.deleted);
+}
+
+#[test]
+fn only_the_same_things_are_merged() {
+    let mut world = World::new();
+    let folder = world.folder(1, ROOT, "x");
+    let create =
+        |kind, content| Action::Create { parent: ROOT, name: "x".into(), kind, content, attributes: ATTRIBUTES };
+    assert_eq!(world.change(id(2), create(Kind::Folder, None)), Outcome::Merged(folder));
+    // The merged ID stays used.
+    assert_eq!(world.change(id(2), create(Kind::Folder, None)), Outcome::Refused(Refusal::UnknownNode));
+    let content = world.upload("x");
+    assert_ne!(world.done(id(3), create(Kind::File, Some(content))).name, "x");
+}

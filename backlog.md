@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 51.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 57.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -28,10 +28,15 @@ Nothing in progress.
 
 ## Next
 
-### 6. Automatic checks and coding standard
+### 51. Read and question the level 1 code once, line by line
 
-- **Why:** formatting, Clippy and tests only run when someone remembers them, and only Clippy's default rules are used.
-- **Done when:** one command runs everything quick, and another the long simulations. Try `cargo-nextest` for this. Go through Clippy's stricter rules and turn on those that find real problems.
+- **Why:** the first look with a hostile client in mind found three serious mistakes within minutes, although all tests passed.
+- **Done when:** `core`, `storage` and `server` were read completely, every rule in `design.md`, section 2, has a test that fails without it, and all findings are fixed or in this list.
+
+### 52. Real power cuts
+
+- **Why:** power cuts are only simulated so far. Whether SQLite, our `fsync` calls and the file system really keep what they promise is an assumption.
+- **Done when:** client and server survive cuts at random moments on a virtual disk that drops unsynced writes, for example `dm-flakey` or `dm-log-writes`, on Btrfs and ext4.
 
 ### 7. Documentation, starting with the simulator
 
@@ -67,7 +72,7 @@ Nothing in progress.
 - **24. Share folders** with chosen users, without an admin.
 - **25. List and restore old versions and deleted files.**
 - **26. Clean up unused content on the server.** Dangerous, see `design.md`, section 6. Until then, nothing is deleted.
-- **27. Storage limits per user.**
+- **27. Storage limits per user.** Also for unfinished uploads: a client can fill the server's disk today.
 - **28. Readable folder tree** for recovery without our software.
 - **29. Alerts on mass changes.**
 
@@ -81,12 +86,16 @@ Nothing in progress.
 
 - **46. Versions of the programs themselves.** Protocol and databases have their own numbers. Still open: numbers for client and server, the layout of the content folders, and what may be combined with what.
 - **44. Old database copies** are kept after every upgrade and never removed. Remove them once the new version has worked for a while.
+- **53. Limits for slow and very many connections**, so one client can't use up all of the server's.
 - **33. Installation, updates and monitoring** of client and server as services.
 - **34. Separate backup**, including a tested restore.
 
 ### Any time
 
-- **35. Regular mutation testing.** Planted bugs showed several gaps in the tests, but were planted by hand. Try `cargo-mutants`. It must restore the source even if a test hangs.
+- **35. Mutation testing for `storage`, `server` and `core/src/client.rs`.** Done for the rest of `core`. In `core/src/server.rs` it found 42 changes that no test noticed.
+- **54. Fuzzing guided by coverage** (`cargo-fuzz`) for everything that reads foreign bytes. Our random tests don't know which inputs reach new code.
+- **55. Run the checks automatically** once the project is hosted somewhere, and the long simulation every night.
+- **56. Check stored content regularly** against its checksums, so silent damage is noticed while there still is a backup. Belongs to 42.
 - **36. Profiling and multithreading.** Measure first where time is spent, e.g. for 18.
 - **42. Damaged content on the server** is noticed when it is read, but only written to the log. It should be reported, and restored from the backup or a client that has it.
 - **43. Reading on a full disk.** If pending changes fill the disk, uploaded files larger than about 4 MB can't be opened until there is space. They could be read without storing them.

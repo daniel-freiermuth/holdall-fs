@@ -91,11 +91,11 @@ impl OpenFile {
     }
 }
 
-pub fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64)
 }
 
-pub fn errno(e: io::Error) -> Errno {
+pub(crate) fn errno(e: io::Error) -> Errno {
     e.into()
 }
 
@@ -227,17 +227,14 @@ impl State {
             let (copy, file, download) = if empty {
                 let (path, file) = self.client.disk.working_copy(&view.name).map_err(errno)?;
                 (Some(path), Arc::new(file), None)
+            } else if let Some(file) = self.client.disk.open_content(content) {
+                (None, Arc::new(file), None)
             } else {
-                match self.client.disk.open_content(content) {
-                    Some(file) => (None, Arc::new(file), None),
-                    None => {
-                        let download = self.download(view.id, content).map_err(errno)?;
-                        if writes || !download.has(0) {
-                            return Ok(Err(download));
-                        }
-                        (None, download.file.clone(), Some(download))
-                    }
+                let download = self.download(view.id, content).map_err(errno)?;
+                if writes || !download.has(0) {
+                    return Ok(Err(download));
                 }
+                (None, download.file.clone(), Some(download))
             };
             let f = OpenFile {
                 node: view.id,

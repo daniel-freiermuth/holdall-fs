@@ -44,18 +44,22 @@ impl TreeBuilder {
             let hash = self.first.unwrap_or_else(|| *blake3::hash(&[]).as_bytes());
             return (Content { hash, size: self.size }, Vec::new());
         }
-        let mut tree = self.leaves;
-        let mut start = 0;
-        while tree.len() - start > 2 {
-            let end = tree.len();
-            for at in (start..end).step_by(2) {
-                let joined = if at + 1 < end { join(&tree[at], &tree[at + 1]) } else { tree[at] };
-                tree.push(joined);
+        let mut tree = Vec::with_capacity(self.leaves.len() * 2);
+        let mut level = self.leaves;
+        loop {
+            tree.extend_from_slice(&level);
+            if let [left, right] = level.as_slice() {
+                let hash = join_last(left, right);
+                return (Content { hash, size: self.size }, tree);
             }
-            start = end;
+            level = level
+                .chunks(2)
+                .filter_map(|pair| match pair {
+                    [left, right] => Some(join(left, right)),
+                    alone => alone.first().copied(),
+                })
+                .collect();
         }
-        let hash = join_last(&tree[start], &tree[start + 1]);
-        (Content { hash, size: self.size }, tree)
     }
 }
 
@@ -141,6 +145,12 @@ impl Parts {
         self.bits.get((part / 8) as usize).is_some_and(|b| b & (1 << (part % 8)) != 0)
     }
 
+    fn flip(&mut self, part: u64) {
+        let bits = self.bits.get_mut((part / 8) as usize).expect("checked by the callers");
+        *bits ^= 1 << (part % 8);
+        self.unsaved = true;
+    }
+
     pub fn is_complete(&self) -> bool {
         self.missing == 0
     }
@@ -148,18 +158,16 @@ impl Parts {
     /// The part will be removed. Until that is saved, its data must stay.
     pub fn remove(&mut self, part: u64) {
         if self.has(part) {
-            self.bits[(part / 8) as usize] &= !(1 << (part % 8));
+            self.flip(part);
             self.missing += 1;
-            self.unsaved = true;
         }
     }
 
     /// The part was checked and written.
     pub fn add(&mut self, part: u64) {
         if part < self.count && !self.has(part) {
-            self.bits[(part / 8) as usize] |= 1 << (part % 8);
+            self.flip(part);
             self.missing -= 1;
-            self.unsaved = true;
         }
     }
 

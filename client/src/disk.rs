@@ -163,7 +163,7 @@ impl Disk {
     pub fn set_aside(&mut self, file: &Path) -> io::Result<()> {
         let name = file.file_name().expect("working copies have names").to_string_lossy();
         let folder = self.folder.join("recovered");
-        let free = (0..).map(|n| folder.join(format!("{n}-{name}"))).find(|p| !p.exists());
+        let free = (0..u32::MAX).map(|n| folder.join(format!("{n}-{name}"))).find(|p| !p.exists());
         fs::rename(file, free.expect("there is always a free number"))
     }
 

@@ -3,7 +3,7 @@
 use fileserver_core::client::{ClientState, ClientWrite};
 use fileserver_core::disk::{ClientLists, ServerLists};
 use fileserver_core::places::Places;
-use fileserver_core::protocol::*;
+use fileserver_core::protocol::{ChangeId, Content, Node, NodeId, Outcome, Seq};
 use fileserver_core::server::{ServerState, ServerWrite};
 use std::collections::{BTreeMap, BTreeSet};
 

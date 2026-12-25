@@ -29,12 +29,11 @@ impl Shared {
         state.repair().map_err(|_| "local storage failed")?;
         let held = state.being_written().into_iter().collect();
         state.client.set_held(held);
-        match state.client.poll() {
-            Ok(requests) => Ok(requests),
-            Err(_) => {
-                state.broken = true;
-                Err("local storage failed".into())
-            }
+        if let Ok(requests) = state.client.poll() {
+            Ok(requests)
+        } else {
+            state.broken = true;
+            Err("local storage failed".into())
         }
     }
 

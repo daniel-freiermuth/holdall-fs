@@ -1,0 +1,5 @@
+test_tool = "nextest"
+# The simulator checks the decisions in `core`; its tests build fastest.
+test_package = ["fileserver-core", "fileserver-simulator"]
+minimum_test_timeout = 60
+exclude_globs = ["simulator/**"]

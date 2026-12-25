@@ -11,7 +11,9 @@
 
 use crate::disk::{ClientDisk, ClientLists, Result, Stopped};
 use crate::places::Places;
-use crate::protocol::*;
+use crate::protocol::{
+    Action, Attributes, Change, ChangeId, Content, Kind, Node, NodeId, Outcome, ROOT, Refusal, Request, Response, Seq,
+};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -105,7 +107,7 @@ impl Record {
     fn places(&self) -> impl Iterator<Item = (NodeId, &str)> {
         let sending = self.inflight.as_ref().and_then(|c| match &c.action {
             Action::Create { parent, name, .. } | Action::Move { parent, name, .. } => Some((*parent, name.as_str())),
-            _ => None,
+            Action::SetContent { .. } | Action::SetAttributes { .. } | Action::Delete { .. } => None,
         });
         std::iter::once((self.parent, self.name.as_str())).chain(sending)
     }
@@ -371,6 +373,11 @@ impl<D: ClientDisk> Client<D> {
             self.state.apply(write);
         }
         Ok(())
+    }
+
+    /// The record of a node that is known to have one.
+    fn pending(&self, id: NodeId) -> &Record {
+        self.state.records.get(&id).expect("only nodes with a record have pending changes")
     }
 
     fn in_use(&self, hash: Content) -> bool {
@@ -763,7 +770,7 @@ impl<D: ClientDisk> Client<D> {
         if record.created && record.inflight.is_none() {
             writes.push(ClientWrite::DropRecord(id));
             // Something deleted elsewhere may still have been meant to move here.
-            let children = self.state.record_places.inside(id).map(|c| &self.state.records[&c]);
+            let children = self.state.record_places.inside(id).filter_map(|c| self.state.records.get(&c));
             for child in children.filter(|c| c.moved && c.parent == id) {
                 let stays = Record { moved: false, ..child.clone() };
                 writes.push(if stays.finished() {
@@ -893,7 +900,7 @@ impl<D: ClientDisk> Client<D> {
         let mut writes = Vec::new();
         let mut number = self.state.next_change;
         for (node, action) in self.in_order(batch) {
-            let mut record = self.state.records[&node].clone();
+            let mut record = self.pending(node).clone();
             if let Some(change) = &record.inflight {
                 changes.push(change.clone());
                 continue;
@@ -977,17 +984,19 @@ impl<D: ClientDisk> Client<D> {
             };
             match parent {
                 // Moves made elsewhere can form a loop here until the server decides.
-                Some(parent) if !above.contains(&parent) => above.push(parent),
+                Some(parent) if !above.contains(&parent) => {
+                    above.push(parent);
+                    at = parent;
+                }
                 _ => break,
             }
-            at = above[above.len() - 1];
         }
         above
     }
 
     /// The new parent lies inside this node and has yet to be moved out.
     fn parent_still_inside(&self, id: NodeId, parent: NodeId, batch: &BTreeMap<NodeId, Action>) -> bool {
-        let sent = self.state.records[&id].inflight.is_some();
+        let sent = self.pending(id).inflight.is_some();
         let mut will_move = false;
         for at in std::iter::once(parent).chain(self.parents_after(parent, batch)) {
             if at == id {
@@ -1015,7 +1024,7 @@ impl<D: ClientDisk> Client<D> {
         let leaves = |other: NodeId| matches!(batch.get(&other), Some(Action::Move { .. } | Action::Delete { .. }));
         // A change sent before only waits for others sent before. Newer ones
         // may be waiting for it.
-        let sent = self.state.records[&id].inflight.is_some();
+        let sent = self.pending(id).inflight.is_some();
         let around = self.around_name(parent, name);
         let records = around.iter().filter_map(|(at, synced)| Some((self.state.records.get(at)?, synced)));
         records.filter(|(r, _)| r.id != id).any(|(r, synced)| {
@@ -1032,7 +1041,7 @@ impl<D: ClientDisk> Client<D> {
                 Action::Create { parent: p, name: n, .. } | Action::Move { parent: p, name: n, .. } => {
                     *p == parent && n == name
                 }
-                _ => false,
+                Action::SetContent { .. } | Action::SetAttributes { .. } | Action::Delete { .. } => false,
             });
             (arriving && !sent) || (there && leaving() && !leaves(r.id))
         })
@@ -1041,7 +1050,7 @@ impl<D: ClientDisk> Client<D> {
     /// A folder can go only when everything we moved or deleted from it goes too.
     fn still_filled(&self, folder: NodeId, batch: &BTreeMap<NodeId, Action>) -> bool {
         let around = self.around(folder);
-        let sent = self.state.records[&folder].inflight.is_some();
+        let sent = self.pending(folder).inflight.is_some();
         let records = around.iter().filter_map(|(at, synced)| Some((self.state.records.get(at)?, synced)));
         records.filter(|(r, _)| r.id != folder).any(|(r, synced)| {
             if sent && !r.sending(|a| matches!(a, Action::Move { .. } | Action::Delete { .. })) {
@@ -1181,7 +1190,7 @@ impl<D: ClientDisk> Client<D> {
         let Some(node) = self.state.sending.get(&id) else {
             return Ok(()); // Answered before.
         };
-        let mut record = self.state.records[node].clone();
+        let mut record = self.pending(*node).clone();
         let mut writes = Vec::new();
         let learn = |writes: &mut Vec<ClientWrite>, node: &Node| {
             if self.is_news(node) {
@@ -1203,13 +1212,13 @@ impl<D: ClientDisk> Client<D> {
                 record.attention = Some(*reason);
                 return self.save_record(record, writes);
             }
-            _ => {}
+            Outcome::Done(_) | Outcome::Merged(_) | Outcome::Conflict { .. } => {}
         }
 
         let change = record.inflight.take().expect("found by its change");
         writes.extend(change.action.content().map(ClientWrite::Trash));
         match outcome {
-            Outcome::NeedContent | Outcome::Refused(_) => unreachable!("handled above"),
+            Outcome::NeedContent | Outcome::Refused(_) => return Ok(()), // Handled above.
             Outcome::Done(node) => {
                 learn(&mut writes, &node);
                 match change.action {

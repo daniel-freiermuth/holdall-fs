@@ -3,7 +3,9 @@ use crate::disk::{Crash, SimDisk};
 use crate::tables::{ClientTables, ServerTables};
 use fileserver_core::client::{self, Client, Error, Unknown, View};
 use fileserver_core::disk::{ClientLists, Database};
-use fileserver_core::protocol::*;
+use fileserver_core::protocol::{
+    Action, Attributes, ChangeId, Content, Kind, Node, NodeId, Outcome, ROOT, Refusal, Request, Response, Seq,
+};
 use fileserver_core::server::{self, Server};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -567,7 +569,7 @@ impl World {
                             for (id, outcome) in results {
                                 match outcome {
                                     Outcome::Done(n) if deletes.contains(id) && !n.deleted => {
-                                        self.stats.deletes_undone += 1
+                                        self.stats.deletes_undone += 1;
                                     }
                                     Outcome::Refused(Refusal::UnknownNode) => {
                                         panic!("server was asked for an unknown node")

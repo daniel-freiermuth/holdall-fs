@@ -432,6 +432,46 @@ Tests are written together with the code. They use generated data only.
 
 The failure tests in section 6 of the requirements are the final check.
 
+### Quality
+
+**Boring and correct comes before new features.** But not every part needs the same care. What matters is how much damage a mistake can do:
+
+| Level | Parts | A mistake could | Rules |
+|---|---|---|---|
+| **1: flawless** | `core`, `storage`, `server` | Lose or reveal everyone's files | All rules below. A feature waits until it meets them |
+| **2: solid** | `client` with the Linux folder | Lose the pending changes of one device | Decisions belong into `core`; tests with real processes, kills, full disks and bad connections |
+| **3: free** | Experimental clients, tools, later the web interface | Damage what this one account may change | Normal checks only. May be fast and imperfect |
+
+**The border between the levels is the protocol.** Level 3 is only possible because of these rules:
+
+- **The server trusts no client.** Whatever arrives, all its rules still hold, nobody else is affected and it keeps running. Two tests send it arbitrary nonsense, one directly and one over the network.
+- **Clients can only add.** Nothing a client sends removes an old version. Deleting for good is a job of the server alone. Whatever an experimental client messes up can be undone.
+- **Every device has its own access**, which can be limited and withdrawn on its own.
+- **Parts of a lower level never run inside a higher one.** An experimental client is a separate program and shares only the message types.
+
+Still missing for this: permissions per user or device, storage limits and restoring old versions (milestone 3). **Until then, an experimental client can change every file**, though the old content is kept.
+
+**Rules for level 1:**
+
+1. **A test must be able to fail.** For every fixed bug there is a test that failed before. `just mutants <file>` changes the code in many small ways; every change no test notices is explained or gets a test.
+2. **Random tests before examples.** The simulator checks rules that always hold, through crashes, power cuts and lost messages. Every failure can be repeated by its number.
+3. **No unexplained crash.** `unwrap`, indexing and similar are refused by the checks. Where something can't happen, `expect` says why. If a request crashes anyway, the server reads its state from the disk again and goes on.
+4. **Stop rather than guess.** Damaged data, unknown versions and unreadable databases are errors, never "empty" or "not found".
+5. **No `unsafe` code** of our own, in any level.
+6. **Few dependencies**, checked for known security problems with every `just check`.
+7. **What is stored and sent has a version** and samples of old ones.
+
+**When to run what:**
+
+| When | What |
+|---|---|
+| Before every commit | `just check`: format, strict lints, dependencies, all tests. About 2 minutes |
+| After changes to `core`, before every milestone | `just simulate`: many more random sequences |
+| After changes to level 1 | `just mutants <file>` |
+| Now and then | `just coverage`: lines no test reaches |
+
+This can't prove that there are no bugs. It makes them rare, and limits what one of them can damage.
+
 ## 8. Milestones
 
 Each milestone must pass before the next one starts.
@@ -475,7 +515,7 @@ With 3 million files in 250,000 folders, the complete list arrives within about 
 | Memory of client and server | 60 MB and 48 MB |
 | Database of client and server | 498 MB and 814 MB |
 
-**Tests:** `cargo test` runs the simulator and real processes with a real folder, which are killed at random. `SEEDS=20000 cargo test -p fileserver-simulator` runs more simulated sequences, `SEEDS=25 cargo test -p fileserver-client` more real ones, and `SEED=42` repeats one. The folder tests need `unshare`, but no special rights. The measurements with 3 million files need 2 GB of free space:
+**Tests:** `just check` runs all checks. `cargo test` runs the simulator and real processes with a real folder, which are killed at random. `SEEDS=20000 cargo test -p fileserver-simulator` runs more simulated sequences, `SEEDS=25 cargo test -p fileserver-client` more real ones, and `SEED=42` repeats one. The folder tests need `unshare`, but no special rights. The measurements with 3 million files need 2 GB of free space:
 
 ```sh
 cargo test --release -p fileserver-client --test folder millions -- --ignored --nocapture

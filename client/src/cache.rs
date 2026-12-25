@@ -22,9 +22,9 @@ const AT_LEAST: u64 = 64 * 1024 * 1024;
 
 /// What programs leave free when they write. Without space for the database,
 /// nothing could be confirmed any more, and a full disk would stay full.
-pub const LEFT_BY_PROGRAMS: u64 = 8 * 1024 * 1024;
+pub(crate) const LEFT_BY_PROGRAMS: u64 = 8 * 1024 * 1024;
 /// Downloads may use some of it, so small files can still be opened.
-pub const LEFT_BY_DOWNLOADS: u64 = LEFT_BY_PROGRAMS / 2;
+pub(crate) const LEFT_BY_DOWNLOADS: u64 = LEFT_BY_PROGRAMS / 2;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Policy {

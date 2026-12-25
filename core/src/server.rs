@@ -5,13 +5,18 @@
 
 use crate::disk::{Result, ServerDisk, ServerLists};
 use crate::places::Places;
-use crate::protocol::*;
+use crate::protocol::{
+    Action, Attributes, Change, ChangeId, Content, Envelope, Halt, Id, Kind, Node, NodeId, Outcome, ROOT, Refusal,
+    Reply, Request, Response, Seq,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Enough for a client to go on; it asks again for the rest.
 const MAX_OFFSETS: usize = 1_000;
 const MAX_NAME: usize = 255;
+/// 16 TB, the most that common file systems can store in one file.
+const MAX_CONTENT: u64 = 1 << 44;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -159,7 +164,9 @@ impl<D: ServerDisk> Server<D> {
             Request::Feed { since } => Some(self.feed(since)),
             Request::Folder { folder, after } => Some(self.folder(folder, after)),
             Request::Name { folder, name } => Some(self.name(folder, name)),
-            Request::Offer { content } if !may_write => Some(Response::Denied { content }),
+            Request::Offer { content } if !may_write || content.size > MAX_CONTENT => {
+                Some(Response::Denied { content })
+            }
             Request::Offer { content } => Some(Response::Missing { content, offsets: self.missing(content) }),
             Request::Part { content, offset, bytes } => {
                 if may_write {
@@ -221,6 +228,7 @@ impl<D: ServerDisk> Server<D> {
         let expected = content.size.saturating_sub(offset).min(part);
         let in_range = offset == 0 || offset < content.size;
         if !in_range
+            || content.size > MAX_CONTENT
             || !offset.is_multiple_of(part)
             || bytes.len() as u64 != expected
             || self.disk.lists().has_content(content)
@@ -232,9 +240,14 @@ impl<D: ServerDisk> Server<D> {
         Ok(())
     }
 
+    /// Whether parts of an unfinished upload are kept.
+    pub fn is_receiving(&self, content: Content) -> bool {
+        self.staged.contains_key(&content)
+    }
+
     /// Checks a complete upload.
     fn finish(&mut self, content: Content) -> Result<bool> {
-        if !self.staged.contains_key(&content) || !self.missing(content).is_empty() {
+        if !self.missing(content).is_empty() {
             return Ok(false);
         }
         self.staged.remove(&content);
@@ -246,12 +259,16 @@ impl<D: ServerDisk> Server<D> {
         let mut runnable = Vec::new();
         let mut stored = BTreeSet::new();
         for change in changes {
+            if !is_own(&change, device) {
+                results.push((change.id, Outcome::Refused(Refusal::NoAccess)));
+                continue;
+            }
             // A repeated change gets the old answer, even if access has ended.
             if let Some(outcome) = self.disk.lists().answer(change.id) {
                 results.push((change.id, outcome));
                 continue;
             }
-            if !may_write || change.id.device != device {
+            if !may_write {
                 results.push((change.id, Outcome::Refused(Refusal::NoAccess)));
                 continue;
             }
@@ -358,7 +375,7 @@ impl<'a, L: ServerLists> Tx<'a, L> {
 
     fn occupant(&self, parent: NodeId, name: &str, except: NodeId) -> Option<Node> {
         let stays = |n: &Node| n.id != except && !self.leaving.contains(&n.id);
-        let new = self.places.named(parent, name).map(|id| self.nodes[&id].clone()).find(stays);
+        let new = self.places.named(parent, name).filter_map(|id| self.nodes.get(&id).cloned()).find(stays);
         new.or_else(|| {
             let old = self.lists.named(parent, name).into_iter();
             old.filter(|n| !self.nodes.contains_key(&n.id)).find(stays)
@@ -381,8 +398,8 @@ impl<'a, L: ServerLists> Tx<'a, L> {
             _ => (name, ""),
         };
         // Leaves room for what is added below.
-        let stem = &stem[..stem.floor_char_boundary(MAX_NAME - 32 - 48)];
-        (1..)
+        let (stem, _) = stem.split_at(stem.floor_char_boundary(MAX_NAME - 32 - 48));
+        (1..u32::MAX)
             .map(|n| match n {
                 1 => format!("{stem} (conflict, device {}){ext}", self.device),
                 n => format!("{stem} (conflict {n}, device {}){ext}", self.device),
@@ -396,13 +413,36 @@ impl<'a, L: ServerLists> Tx<'a, L> {
             let leaves = self.get(change.node).is_some_and(|n| match change.action {
                 Action::Move { base, .. } => !n.deleted && n.place_version == base,
                 Action::Delete { .. } => !n.deleted,
-                _ => false,
+                Action::Create { .. } | Action::SetContent { .. } | Action::SetAttributes { .. } => false,
             });
             if leaves {
                 self.leaving.insert(change.node);
             }
         }
-        changes.into_iter().map(|c| (c.id, self.one(c))).collect()
+        let mut done = Vec::with_capacity(changes.len());
+        for change in changes {
+            let (id, node) = (change.id, change.node);
+            let outcome = self.one(change);
+            if matches!(outcome, Outcome::Refused(_)) {
+                self.stay(node);
+            }
+            done.push((id, outcome));
+        }
+        done
+    }
+
+    /// A node that was about to leave stays after all, but this batch may have
+    /// given its name away.
+    fn stay(&mut self, id: NodeId) {
+        if self.leaving.remove(&id)
+            && let Some(node) = self.get(id).filter(|n| !n.deleted)
+        {
+            let name = self.free_name(node.parent, &node.name, id);
+            if name != node.name {
+                let version = self.next_seq();
+                self.put(Node { name, place_version: version, ..node });
+            }
+        }
     }
 
     fn one(&mut self, change: Change) -> Outcome {
@@ -446,7 +486,9 @@ impl<'a, L: ServerLists> Tx<'a, L> {
     ) -> Outcome {
         let parent = self.resolve(parent);
         let fits = content.is_some() == (kind == Kind::File);
-        if !fits || self.get(parent).is_none_or(|p| p.kind != Kind::Folder) || self.get(id).is_some() {
+        // An ID is used once, even if the node became part of another one.
+        let used = self.get(id).is_some() || self.resolve(id) != id;
+        if !fits || used || self.get(parent).is_none_or(|p| p.kind != Kind::Folder) {
             return Outcome::Refused(Refusal::UnknownNode);
         }
         self.revive(parent);
@@ -585,6 +627,13 @@ impl<'a, L: ServerLists> Tx<'a, L> {
         self.next_seq();
         Outcome::Done(self.put(Node { deleted: true, ..node }))
     }
+}
+
+/// Devices pick numbers for their changes and new nodes. Nobody may use those
+/// of others or of the server, which could make it overwrite something.
+fn is_own(change: &Change, device: u32) -> bool {
+    let new = matches!(change.action, Action::Create { .. });
+    change.id.device == device && (!new || change.node.device == device)
 }
 
 /// Other clients show this name as it is, so it must not be able to point

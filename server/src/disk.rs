@@ -9,7 +9,7 @@ use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub struct Disk {
+pub(crate) struct Disk {
     db: Db<ServerWrite>,
     contents: Contents,
     pub trees: Arc<Trees>,
@@ -19,7 +19,7 @@ pub struct Disk {
 }
 
 impl Disk {
-    pub fn open(folder: &Path) -> io::Result<Self> {
+    pub(crate) fn open(folder: &Path) -> io::Result<Self> {
         fs::create_dir_all(folder)?;
         let db = Db::open(&folder.join("server.db"))?;
         let uploads = folder.join("uploads");
@@ -32,11 +32,11 @@ impl Disk {
         Ok(Self { db, contents, trees, uploads, finished: Vec::new() })
     }
 
-    pub fn identity(&mut self) -> io::Result<Id> {
+    pub(crate) fn identity(&mut self) -> io::Result<Id> {
         self.db.identity()
     }
 
-    pub fn path(&self, content: Content) -> PathBuf {
+    pub(crate) fn path(&self, content: Content) -> PathBuf {
         self.contents.path(content)
     }
 

@@ -2,6 +2,10 @@
 name = "fileserver-simulator"
 version.workspace = true
 edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
 
 [dependencies]
 fileserver-core = { workspace = true }

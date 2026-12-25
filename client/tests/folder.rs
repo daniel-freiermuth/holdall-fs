@@ -228,7 +228,7 @@ impl Op {
     fn random(rng: &mut Rng) -> Self {
         fn path(rng: &mut Rng) -> PathBuf {
             let names = ["a", "b", "c.txt", "d.txt", "ü"];
-            (0..1 + rng.below(3)).map(|_| names[rng.below(names.len())]).collect()
+            (0..=rng.below(3)).map(|_| names[rng.below(names.len())]).collect()
         }
         let size = [0, 10, 5_000, 300_000, 3_000_000][rng.below(5)];
         let start = rng.next_u64();
@@ -615,7 +615,7 @@ fn slow_proxy(port: u16, rate: u64, delay: Duration) -> Arc<AtomicU64> {
 
 /// Measures the first list over a connection with 1 MB/s and 50 ms.
 #[test]
-#[ignore]
+#[ignore = "takes minutes and only measures"]
 fn millions_of_files_over_the_internet() {
     if !isolated("millions_of_files_over_the_internet") {
         return;
@@ -634,7 +634,7 @@ fn millions_of_files_over_the_internet() {
         sleep(Duration::from_secs(3));
     }
     while world.status("one") != "Connected\nAll safe\n" {
-        assert!(started.elapsed() < Duration::from_secs(900), "{}", world.status("one"));
+        assert!(started.elapsed() < Duration::from_mins(15), "{}", world.status("one"));
         sleep(Duration::from_millis(100));
     }
     let seconds = started.elapsed().as_secs_f64();
@@ -644,7 +644,7 @@ fn millions_of_files_over_the_internet() {
 /// Measures instead of testing. `cargo test --release -p fileserver-client
 /// --test folder millions -- --ignored --nocapture`
 #[test]
-#[ignore]
+#[ignore = "takes minutes and only measures"]
 fn millions_of_files() {
     if std::env::var_os(INSIDE).is_none() {
         isolated("millions_of_files");
@@ -669,7 +669,7 @@ fn millions_of_files() {
     assert_eq!(timed("last folder, not loaded yet", || count("Folder 249999")), 12);
     timed("saving a file there", || fs::write(one.join("Folder 249999/new.txt"), "early").unwrap());
     while world.status("one") != "Connected\nAll safe\n" {
-        assert!(started.elapsed() < Duration::from_secs(900), "{}", world.status("one"));
+        assert!(started.elapsed() < Duration::from_mins(15), "{}", world.status("one"));
         sleep(Duration::from_millis(100));
     }
     println!("complete list after {:.1} s", started.elapsed().as_secs_f64());
@@ -1000,7 +1000,7 @@ fn data_damaged_on_its_way_is_never_shown() {
 }
 
 fn blake3_name(bytes: &[u8]) -> String {
-    Content::of(bytes).hash.iter().map(|b| format!("{b:02x}")).collect()
+    blake3::hash(bytes).to_hex().to_string()
 }
 
 /// Numbers of a new data folder start again. Without the check, the server
@@ -1034,7 +1034,7 @@ fn other_server(version: Option<u32>, stop: Arc<AtomicBool>) -> std::thread::Joi
             };
             client.set_nonblocking(false).unwrap();
             client.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
-            let _ = client.read(&mut [0; 65536]);
+            let _ = client.read(&mut vec![0; 65536]);
             let header = version.map_or(String::new(), |v| format!("{PROTOCOL_HEADER}: {v}\r\n"));
             // Even a success must not be believed.
             let answer = format!("HTTP/1.1 200 OK\r\n{header}Content-Length: 3\r\nConnection: close\r\n\r\nabc");

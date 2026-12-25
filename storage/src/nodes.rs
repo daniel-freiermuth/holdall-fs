@@ -4,7 +4,7 @@ use crate::database::must;
 use fileserver_core::protocol::{Attributes, Content, Kind, Node, NodeId};
 use rusqlite::{Connection, Params, Row, params};
 
-pub const SCHEMA: &str = "
+pub(crate) const SCHEMA: &str = "
     CREATE TABLE nodes (
         id INTEGER PRIMARY KEY,
         parent INTEGER NOT NULL,
@@ -24,11 +24,11 @@ const COLUMNS: &str =
     "id, parent, name, folder, hash, size, modified, executable, deleted, content_version, place_version, seq";
 
 /// SQLite only has signed numbers. The order of IDs doesn't matter.
-pub fn number(id: NodeId) -> i64 {
+pub(crate) fn number(id: NodeId) -> i64 {
     ((u64::from(id.device) << 32) | u64::from(id.number)) as i64
 }
 
-pub fn node_id(number: i64) -> NodeId {
+pub(crate) fn node_id(number: i64) -> NodeId {
     NodeId { device: (number as u64 >> 32) as u32, number: number as u32 }
 }
 
@@ -50,7 +50,7 @@ fn node(row: &Row) -> rusqlite::Result<Node> {
 }
 
 /// `rest` is what follows `FROM nodes`.
-pub fn select(connection: &Connection, rest: &str, params: impl Params) -> Vec<Node> {
+pub(crate) fn select(connection: &Connection, rest: &str, params: impl Params) -> Vec<Node> {
     let read = || -> rusqlite::Result<Vec<Node>> {
         let mut statement = connection.prepare_cached(&format!("SELECT {COLUMNS} FROM nodes {rest}"))?;
         statement.query_map(params, node)?.collect()
@@ -58,7 +58,7 @@ pub fn select(connection: &Connection, rest: &str, params: impl Params) -> Vec<N
     must(read())
 }
 
-pub fn put(connection: &Connection, n: &Node) -> rusqlite::Result<()> {
+pub(crate) fn put(connection: &Connection, n: &Node) -> rusqlite::Result<()> {
     // Unlike REPLACE, this leaves the indexes alone if their columns are the same.
     let mut statement = connection.prepare_cached(
         "INSERT INTO nodes VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
