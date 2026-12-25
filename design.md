@@ -405,16 +405,7 @@ Each milestone must pass before the next one starts.
 
 **Status: milestone 0 is reached.** The simulator, a minimal server and a usable test folder exist. Normal programs can work in the folder, pending changes survive kills of client and server, and opened folders can be used while the first list is still loading.
 
-Limits of the test version, to be solved in later milestones:
-
-- **The connection is not encrypted.** The server listens on this machine only unless told otherwise.
-- **Every device sees and may change everything.** There are no users yet.
-- Opening a file downloads it completely, and the cache is never cleaned up.
-- Old versions are kept, but can't be restored yet. Nothing on the server is ever deleted.
-- Symbolic links, hard links, extended attributes and permissions other than "executable" are not supported.
-- A file that stays open for a long time is not uploaded until it is closed.
-- The list is sent uncompressed and with checksums, so the first one takes several times longer over the internet than planned in section 4.
-- Pending changes are kept in memory. Copying in millions of files at once is untested.
+**The test version is not ready for real files:** the connection is not encrypted, and every device sees and may change everything. The server therefore listens on this machine only unless told otherwise. All known limits and open work are in `backlog.md`.
 
 Measured on one machine without network delay: 10,000 files of 4 KB are copied into the folder in about 16 s and are safe on the server almost immediately after. A 1.5 GB file takes 2 s to copy and 7 s to upload.
 
