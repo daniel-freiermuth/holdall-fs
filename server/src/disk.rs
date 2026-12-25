@@ -1,15 +1,18 @@
+use crate::trees::Trees;
 use fileserver_core::disk::{Database, Result, ServerDisk, Stopped};
 use fileserver_core::protocol::{Content, Id};
 use fileserver_core::server::{ServerState, ServerWrite};
-use fileserver_storage::{Contents, Db, hash_file};
+use fileserver_storage::{Contents, Db, hash_tree};
 use std::fs::{self, File, Permissions};
 use std::io;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub struct Disk {
     db: Db<ServerWrite>,
     contents: Contents,
+    pub trees: Arc<Trees>,
     /// Parts of uploads in progress. Worthless after a restart.
     uploads: PathBuf,
     finished: Vec<Content>,
@@ -25,7 +28,8 @@ impl Disk {
         }
         fs::create_dir(&uploads)?;
         let contents = Contents::open(folder.join("contents"))?;
-        Ok(Self { db, contents, uploads, finished: Vec::new() })
+        let trees = Arc::new(Trees::open(folder.join("trees"))?);
+        Ok(Self { db, contents, trees, uploads, finished: Vec::new() })
     }
 
     pub fn identity(&mut self) -> io::Result<Id> {
@@ -48,12 +52,14 @@ impl Disk {
     fn finish(&mut self, content: Content) -> io::Result<bool> {
         let upload = self.upload(content);
         let file = File::open(&upload)?;
-        if hash_file(&file)? != content {
+        let (found, tree) = hash_tree(&file)?;
+        if found != content {
             fs::remove_file(&upload)?;
             return Ok(false);
         }
         file.set_permissions(Permissions::from_mode(0o444))?;
         self.contents.adopt(&upload, content)?;
+        self.trees.write(content, &tree)?;
         self.finished.push(content);
         Ok(true)
     }

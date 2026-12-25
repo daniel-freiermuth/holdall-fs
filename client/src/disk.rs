@@ -18,7 +18,8 @@ pub struct Saved {
 /// client.db  file list and pending changes
 /// pending/   content the server has not confirmed; never cleaned up
 /// cache/     content the server has; may be deleted at any time
-/// open/      working copies of files being written, and downloads
+/// partial/   content of which only some parts are here
+/// open/      working copies of files being written
 /// recovered/ working copies left over from a crash
 /// ```
 pub struct Disk {
@@ -35,6 +36,7 @@ impl Disk {
     pub fn open(folder: &Path) -> io::Result<Self> {
         fs::create_dir_all(folder.join("open"))?;
         fs::create_dir_all(folder.join("recovered"))?;
+        fs::create_dir_all(folder.join("partial"))?;
         let mut disk = Self {
             db: Db::open(&folder.join("client.db"))?,
             pending: Arc::new(Contents::open(folder.join("pending"))?),
@@ -51,8 +53,7 @@ impl Disk {
     fn recover(&mut self) -> io::Result<()> {
         for file in fs::read_dir(self.folder.join("open"))? {
             let file = file?;
-            let name = file.file_name();
-            if name.as_encoded_bytes().starts_with(b"download-") || file.metadata()?.len() == 0 {
+            if file.metadata()?.len() == 0 {
                 fs::remove_file(file.path())?;
             } else {
                 self.set_aside(&file.path())?;
@@ -94,16 +95,42 @@ impl Disk {
         }
     }
 
-    pub fn download(&mut self) -> io::Result<(PathBuf, File)> {
-        self.next_file += 1;
-        let path = self.folder.join("open").join(format!("download-{}", self.next_file));
-        let file = File::options().read(true).write(true).create(true).truncate(true).open(&path)?;
-        Ok((path, file))
+    fn partial(&self, content: Content) -> PathBuf {
+        let path = self.cache.path(content);
+        self.folder.join("partial").join(path.file_name().expect("contents have names"))
     }
 
-    /// Takes a complete and synced download.
-    pub fn add_to_cache(&self, path: &Path, content: Content) -> io::Result<()> {
-        self.cache.adopt(path, content)
+    /// The file that collects the parts, where to remember which are there,
+    /// and which were there last time.
+    pub fn open_download(&self, content: Content) -> io::Result<(File, PathBuf, Option<Vec<u8>>)> {
+        let path = self.partial(content);
+        let known = path.with_added_extension("known");
+        let file = File::options().read(true).write(true).create(true).truncate(false).open(&path)?;
+        if content.size > 0 && file.metadata()?.len() == content.size {
+            let saved = match fs::read(&known) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                saved => Some(saved?),
+            };
+            return Ok((file, known, saved));
+        }
+        // A new file. What is known about an older one doesn't apply to it,
+        // and must not come back after a power cut.
+        if known.exists() {
+            fs::remove_file(&known)?;
+            File::open(self.folder.join("partial"))?.sync_all()?;
+        }
+        file.set_len(content.size)?;
+        Ok((file, known, None))
+    }
+
+    /// All parts are there and synced.
+    pub fn finish_download(&self, content: Content) -> io::Result<()> {
+        let path = self.partial(content);
+        self.cache.adopt(&path, content)?;
+        match fs::remove_file(path.with_added_extension("known")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
     }
 
     pub fn open_content(&self, content: Content) -> Option<File> {

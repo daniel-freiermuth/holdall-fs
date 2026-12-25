@@ -6,5 +6,5 @@ mod database;
 mod nodes;
 mod server;
 
-pub use contents::{Contents, hash_file};
+pub use contents::{Contents, hash_file, hash_tree};
 pub use database::Db;

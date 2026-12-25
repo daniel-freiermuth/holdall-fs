@@ -4,9 +4,10 @@
 //! moves that copy to the pending content; another write starts a new copy.
 
 use crate::disk::{Disk, Saved};
+use crate::download::Download;
 use crate::remote::Remote;
 use fileserver_core::client::{Client, Error, Handle, Limits, View};
-use fileserver_core::protocol::{Attributes, Content, Id, Kind, NodeId, ROOT, ReadRequest};
+use fileserver_core::protocol::{Attributes, Content, Id, Kind, NodeId, ROOT};
 use fileserver_storage::hash_file;
 use fuser::Errno;
 use std::collections::HashMap;
@@ -24,6 +25,8 @@ const FREE_INODES: u64 = 1 << 63;
 pub struct OpenFile {
     pub node: NodeId,
     pub file: Arc<File>,
+    /// Set while parts of the file may be missing. Nobody is writing then.
+    pub download: Option<Arc<Download>>,
     /// Path of the working copy, until it is saved.
     copy: Option<PathBuf>,
     handle: Handle,
@@ -60,6 +63,7 @@ pub struct State {
     /// Pending content without a record, found at the start.
     pub lost: Vec<PathBuf>,
     pub published: String,
+    pub downloads: HashMap<Content, Arc<Download>>,
     files: HashMap<u64, OpenFile>,
     uses: HashMap<u64, Use>,
     next_use: u64,
@@ -209,25 +213,32 @@ impl State {
         self.next_use
     }
 
-    /// `Ok(Err(..))` names content that has to be downloaded first.
-    fn try_open(&mut self, inode: u64, writes: bool, empty: bool) -> Result<Result<u64, (NodeId, Content)>, Errno> {
+    /// `Ok(Err(..))` if something has to be downloaded first.
+    fn try_open(&mut self, inode: u64, writes: bool, empty: bool) -> Result<Result<u64, Arc<Download>>, Errno> {
         self.repair()?;
         if !self.files.contains_key(&inode) {
             let view = self.view(inode)?;
             let content = view.content.ok_or(Errno::EISDIR)?;
             let handle = self.client.open(view.id).map_err(|e| self.failed(e))?;
-            let (copy, file) = if empty {
+            let (copy, file, download) = if empty {
                 let (path, file) = self.client.disk.working_copy(&view.name).map_err(errno)?;
-                (Some(path), file)
+                (Some(path), Arc::new(file), None)
             } else {
                 match self.client.disk.open_content(content) {
-                    Some(file) => (None, file),
-                    None => return Ok(Err((view.id, content))),
+                    Some(file) => (None, Arc::new(file), None),
+                    None => {
+                        let download = self.download(view.id, content).map_err(errno)?;
+                        if writes || !download.has(0) {
+                            return Ok(Err(download));
+                        }
+                        (None, download.file.clone(), Some(download))
+                    }
                 }
             };
             let f = OpenFile {
                 node: view.id,
-                file: Arc::new(file),
+                file,
+                download,
                 copy,
                 handle,
                 content: Some(content),
@@ -242,8 +253,17 @@ impl State {
             self.files.insert(inode, f);
         } else if empty {
             self.truncate(inode, 0)?;
+        } else if writes && let Some(download) = &self.files[&inode].download {
+            return Ok(Err(download.clone()));
         }
         Ok(Ok(self.add_use(inode, writes)))
+    }
+
+    /// This content is complete now.
+    pub fn downloaded(&mut self, content: Content) {
+        for f in self.files.values_mut() {
+            f.download.take_if(|d| d.content == content);
+        }
     }
 
     fn own_copy(&mut self, inode: u64, keep: bool) -> Result<&mut OpenFile, Errno> {
@@ -252,6 +272,7 @@ impl State {
             let name = self.client.get(self.client.resolve(f.node)).map_or(String::new(), |v| v.name);
             let (path, file) = self.client.disk.working_copy(&name).map_err(errno)?;
             if keep {
+                assert!(f.download.is_none(), "files are complete before anyone writes");
                 // Uses an instant copy if the file system supports it.
                 let copied = (&*f.file).rewind().and_then(|()| io::copy(&mut &*f.file, &mut &file));
                 if let Err(e) = copied {
@@ -261,6 +282,7 @@ impl State {
             }
             f.copy = Some(path);
             f.file = Arc::new(file);
+            f.download = None;
         }
         Ok(f)
     }
@@ -408,6 +430,7 @@ impl Shared {
             not_loaded: None,
             problem: None,
             published: String::new(),
+            downloads: HashMap::new(),
             files: HashMap::new(),
             uses: HashMap::new(),
             next_use: 0,
@@ -454,6 +477,7 @@ impl Shared {
     pub fn end(&self) -> io::Result<()> {
         self.ended.store(true, Ordering::Relaxed);
         self.changed.notify_all();
+        self.save_downloads();
         let mut state = self.lock();
         let result = state.flush();
         crate::status::publish(&mut state);
@@ -471,51 +495,36 @@ impl Shared {
         self.lock().flush()
     }
 
-    /// Opens a file, downloading it if necessary.
+    /// Opens a file. For reading, the first part must be here, so that a
+    /// missing connection shows at once; for writing, everything.
     pub fn open_inode(&self, inode: u64, writes: bool, empty: bool) -> Result<u64, Errno> {
         loop {
             let opened = self.lock().try_open(inode, writes, empty)?;
-            match opened {
+            let fetched = match opened {
                 Ok(fh) => return Ok(fh),
-                Err((node, content)) => self.download(node, content).map_err(|e| {
-                    eprintln!("download failed: {e}");
-                    errno(e)
-                })?,
-            }
+                Err(download) if writes => self.need_all(&download),
+                Err(download) => self.need(&download, 0),
+            };
+            fetched.map_err(|e| {
+                eprintln!("download failed: {e}");
+                errno(e)
+            })?;
         }
     }
 
     /// Whether opening this file would need the network.
-    pub fn is_local(&self, inode: u64) -> bool {
+    pub fn is_local(&self, inode: u64, writes: bool) -> bool {
         let state = self.lock();
-        state.files.contains_key(&inode)
-            || state.view(inode).is_ok_and(|v| v.content.is_none_or(|c| state.client.disk.open_content(c).is_some()))
-    }
-
-    fn download(&self, node: NodeId, content: Content) -> io::Result<()> {
-        let (path, file) = self.lock().client.disk.download()?;
-        let fetch = || {
-            let mut offset = 0;
-            while offset < content.size {
-                let request = ReadRequest { node, content, offset };
-                // One more attempt, in case only this connection broke.
-                let bytes = self.remote.read(request).or_else(|_| self.remote.read(request));
-                let bytes = bytes.map_err(io::Error::other)?;
-                if bytes.is_empty() {
-                    return Err(io::ErrorKind::UnexpectedEof.into());
-                }
-                file.write_all_at(&bytes, offset)?;
-                offset += bytes.len() as u64;
-            }
-            if hash_file(&file)? != content {
-                return Err(io::Error::other("the received content is damaged"));
-            }
-            file.sync_all()?;
-            self.lock().client.disk.add_to_cache(&path, content)
-        };
-        fetch().inspect_err(|_| {
-            let _ = fs::remove_file(&path);
-        })
+        match state.files.get(&inode) {
+            Some(f) => !writes || f.download.is_none(),
+            None => state.view(inode).is_ok_and(|v| {
+                let local = |c| {
+                    state.client.disk.open_content(c).is_some()
+                        || (!writes && state.downloads.get(&c).is_some_and(|d| d.has(0)))
+                };
+                v.content.is_none_or(local)
+            }),
+        }
     }
 
     /// Makes what was written so far the new content of the file.

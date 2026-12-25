@@ -5,6 +5,7 @@
 
 pub mod devices;
 mod disk;
+mod trees;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -13,16 +14,14 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::post;
 use disk::Disk;
 use fileserver_core::disk::{Database, ServerLists};
+use fileserver_core::parts;
 use fileserver_core::protocol::{Envelope, Id, ReadRequest, Reply};
 use fileserver_core::server::{Limits, Server};
-use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const MAX_REQUEST: usize = 32 * 1024 * 1024;
-const MAX_READ: u64 = 1024 * 1024;
 
 struct App {
     folder: PathBuf,
@@ -63,18 +62,18 @@ impl App {
 
     fn read(&self, body: &[u8]) -> Answer<Vec<u8>> {
         let request: ReadRequest = postcard::from_bytes(body).map_err(|_| StatusCode::BAD_REQUEST)?;
-        let path = {
+        if request.part >= parts::count(request.content.size) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let (path, trees) = {
             let server = self.core.lock().expect("a request has crashed");
             if !server.disk.lists().has_version(request.node, request.content) {
                 return Err(StatusCode::NOT_FOUND);
             }
-            server.disk.path(request.content)
+            (server.disk.path(request.content), server.disk.trees.clone())
         };
-        let len = request.content.size.saturating_sub(request.offset).min(MAX_READ);
-        let mut bytes = vec![0; len as usize];
-        let file = File::open(path).map_err(broken)?;
-        file.read_exact_at(&mut bytes, request.offset).map_err(broken)?;
-        Ok(bytes)
+        let part = trees.read_part(&path, request.content, request.part).map_err(broken)?;
+        postcard::to_stdvec(&part).map_err(|e| broken(io::Error::other(e)))
     }
 }
 

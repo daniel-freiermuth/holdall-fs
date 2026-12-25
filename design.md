@@ -238,7 +238,9 @@ It is available as a desktop icon and a command, with details for each file. A n
 ## 4. Reading and cache
 
 - **Listing:** from the local file list. The server sends changes as they happen.
-- **Reading:** in parts of 256 KiB, with some read ahead. Each part is checked on arrival. At 1 MB/s a part takes about 0.3 s; with 1 MiB it would take over a second.
+- **Reading:** in parts of 256 KiB, with up to 8 parts read ahead while a program doesn't skip. Each part is checked on arrival. At 1 MB/s a part takes about 0.3 s; with 1 MiB it would take over a second.
+- **Opening** a file needs its first part, so a missing connection shows at once. Later parts can still fail with a read error, but never show wrong data.
+- **Partly downloaded files survive a restart.** Which parts are there is noted only after they are safely on disk, so a power cut can't leave a damaged part that counts as good.
 - **Changed while reading:** an open file continues with the version it started with.
 - **Editing a large file that isn't cached:** version 1 downloads it completely first. At 1 MB/s that is slow, but it is simple and rare in our use.
 - **Cache policy:** maximum size, minimum free space and "always keep here". Otherwise the files unused for longest are removed first. Rules per folder can follow later.
@@ -326,7 +328,7 @@ BLAKE3 calculates a file's checksum as a tree. One checksum therefore covers sev
 | Resuming | Parts already received are known to be correct |
 | Sending only changed parts | Comparing two trees shows which parts differ |
 
-The trees take about 0.7 GB for 3 TB and can be calculated again.
+The trees take about 0.7 GB for 3 TB. They only save time: the server checks every part before sending it, and calculates a missing or damaged tree again.
 
 **Only changed parts are transferred** in both directions if data was edited in place or appended. The server builds the new version from the old one and the new parts, then checks the complete result. If data was inserted near the beginning, everything after it is sent again. Solving that would add complexity with little benefit for media and office files.
 
@@ -408,6 +410,16 @@ Each milestone must pass before the next one starts.
 **The test version is not ready for real files:** the connection is not encrypted, and every device sees and may change everything. The server therefore listens on this machine only unless told otherwise. All known limits and open work are in `backlog.md`.
 
 Measured on one machine without network delay: 10,000 files of 4 KB are copied into the folder in about 16 s and are safe on the server almost immediately after. A 1.5 GB file takes 2 s to copy and 7 s to upload.
+
+A 10-minute video of 292 MB, over a simulated connection with 1 MB/s and 50 ms delay:
+
+| Measured | Result |
+|---|---|
+| First picture | 0.9 s, 0.6 MB loaded |
+| Skipping to another place | 0.6 to 1.2 s |
+| Loading 30 s of video | 17 s |
+
+Without a limit, a 1 GB file is read for the first time in 2 s.
 
 With 3 million files in 250,000 folders:
 

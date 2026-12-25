@@ -131,6 +131,7 @@ impl Shared {
             while !shared.ended.load(Ordering::Relaxed) {
                 thread::sleep(PAUSE);
                 let _ = shared.flush();
+                shared.save_downloads();
                 publish(&mut shared.lock());
             }
         });

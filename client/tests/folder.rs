@@ -10,6 +10,7 @@ use fileserver_storage::Db;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -50,6 +51,8 @@ fn server_process() {
 struct World {
     root: PathBuf,
     server: Option<Child>,
+    /// Where new clients connect to.
+    port: u16,
     clients: BTreeMap<String, Child>,
 }
 
@@ -58,7 +61,7 @@ impl World {
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let mut world = Self { root, server: None, clients: BTreeMap::new() };
+        let mut world = Self { root, server: None, port: 7070, clients: BTreeMap::new() };
         world.start_server();
         world
     }
@@ -89,7 +92,7 @@ impl World {
             fs::write(&token, fileserver_server::devices::add(&self.root.join("server"), client).unwrap()).unwrap();
         }
         let mut command = Command::new(env!("CARGO_BIN_EXE_fileserver-client"));
-        command.args(["--server", "http://127.0.0.1:7070", "--token-file"]).arg(token);
+        command.arg("--server").arg(format!("http://127.0.0.1:{}", self.port)).arg("--token-file").arg(token);
         command.arg("--data").arg(self.data(client)).arg(self.mountpoint(client));
         command
     }
@@ -599,6 +602,191 @@ fn millions_of_files() {
             sleep(Duration::from_millis(5));
         }
     });
+}
+
+fn noise(seed: u64, size: usize) -> Vec<u8> {
+    let mut rng = Rng::new(seed);
+    (0..size / 8).flat_map(|_| rng.next_u64().to_le_bytes()).collect()
+}
+
+fn read_at(path: &Path, offset: u64) -> io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = vec![0; 1000];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// How much of partly downloaded files is here.
+fn downloaded(data: &Path) -> u64 {
+    let files = fs::read_dir(data.join("partial")).unwrap();
+    files.map(|f| f.unwrap().metadata().unwrap().blocks() * 512).sum()
+}
+
+#[test]
+fn movies_open_without_downloading_them_completely() {
+    if !isolated("movies_open_without_downloading_them_completely") {
+        return;
+    }
+    const MB: usize = 1024 * 1024;
+    let mut world = World::new("movies");
+    let one = world.start("one");
+    let (movie, other) = (noise(1, 40 * MB), noise(2, 10 * MB));
+    fs::write(one.join("movie"), &movie).unwrap();
+    fs::write(one.join("other"), &other).unwrap();
+    world.wait_until_safe("one");
+
+    let two = world.start("two");
+    wait("the files", || two.join("movie").exists() && two.join("other").exists());
+    let places = [0, 20 * MB as u64, 40 * MB as u64 - 1000];
+    let check = |two: &Path| {
+        for at in places {
+            assert!(read_at(&two.join("movie"), at).unwrap() == movie[at as usize..][..1000], "wrong bytes at {at}");
+        }
+    };
+    check(&two);
+    sleep(Duration::from_millis(2500));
+    let size = downloaded(&world.data("two"));
+    assert!((1..8 * MB as u64).contains(&size), "{size} bytes were downloaded");
+
+    // What is here stays usable, the rest is an error and never wrong bytes.
+    world.kill("two");
+    world.kill_server();
+    let two = world.start("two");
+    check(&two);
+    assert!(read_at(&two.join("movie"), 10 * MB as u64).is_err());
+    assert!(File::open(two.join("other")).is_err(), "opening shows that the file is missing");
+    world.start_server();
+    wait("the server", || read_at(&two.join("movie"), 10 * MB as u64).is_ok());
+
+    // Someone writes while another program is reading.
+    let mut reader = File::open(two.join("other")).unwrap();
+    File::options().append(true).open(two.join("other")).unwrap().write_all(b"more").unwrap();
+    let mut seen = Vec::new();
+    reader.read_to_end(&mut seen).unwrap();
+    let longer = [&other[..], b"more"].concat();
+    assert!(seen == longer, "the reader sees something else");
+    world.wait_until_safe("two");
+    wait("the longer file", || fs::read(one.join("other")).is_ok_and(|b| b == longer));
+
+    assert!(fs::read(two.join("movie")).unwrap() == movie, "the complete movie differs");
+    wait("the download to be finished", || fs::read_dir(world.data("two").join("partial")).unwrap().count() == 0);
+}
+
+#[test]
+fn damaged_data_on_the_server_is_never_shown() {
+    if !isolated("damaged_data_on_the_server_is_never_shown") {
+        return;
+    }
+    const PART: u64 = 256 * 1024;
+    let mut world = World::new("damaged");
+    let one = world.start("one");
+    let bytes = noise(3, 20 * PART as usize);
+    fs::write(one.join("file"), &bytes).unwrap();
+    world.wait_until_safe("one");
+    let name = format!("{}.{}", blake3_name(&bytes), bytes.len());
+    let tree = world.root.join("server/trees").join(&name);
+    let stored = world.root.join("server/contents").join(&name[..2]).join(&name);
+
+    // Trees are only a help and are made again.
+    fs::write(&tree, vec![7; fs::metadata(&tree).unwrap().len() as usize]).unwrap();
+    let two = world.start("two");
+    wait("the file", || two.join("file").exists());
+    assert!(read_at(&two.join("file"), 0).unwrap() == bytes[..1000]);
+    fs::remove_file(&tree).unwrap();
+    assert!(read_at(&two.join("file"), 5 * PART).unwrap() == bytes[5 * PART as usize..][..1000]);
+
+    fs::set_permissions(&stored, fs::Permissions::from_mode(0o644)).unwrap();
+    let mut file = File::options().write(true).open(&stored).unwrap();
+    file.seek(SeekFrom::Start(15 * PART + 5000)).unwrap();
+    file.write_all(b"damage").unwrap();
+    assert!(read_at(&two.join("file"), 15 * PART).is_err(), "damaged bytes were shown");
+    assert!(read_at(&two.join("file"), 10 * PART).unwrap() == bytes[10 * PART as usize..][..1000]);
+}
+
+#[test]
+fn partly_downloaded_files_can_be_changed() {
+    if !isolated("partly_downloaded_files_can_be_changed") {
+        return;
+    }
+    let mut world = World::new("partly");
+    let one = world.start("one");
+    let bytes = noise(6, 10 * 1024 * 1024);
+    fs::write(one.join("file"), &bytes).unwrap();
+    world.wait_until_safe("one");
+    let mut two = world.start("two");
+    wait("the file", || two.join("file").exists());
+    let partial = world.data("two").join("partial").join(format!("{}.{}", blake3_name(&bytes), bytes.len()));
+    let known = partial.with_added_extension("known");
+
+    // The data is lost, but not the note about which parts are there. It must
+    // not count for the new data, even if there was no time for a new note.
+    const FAR: u64 = 5 * 1024 * 1024;
+    let far_is_right = |two: &Path| read_at(&two.join("file"), FAR).unwrap() == bytes[FAR as usize..][..1000];
+    assert!(far_is_right(&two));
+    sleep(Duration::from_millis(2500));
+    assert!(known.exists());
+    world.kill("two");
+    fs::remove_file(&partial).unwrap();
+    two = world.start("two");
+    assert!(read_at(&two.join("file"), 0).unwrap() == bytes[..1000]);
+    world.kill("two");
+    two = world.start("two");
+    assert!(far_is_right(&two), "lost parts are shown as zeros");
+
+    File::options().append(true).open(two.join("file")).unwrap().write_all(b"more").unwrap();
+    let longer = [&bytes[..], b"more"].concat();
+    assert!(fs::read(two.join("file")).unwrap() == longer);
+    world.wait_until_safe("two");
+    wait("the longer file", || fs::read(one.join("file")).is_ok_and(|b| b == longer));
+}
+
+/// Forwards connections to the server and damages large answers.
+fn damaging_proxy(port: u16) {
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let mut client = client.unwrap();
+            let mut server = TcpStream::connect("127.0.0.1:7070").unwrap();
+            let (mut from, mut to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+            std::thread::spawn(move || io::copy(&mut from, &mut to));
+            std::thread::spawn(move || {
+                let (mut buffer, mut total) = ([0; 4096], 0);
+                while let Ok(n @ 1..) = server.read(&mut buffer) {
+                    total += n;
+                    if total > 100_000 {
+                        buffer[n / 2] ^= 1;
+                    }
+                    if client.write_all(&buffer[..n]).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn data_damaged_on_its_way_is_never_shown() {
+    if !isolated("data_damaged_on_its_way_is_never_shown") {
+        return;
+    }
+    let mut world = World::new("transfer");
+    let one = world.start("one");
+    let (large, small) = (noise(4, 1024 * 1024), noise(5, 1000));
+    fs::write(one.join("large"), &large).unwrap();
+    fs::write(one.join("small"), &small).unwrap();
+    world.wait_until_safe("one");
+    damaging_proxy(7171);
+    world.port = 7171;
+    let two = world.start("two");
+    wait("the files", || two.join("large").exists() && two.join("small").exists());
+    assert!(fs::read(two.join("small")).unwrap() == small);
+    assert!(fs::read(two.join("large")).is_err(), "damaged bytes were shown");
+}
+
+fn blake3_name(bytes: &[u8]) -> String {
+    Content::of(bytes).hash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Numbers of a new data folder start again. Without the check, the server

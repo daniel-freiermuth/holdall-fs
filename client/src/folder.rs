@@ -379,7 +379,7 @@ impl Filesystem for Folder {
             Ok(fh) => reply.opened(FileHandle(fh), FopenFlags::empty()),
             Err(e) => reply.error(e),
         };
-        if empty || self.shared.is_local(inode.0) { work() } else { elsewhere(work) }
+        if empty || self.shared.is_local(inode.0, writes) { work() } else { elsewhere(work) }
     }
 
     fn create(
@@ -422,8 +422,15 @@ impl Filesystem for Folder {
         _: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let file = self.shared.lock().used_file(fh.0).map(|f| f.file.clone());
-        let read = file.and_then(|file| {
+        let found = self.shared.lock().used_file(fh.0).map(|f| (f.file.clone(), f.download.clone()));
+        if let Ok((_, Some(download))) = found {
+            let shared = self.shared.clone();
+            return elsewhere(move || match shared.read(&download, offset, size as usize) {
+                Ok(bytes) => reply.data(&bytes),
+                Err(e) => reply.error(e),
+            });
+        }
+        let read = found.and_then(|(file, _)| {
             let mut buffer = vec![0; size as usize];
             let mut filled = 0;
             while filled < buffer.len() {

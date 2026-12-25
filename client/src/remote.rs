@@ -1,4 +1,4 @@
-use fileserver_core::protocol::{Envelope, ReadRequest, Reply};
+use fileserver_core::protocol::{Envelope, Part, ReadRequest, Reply};
 use reqwest::StatusCode;
 use reqwest::blocking::Client;
 use std::io;
@@ -47,8 +47,9 @@ impl Remote {
         postcard::from_bytes(&self.post("exchange", body)?).map_err(|e| e.to_string())
     }
 
-    /// Returns some bytes from the offset on, not necessarily all.
-    pub fn read(&self, request: ReadRequest) -> Result<Vec<u8>, String> {
-        self.post("read", postcard::to_stdvec(&request).map_err(|e| e.to_string())?)
+    /// The part still has to be checked.
+    pub fn read(&self, request: ReadRequest) -> Result<Part, String> {
+        let body = postcard::to_stdvec(&request).map_err(|e| e.to_string())?;
+        postcard::from_bytes(&self.post("read", body)?).map_err(|e| e.to_string())
     }
 }

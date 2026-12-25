@@ -1,6 +1,7 @@
 //! The client: a normal folder whose files live on the server.
 
 mod disk;
+mod download;
 mod files;
 mod folder;
 mod remote;

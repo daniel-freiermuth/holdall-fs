@@ -1,0 +1,68 @@
+//! Hash trees of large contents, to prove single parts of them.
+//!
+//! They only save time: a missing or damaged one is calculated again.
+
+use fileserver_core::parts::{Hash, PART, is_part, part_len, proof};
+use fileserver_core::protocol::{Content, Part};
+use fileserver_storage::hash_tree;
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+pub struct Trees {
+    folder: PathBuf,
+    /// Calculating takes long, so only one request does it.
+    calculating: Mutex<()>,
+}
+
+impl Trees {
+    pub fn open(folder: PathBuf) -> io::Result<Self> {
+        fs::create_dir_all(&folder)?;
+        Ok(Self { folder, calculating: Mutex::new(()) })
+    }
+
+    fn path(&self, content: Content) -> PathBuf {
+        self.folder.join(format!("{}.{}", blake3::Hash::from_bytes(content.hash).to_hex(), content.size))
+    }
+
+    pub fn write(&self, content: Content, tree: &[Hash]) -> io::Result<()> {
+        if tree.is_empty() { Ok(()) } else { fs::write(self.path(content), tree.as_flattened()) }
+    }
+
+    fn proof(&self, content: Content, part: u64) -> io::Result<Vec<Hash>> {
+        let wanted = proof(part, content.size);
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let file = File::open(self.path(content))?;
+        let read = |at: &u64| {
+            let mut hash = Hash::default();
+            file.read_exact_at(&mut hash, at * size_of::<Hash>() as u64).map(|()| hash)
+        };
+        wanted.iter().map(read).collect()
+    }
+
+    /// Reads a part, which must exist. Never returns damaged data.
+    pub fn read_part(&self, file: &Path, content: Content, part: u64) -> io::Result<Part> {
+        let file = File::open(file)?;
+        let mut bytes = vec![0; part_len(content.size, part) as usize];
+        file.read_exact_at(&mut bytes, part * PART)?;
+        let proven = || self.proof(content, part).ok().filter(|p| is_part(content, part, &bytes, p));
+        if let Some(proof) = proven() {
+            return Ok(Part { proof, bytes });
+        }
+        let _one = self.calculating.lock().expect("calculating has crashed");
+        if let Some(proof) = proven() {
+            return Ok(Part { proof, bytes });
+        }
+        let (found, tree) = hash_tree(&file)?;
+        if found != content {
+            return Err(io::Error::other(format!("stored content {content:?} is damaged")));
+        }
+        self.write(content, &tree)?;
+        let proof = proven().ok_or_else(|| io::Error::other(format!("{content:?} can't be proven")))?;
+        Ok(Part { proof, bytes })
+    }
+}

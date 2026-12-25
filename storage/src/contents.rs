@@ -1,3 +1,4 @@
+use fileserver_core::parts::{Hash, PART, TreeBuilder};
 use fileserver_core::protocol::Content;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -85,5 +86,19 @@ pub fn hash_file(mut file: &File) -> io::Result<Content> {
             0 => return Ok(Content { hash: *hasher.finalize().as_bytes(), size: hasher.count() }),
             n => hasher.update(&buffer[..n]),
         };
+    }
+}
+
+/// Like [`hash_file`], with the hashes that prove single parts.
+pub fn hash_tree(mut file: &File) -> io::Result<(Content, Vec<Hash>)> {
+    file.rewind()?;
+    let mut tree = TreeBuilder::default();
+    let mut part = Vec::with_capacity(PART as usize);
+    loop {
+        part.clear();
+        if file.take(PART).read_to_end(&mut part)? == 0 {
+            return Ok(tree.finish());
+        }
+        tree.add(&part);
     }
 }

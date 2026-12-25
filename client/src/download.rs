@@ -1,0 +1,210 @@
+//! Content that is fetched in parts, as programs read it.
+
+use crate::files::{Shared, State, errno};
+use fileserver_core::parts::{PART, Parts, PartsDisk, count, is_part, save};
+use fileserver_core::protocol::{Content, NodeId, ReadRequest};
+use fuser::Errno;
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+
+/// Parts fetched ahead when a program reads without skipping.
+const MAX_AHEAD: u64 = 8;
+/// Parts fetched at once when the whole content is needed.
+const AT_ONCE: usize = 4;
+
+pub struct Download {
+    pub content: Content,
+    /// A file that has, or once had, this content.
+    node: NodeId,
+    pub file: Arc<File>,
+    /// Says which parts of the file are there.
+    known: PathBuf,
+    progress: Mutex<Progress>,
+    arrived: Condvar,
+}
+
+struct Progress {
+    parts: Parts,
+    loading: BTreeSet<u64>,
+    /// The last part a program has read.
+    last: Option<u64>,
+    /// Grows while a program reads without skipping.
+    ahead: u64,
+}
+
+impl Progress {
+    /// A program reads these parts now. Returns what it may need next.
+    fn note_read(&mut self, first: u64, last: u64) -> Vec<u64> {
+        // The kernel may ask for neighbouring parts in any order.
+        let before = self.last.filter(|l| first + 1 >= *l && first <= l + 1);
+        match before {
+            Some(l) if last > l => self.ahead = (self.ahead * 2).clamp(1, MAX_AHEAD),
+            Some(_) => {}
+            None => self.ahead = 0,
+        }
+        let last = before.map_or(last, |l| l.max(last));
+        self.last = Some(last);
+        let next = last + 1..(last + 1 + self.ahead).min(self.parts.count());
+        next.filter(|p| !self.parts.has(*p) && !self.loading.contains(p)).collect()
+    }
+}
+
+impl PartsDisk for Download {
+    type Error = io::Error;
+
+    fn sync_parts(&self) -> io::Result<()> {
+        self.file.sync_data()
+    }
+
+    fn save_known(&self, known: &[u8]) -> io::Result<()> {
+        let new = self.known.with_extension("new");
+        let mut file = File::create(&new)?;
+        file.write_all(known)?;
+        file.sync_all()?;
+        fs::rename(new, &self.known)
+    }
+}
+
+impl Download {
+    fn progress(&self) -> MutexGuard<'_, Progress> {
+        self.progress.lock().expect("never held while failing")
+    }
+
+    pub fn has(&self, part: u64) -> bool {
+        self.progress().parts.has(part)
+    }
+}
+
+impl State {
+    /// Finds or starts the download of content that isn't here completely.
+    pub fn download(&mut self, node: NodeId, content: Content) -> io::Result<Arc<Download>> {
+        if let Some(download) = self.downloads.get(&content) {
+            return Ok(download.clone());
+        }
+        let (file, known, saved) = self.client.disk.open_download(content)?;
+        let parts = Parts::new(content.size, saved);
+        let progress = Progress { parts, loading: BTreeSet::new(), last: None, ahead: 0 };
+        let download =
+            Download { content, node, file: file.into(), known, progress: progress.into(), arrived: Condvar::new() };
+        let download = Arc::new(download);
+        self.downloads.insert(content, download.clone());
+        Ok(download)
+    }
+}
+
+impl Shared {
+    fn fetch(&self, download: &Download, part: u64) -> io::Result<()> {
+        let request = ReadRequest { node: download.node, content: download.content, part };
+        let get = || {
+            let part = self.remote.read(request)?;
+            let correct = is_part(request.content, request.part, &part.bytes, &part.proof);
+            if correct { Ok(part.bytes) } else { Err("the received content is damaged".into()) }
+        };
+        // One more attempt, in case only this connection broke.
+        let bytes = get().or_else(|_: String| get()).map_err(io::Error::other)?;
+        download.file.write_all_at(&bytes, part * PART)
+    }
+
+    /// Returns when the part is here, whoever has fetched it.
+    pub fn need(&self, download: &Download, part: u64) -> io::Result<()> {
+        let mut progress = download.progress();
+        while !progress.parts.has(part) {
+            if !progress.loading.insert(part) {
+                progress = download.arrived.wait(progress).expect("never held while failing");
+                continue;
+            }
+            drop(progress);
+            let fetched = self.fetch(download, part);
+            progress = download.progress();
+            progress.loading.remove(&part);
+            if fetched.is_ok() {
+                progress.parts.add(part);
+            }
+            let complete = progress.parts.is_complete();
+            drop(progress);
+            download.arrived.notify_all();
+            fetched?;
+            return if complete { self.finish(download) } else { Ok(()) };
+        }
+        Ok(())
+    }
+
+    /// Fetches everything that is missing.
+    pub fn need_all(&self, download: &Download) -> io::Result<()> {
+        let next = AtomicU64::new(0);
+        let work = || -> io::Result<()> {
+            loop {
+                let part = next.fetch_add(1, Ordering::Relaxed);
+                if part >= count(download.content.size) {
+                    return Ok(());
+                }
+                // After a failure the others needn't go on either.
+                self.need(download, part).inspect_err(|_| next.store(u64::MAX / 2, Ordering::Relaxed))?;
+            }
+        };
+        thread::scope(|scope| {
+            let workers: Vec<_> = (0..AT_ONCE).map(|_| scope.spawn(work)).collect();
+            workers.into_iter().try_for_each(|w| w.join().expect("fetching has crashed"))
+        })?;
+        // It may have been complete already, but not finished due to an error.
+        self.finish(download)
+    }
+
+    /// Moves a complete download to the cache.
+    fn finish(&self, download: &Download) -> io::Result<()> {
+        download.file.sync_all()?;
+        let mut state = self.lock();
+        if !state.downloads.get(&download.content).is_some_and(|d| std::ptr::eq(&**d, download)) {
+            return Ok(()); // Someone else was faster.
+        }
+        state.client.disk.finish_download(download.content)?;
+        state.downloads.remove(&download.content);
+        state.downloaded(download.content);
+        Ok(())
+    }
+
+    pub fn read(self: &Arc<Self>, download: &Arc<Download>, offset: u64, size: usize) -> Result<Vec<u8>, Errno> {
+        let end = (offset + size as u64).min(download.content.size);
+        if offset >= end {
+            return Ok(Vec::new());
+        }
+        let (first, last) = (offset / PART, (end - 1) / PART);
+        let next = download.progress().note_read(first, last);
+        let needed = (first..=last).try_for_each(|part| self.need(download, part));
+        needed.map_err(|e| {
+            eprintln!("download failed: {e}");
+            errno(e)
+        })?;
+        for part in next {
+            let (shared, download) = (self.clone(), download.clone());
+            // If this fails, reading the part tries again and reports it.
+            thread::spawn(move || shared.need(&download, part));
+        }
+        let mut bytes = vec![0; (end - offset) as usize];
+        download.file.read_exact_at(&mut bytes, offset).map_err(errno)?;
+        Ok(bytes)
+    }
+
+    /// Remembers which parts have arrived, so a restart can go on from there.
+    pub fn save_downloads(&self) {
+        let downloads: Vec<_> = self.lock().downloads.values().cloned().collect();
+        for download in downloads {
+            let known = download.progress().parts.begin_save();
+            if let Some(known) = known
+                && let Err(e) = save(&*download, &known)
+            {
+                eprintln!("can't remember downloaded parts: {e}");
+                download.progress().parts.save_failed();
+            }
+        }
+        // Whatever nobody uses can be opened again from the disk.
+        let unused = |d: &Arc<Download>| Arc::strong_count(d) == 1 && !d.progress().parts.is_unsaved();
+        self.lock().downloads.retain(|_, d| !unused(d));
+    }
+}

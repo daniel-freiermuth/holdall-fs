@@ -242,10 +242,17 @@ pub enum Halt {
     ClientIsOlder,
 }
 
-/// Asks for a piece of a file's content. A checksum alone gives no access.
+/// Asks for one part of a file's content. A checksum alone gives no access.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ReadRequest {
     pub node: NodeId,
     pub content: Content,
-    pub offset: u64,
+    pub part: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Part {
+    /// See [`crate::parts`].
+    pub proof: Vec<[u8; 32]>,
+    pub bytes: Vec<u8>,
 }
