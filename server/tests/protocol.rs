@@ -40,6 +40,7 @@ fn requests() -> Vec<Request> {
     vec![
         Request::Feed { since: 3 },
         Request::Folder { folder: NODE, after: "a".into() },
+        Request::Name { folder: NODE, name: "a".into() },
         Request::Offer { content: CONTENT },
         Request::Part { content: CONTENT, offset: 4, bytes: vec![1, 2, 3] },
         Request::Commit { changes: actions.into_iter().map(change).collect() },
@@ -61,6 +62,7 @@ fn responses() -> Vec<Response> {
     vec![
         Response::Feed { since: 1, upto: 2, complete: true, nodes: vec![node()] },
         Response::Folder { folder: NODE, after: "a".into(), complete: false, nodes: vec![node()] },
+        Response::Name { folder: NODE, name: "a".into(), nodes: vec![node()] },
         Response::Missing { content: CONTENT, offsets: vec![0, 500] },
         Response::Denied { content: CONTENT },
         Response::Results(outcomes.map(result).into()),
@@ -83,7 +85,7 @@ fn every_change_to_the_messages_has_a_new_version() {
     let now = (PROTOCOL, blake3::hash(&all).to_hex().to_string());
     assert_eq!(
         (now.0, now.1.as_str()),
-        (2, "5f12ef3c0205bb2134149218d2b1da33d5f6bbbddec58db40a8582a1662b898b"),
+        (3, "ec5bcf30ae8a212b4c4aaa37cd3bc3543e8d6b8b2e4cd24e3b4bd4dbc5f42daa"),
         "the messages have changed: increase PROTOCOL, then put both values here"
     );
 }

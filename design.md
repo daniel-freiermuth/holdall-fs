@@ -264,12 +264,12 @@ A test with 3 million generated files in 250,000 folders gave these rough values
 
 For the first connection this means:
 
-1. **Folders the user opens come first**, so work can start immediately.
+1. **Folders the user opens come first**, so work can start immediately. To find one name, the client asks for just this name instead of loading the whole folder around it. After 16 names it loads the folder along the way.
 2. The remaining list follows in the background, in blocks that can be resumed.
 3. **Blocks are sorted by column and compressed with zstd:** first all IDs, then all names, and so on, each as the difference to the one before. With real file names this needs 37 bytes per file instead of 81, of which 32 are the checksum. **Checksums are therefore sent along.** Leaving them out would save about a minute once, but every file without one would need special treatment in the conflict rules.
 4. Afterwards the client only asks for changes since its last known number.
 
-**A folder that isn't loaded yet is never shown as empty.** The client loads it first or, without a connection, reports an error. Otherwise programs could mistake missing knowledge for missing files. The same applies to a single name: until the folder is loaded, the client doesn't claim that a name is free.
+**A folder that isn't loaded yet is never shown as empty.** The client loads it first or, without a connection, reports an error. Otherwise programs could mistake missing knowledge for missing files. The same applies to a single name: until the folder is loaded or the server was asked for it, the client doesn't claim that a name is free.
 
 **Lists are never kept in memory completely**, neither on the client nor on the server. Only pending changes are. If the database can't be read, the process ends: treating the failure as "no such file" could lose data, while a crash is safe.
 
@@ -282,6 +282,36 @@ The server doesn't need a separate change log. Every file and folder, including 
 - Changing networks only interrupts single requests, which are repeated on the new route.
 - **Priority:** opened files, then file list and small changes, then large uploads, then prefetching and public links.
 - Lower priorities may use unused bandwidth, but not block higher ones.
+
+### Protocol
+
+Our own messages, sent over HTTP/1.1 as `POST`. HTTP only transports them; it needs no special proxies or firewalls, and encryption (TLS) can be added below it. The messages are Rust types from `core/src/protocol.rs`, encoded with postcard, a compact binary format.
+
+| Address | Purpose |
+|---|---|
+| `/exchange` | Everything about lists and changes. Many requests at once, answers compressed with zstd |
+| `/read` | One part of a file (256 KiB) with the hashes that prove it. Separate, so that reading doesn't wait for lists |
+
+Every request carries the protocol number and the device's token. An exchange also names both databases and the client's position, so that a reset or restored side is noticed.
+
+| Request in an exchange | Answer |
+|---|---|
+| `Feed`: what has changed since number 4812? | Changed files and folders, up to 10,000 at once |
+| `Folder`: what is in this folder? | Its files and folders. Only until the first list is complete |
+| `Name`: what is called this in this folder? | The file or folder, or nothing. Also only until then |
+| `Offer`: I have this content | Which parts are missing |
+| `Part`: here is one of them | None; the next offer shows what arrived |
+| `Commit`: do these changes | A result for each: done, merged, conflict, refused, or content missing |
+
+**Example:** Anna saves `Report.odt` while Ben has the folder open.
+
+1. Anna's client sends `Offer` with the checksum. The server answers `Missing` with the parts it needs.
+2. The client sends the `Part`s and another `Offer`. Now nothing is missing.
+3. The client sends `Commit`: change 17, new content for this file, based on version 4812. The server checks the content, stores everything durably and answers `Done` with version 4813.
+4. If this answer is lost, the client sends change 17 again. The server knows the number and repeats its answer.
+5. Ben's client asks every second for changes since 4812 and receives the new entry. The content is read through `/read` when Ben opens the file.
+
+If Ben had saved first, the file would no longer be at 4812. The server would then keep both versions and answer `Conflict`.
 
 ## 6. Server
 
@@ -431,12 +461,13 @@ A 10-minute video of 292 MB, over a simulated connection with 1 MB/s and 50 ms d
 
 Without a limit, a 1 GB file is read for the first time in 2 s.
 
-With 3 million files in 250,000 folders, the complete list arrives within 165 s over a simulated connection with 1 MB/s and 50 ms delay (128 MB). Without a limit:
+With 3 million files in 250,000 folders, the complete list arrives within about 165 s over a simulated connection with 1 MB/s and 50 ms delay (128 MB). Without a limit:
 
 | Measured | Result |
 |---|---|
 | First start until the folder can be used | 0.2 s |
-| Opening a folder with 10,000 files that isn't loaded yet | 0.1 s |
+| Opening a folder with 10,000 files that isn't loaded yet | 0.1 s (0.9 s at 1 MB/s) |
+| Opening a small folder that isn't loaded yet, beside 250,000 others | 0.3 s at 1 MB/s |
 | Complete list | 23 s |
 | Folder with 10,000 files, once loaded | 17 ms |
 | Typical folder, once loaded | under 1 ms |

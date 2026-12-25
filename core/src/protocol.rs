@@ -5,7 +5,7 @@ use std::fmt;
 
 /// Client and server only talk if this is the same on both sides. Increase it
 /// with every change to the messages; `server/tests/protocol.rs` notices them.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 /// The HTTP header that carries it, in every request and every answer.
 pub const PROTOCOL_HEADER: &str = "fileserver-protocol";
 
@@ -169,6 +169,11 @@ pub enum Request {
         folder: NodeId,
         after: String,
     },
+    /// What has this name. Much faster than a very large folder.
+    Name {
+        folder: NodeId,
+        name: String,
+    },
     /// Which parts of this content are missing?
     Offer {
         content: Content,
@@ -200,6 +205,13 @@ pub enum Response {
         after: String,
         /// There are no names after those in `nodes`.
         complete: bool,
+        #[serde(with = "crate::columns")]
+        nodes: Vec<Node>,
+    },
+    /// Also contains the folder itself.
+    Name {
+        folder: NodeId,
+        name: String,
         #[serde(with = "crate::columns")]
         nodes: Vec<Node>,
     },

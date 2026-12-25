@@ -7,7 +7,7 @@ use crate::cache::{Cache, LEFT_BY_PROGRAMS, Policy};
 use crate::disk::{Disk, Saved, Store};
 use crate::download::Download;
 use crate::remote::Remote;
-use fileserver_core::client::{Client, Error, Handle, Limits, View};
+use fileserver_core::client::{Client, Error, Handle, Limits, Unknown, View};
 use fileserver_core::protocol::{Attributes, Content, Id, Kind, NodeId, ROOT};
 use fileserver_storage::hash_file;
 use fuser::Errno;
@@ -57,8 +57,8 @@ pub struct State {
     pub broken: bool,
     pub installation: Id,
     pub server: Option<Id>,
-    /// The last operation failed only because this folder isn't known yet.
-    not_loaded: Option<NodeId>,
+    /// The last operation failed only because this isn't known yet.
+    not_loaded: Option<Unknown>,
     /// Why there is no connection.
     pub problem: Option<String>,
     /// Pending content without a record, found at the start.
@@ -122,8 +122,8 @@ impl State {
             Error::Exists => Errno::EEXIST,
             Error::NotEmpty => Errno::ENOTEMPTY,
             Error::Invalid => Errno::EINVAL,
-            Error::NotLoaded(folder) => {
-                self.not_loaded = Some(folder);
+            Error::NotLoaded(unknown) => {
+                self.not_loaded = Some(unknown);
                 Errno::EAGAIN
             }
         }
@@ -476,11 +476,11 @@ impl Shared {
                 state.not_loaded = None;
                 let result = work(&mut state);
                 match state.not_loaded.take() {
-                    Some(folder) if result.is_err() => folder,
+                    Some(unknown) if result.is_err() => unknown,
                     _ => return result,
                 }
             };
-            self.load_folder(missing).map_err(|e| {
+            self.find_out(&missing).map_err(|e| {
                 eprintln!("a folder can't be loaded yet: {e}");
                 Errno::ENETUNREACH
             })?;

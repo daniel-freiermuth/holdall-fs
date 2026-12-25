@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 50.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 51.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -28,21 +28,15 @@ Nothing in progress.
 
 ## Next
 
-### 5. Open folders quickly while the list is loading
-
-- **Why:** at 1 MB/s, one folder took 7.5 s in the last measurement, although the target is 1 s. Others took 0.1 to 0.9 s.
-- **Probable cause:** to find one name, the client first loads the complete folder it is in, here with 250,000 entries. Asking the server for a single name would avoid that.
-- **Done when:** the cause is confirmed, and any folder of up to 10,000 files opens within 1 s during the first list, at 1 MB/s and with a very large parent folder.
-
 ### 6. Automatic checks and coding standard
 
 - **Why:** formatting, Clippy and tests only run when someone remembers them, and only Clippy's default rules are used.
 - **Done when:** one command runs everything quick, and another the long simulations. Try `cargo-nextest` for this. Go through Clippy's stricter rules and turn on those that find real problems.
 
-### 7. Documentation, starting with the simulator and the protocol
+### 7. Documentation, starting with the simulator
 
-- **Why:** both are hard to understand from the code alone, and you asked how they work.
-- **Done when:** `design.md` explains each with one worked example, and a `README.md` says what this is and how to build, run and test it.
+- **Why:** the simulator is hard to understand from the code alone, and you asked how it works. The protocol is explained in `design.md`, section 5.
+- **Done when:** `design.md` explains the simulator with one worked example, and a `README.md` says what this is and how to build, run and test it.
 
 ## Later
 
@@ -55,7 +49,7 @@ Nothing in progress.
 
 ### Milestone 2: pending changes
 
-- **12. Encrypted connection.** Required before the server is reachable from another machine.
+- **12. Encrypted connection.** Required before the server is reachable from another machine. Compare HTTP/1.1 and HTTP/2 along the way, at 1 MB/s with some packet loss, and keep the faster one. HTTP/3 only once phones matter.
 - **13. Upload only changed parts** of large files.
 - **14. Priorities:** opened files before bulk transfers. Also for parts read ahead: at 1 MB/s, opening another file right after playing a movie took 2 s.
 - **15. Server restored from a backup.** It is detected, but the clients can't send missing changes again yet.
@@ -97,6 +91,7 @@ Nothing in progress.
 - **42. Damaged content on the server** is noticed when it is read, but only written to the log. It should be reported, and restored from the backup or a client that has it.
 - **43. Reading on a full disk.** If pending changes fill the disk, uploaded files larger than about 4 MB can't be opened until there is space. They could be read without storing them.
 - **37. Review how we use SQLite** against current recommendations: settings, indexes, queries.
+- **50. Server tells clients about changes** instead of being asked every second. Saves traffic and phone batteries, and changes appear at once.
 - **49. Use waiting times during the first list.** At 1 MB/s it takes 165 s, of which only 128 s are the transfer. The client could ask for the next block while it stores the last one.
 - **38. A folder with 250,000 entries takes 0.65 s to list.** Probably rare.
 

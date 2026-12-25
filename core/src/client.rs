@@ -207,15 +207,26 @@ pub struct Handle {
     base: Seq,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Something only the server knows so far, see [`Client::ask`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Unknown {
+    /// What is in this folder.
+    Folder(NodeId),
+    /// Whether this folder contains something with this name.
+    Name(NodeId, String),
+}
+
+/// After asking for this many names in a folder, it is loaded along the way.
+const MANY_NAMES: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     Stopped,
     NotFound,
     Exists,
     NotEmpty,
     Invalid,
-    /// The content of this folder isn't known yet, see `load_request`.
-    NotLoaded(NodeId),
+    NotLoaded(Unknown),
 }
 
 impl From<Stopped> for Error {
@@ -247,6 +258,9 @@ pub struct Client<D> {
     loaded: BTreeSet<NodeId>,
     /// Folders of which only a part was received, and the last name in it.
     loading: BTreeMap<NodeId, String>,
+    /// Names the server was asked for in folders that aren't loaded. If nothing
+    /// has such a name here, the server had nothing either.
+    names: BTreeMap<NodeId, BTreeSet<String>>,
     /// Commits since the last sync.
     unsynced: bool,
 }
@@ -265,6 +279,7 @@ impl<D: ClientDisk> Client<D> {
             held: BTreeSet::new(),
             loaded: BTreeSet::new(),
             loading: BTreeMap::new(),
+            names: BTreeMap::new(),
             unsynced: true,
         };
         let lost = client.restart()?;
@@ -282,6 +297,7 @@ impl<D: ClientDisk> Client<D> {
         self.held.clear();
         self.loaded.clear();
         self.loading.clear();
+        self.names.clear();
         self.unsynced = true;
 
         let mut writes = Vec::new();
@@ -395,10 +411,30 @@ impl<D: ClientDisk> Client<D> {
         self.state.listed || self.loaded.contains(&folder) || self.state.records.get(&folder).is_some_and(|r| r.created)
     }
 
-    /// Asks for the next part of a folder that isn't completely known yet.
-    pub fn load_request(&self, folder: NodeId) -> Option<Request> {
-        let after = || self.loading.get(&folder).cloned().unwrap_or_default();
-        (!self.is_loaded(folder)).then(|| Request::Folder { folder, after: after() })
+    /// What to send to find out. Has to be repeated until there is nothing left
+    /// to ask, because large folders arrive in several parts.
+    pub fn ask(&self, unknown: &Unknown) -> Vec<Request> {
+        let page = |folder| {
+            let after = self.loading.get(&folder).cloned().unwrap_or_default();
+            Request::Folder { folder, after }
+        };
+        match unknown {
+            Unknown::Folder(folder) if self.is_loaded(*folder) => Vec::new(),
+            Unknown::Folder(folder) => vec![page(*folder)],
+            Unknown::Name(folder, name) if self.is_name_known(*folder, name) => Vec::new(),
+            Unknown::Name(folder, name) => {
+                let mut requests = vec![Request::Name { folder: *folder, name: name.clone() }];
+                if self.names.get(folder).is_some_and(|names| names.len() >= MANY_NAMES) {
+                    requests.push(page(*folder));
+                }
+                requests
+            }
+        }
+    }
+
+    /// Whether a name that isn't here is free, apart from recent changes.
+    fn is_name_known(&self, folder: NodeId, name: &str) -> bool {
+        self.is_loaded(folder) || self.names.get(&folder).is_some_and(|names| names.contains(name))
     }
 
     // ---- What programs see ----
@@ -465,7 +501,11 @@ impl<D: ClientDisk> Client<D> {
     }
 
     pub fn children(&self, folder: NodeId) -> Result<Vec<View>, Error> {
-        if self.is_loaded(folder) { Ok(self.known_children(folder)) } else { Err(Error::NotLoaded(folder)) }
+        if self.is_loaded(folder) {
+            Ok(self.known_children(folder))
+        } else {
+            Err(Error::NotLoaded(Unknown::Folder(folder)))
+        }
     }
 
     /// Like `children`, but there may be more. Never show this to programs.
@@ -488,7 +528,10 @@ impl<D: ClientDisk> Client<D> {
             .filter(|(v, _)| v.parent == folder && v.name == name)
             .min_by_key(|(_, rank)| *rank)
             .map(|(v, _)| v);
-        if found.is_none() && !self.is_loaded(folder) { Err(Error::NotLoaded(folder)) } else { Ok(found) }
+        if found.is_none() && !self.is_name_known(folder, name) {
+            return Err(Error::NotLoaded(Unknown::Name(folder, name.to_owned())));
+        }
+        Ok(found)
     }
 
     // ---- What programs do ----
@@ -1087,6 +1130,7 @@ impl<D: ClientDisk> Client<D> {
                     writes.push(ClientWrite::Listed);
                     self.loaded.clear();
                     self.loading.clear();
+                    self.names.clear();
                 }
                 self.commit(writes)
             }
@@ -1099,9 +1143,17 @@ impl<D: ClientDisk> Client<D> {
                 self.commit(self.news(nodes))?;
                 if complete {
                     self.loading.remove(&folder);
+                    self.names.remove(&folder);
                     self.loaded.insert(folder);
                 } else {
                     self.loading.extend(last.map(|name| (folder, name)));
+                }
+                Ok(())
+            }
+            Response::Name { folder, name, nodes } => {
+                self.commit(self.news(nodes))?;
+                if !self.is_loaded(folder) {
+                    self.names.entry(folder).or_default().insert(name);
                 }
                 Ok(())
             }

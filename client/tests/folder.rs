@@ -507,8 +507,8 @@ fn seed_server(world: &mut World, folders: u32, files: u32) {
         id
     };
     for folder in 0..folders {
-        // The first one is large.
-        let files = if folder == 0 { 10_000 } else { files };
+        // The first one and the one in the middle are large.
+        let files = if folder == 0 || folder == folders / 2 { 10_000 } else { files };
         let id = add(&mut db, false, ROOT, format!("Folder {folder:06}"), None);
         for file in 0..files {
             let name = format!("Holiday {folder} photo {file:05}.jpg");
@@ -627,7 +627,7 @@ fn millions_of_files_over_the_internet() {
     let started = Instant::now();
     let one = world.start("one");
     println!("folder is there after {:.1} s", started.elapsed().as_secs_f64());
-    for folder in ["000000", "249999", "200000", "150000", "100001"] {
+    for folder in ["000000", "249999", "125000", "200000", "150000"] {
         let opened = Instant::now();
         let count = fs::read_dir(one.join(format!("Folder {folder}"))).unwrap().count();
         println!("folder {folder} with {count} files opened in {:.2} s", opened.elapsed().as_secs_f64());

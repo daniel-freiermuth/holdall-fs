@@ -1,7 +1,7 @@
 use crate::Rng;
 use crate::disk::{Crash, SimDisk};
 use crate::tables::{ClientTables, ServerTables};
-use fileserver_core::client::{self, Client, Error, View};
+use fileserver_core::client::{self, Client, Error, Unknown, View};
 use fileserver_core::disk::{ClientLists, Database};
 use fileserver_core::protocol::*;
 use fileserver_core::server::{self, Server};
@@ -38,6 +38,7 @@ pub struct Stats {
     pub deletes_undone: usize,
     pub new_devices: usize,
     pub folders_requested: usize,
+    pub names_requested: usize,
     /// Operations before the complete list was known.
     pub early_operations: usize,
 }
@@ -57,6 +58,7 @@ impl std::ops::AddAssign for Stats {
         self.deletes_undone += o.deletes_undone;
         self.new_devices += o.new_devices;
         self.folders_requested += o.folders_requested;
+        self.names_requested += o.names_requested;
         self.early_operations += o.early_operations;
     }
 }
@@ -79,8 +81,8 @@ struct Machine {
     client: Client<SimDisk<ClientTables>>,
     /// The server's last change when this device was added.
     added: Seq,
-    /// The server's last change when each folder was first asked for.
-    asked: BTreeMap<NodeId, Seq>,
+    /// The server's last change when each folder or name was first asked for.
+    asked: BTreeMap<Unknown, Seq>,
     /// Effects a power cut may still undo.
     recent: Vec<Effect>,
     has_access: bool,
@@ -266,11 +268,25 @@ impl World {
         for folder in folders.chain([ROOT]) {
             let nothing = client.lookup(folder, "never used");
             if client.children(folder).is_err() {
-                assert_eq!(nothing, Err(Error::NotLoaded(folder)), "a missing name may be unknown");
+                let unknown = Unknown::Name(folder, "never used".into());
+                assert_eq!(nothing, Err(Error::NotLoaded(unknown)), "a missing name may be unknown");
+                for name in NAMES {
+                    if client.lookup(folder, name) != Ok(None) {
+                        continue;
+                    }
+                    let asked = asked.get(&Unknown::Name(folder, name.into()));
+                    let asked = asked.expect("a name is free without asking");
+                    let taken = server.values().find(|n| {
+                        (n.parent, n.name.as_str(), n.deleted) == (folder, name, false)
+                            && n.seq <= *asked
+                            && !state.records.contains_key(&n.id)
+                    });
+                    assert_eq!(taken, None, "a taken name is shown as free");
+                }
                 continue;
             }
             assert_eq!(nothing, Ok(None));
-            let known_until = match asked.get(&folder) {
+            let known_until = match asked.get(&Unknown::Folder(folder)) {
                 _ if state.listed => state.cursor,
                 Some(seq) => *seq,
                 // Our own new folder.
@@ -387,12 +403,27 @@ impl World {
                     self.expected = Some(now);
                 }
             }
-            Err(Error::NotLoaded(folder)) => {
-                self.stats.folders_requested += 1;
+            Err(Error::NotLoaded(unknown)) => {
+                match unknown {
+                    Unknown::Folder(_) => self.stats.folders_requested += 1,
+                    Unknown::Name(..) => self.stats.names_requested += 1,
+                }
+                let mut requests = self.machines[i].client.ask(&unknown);
+                assert!(!requests.is_empty(), "it isn't known");
+                if let (Unknown::Name(folder, _), true) = (&unknown, self.rng.percent(20)) {
+                    // Happens after many names.
+                    requests = self.machines[i].client.ask(&Unknown::Folder(*folder));
+                }
                 let seq = self.server.state().seq;
-                self.machines[i].asked.entry(folder).or_insert(seq);
-                let request = self.machines[i].client.load_request(folder).expect("it isn't loaded");
-                self.network.push(Message::ToServer(i, request));
+                for request in requests {
+                    let asked = match &request {
+                        Request::Folder { folder, .. } => Unknown::Folder(*folder),
+                        Request::Name { folder, name } => Unknown::Name(*folder, name.clone()),
+                        other => panic!("unexpected {other:?}"),
+                    };
+                    self.machines[i].asked.entry(asked).or_insert(seq);
+                    self.network.push(Message::ToServer(i, request));
+                }
             }
             Err(_) => {}
         }
@@ -422,7 +453,8 @@ impl World {
         m.asked.clear();
         // Nobody waits for these any more.
         self.network.retain(|message| match message {
-            Message::ToServer(to, Request::Folder { .. }) | Message::ToClient(to, Response::Folder { .. }) => *to != i,
+            Message::ToServer(to, Request::Folder { .. } | Request::Name { .. })
+            | Message::ToClient(to, Response::Folder { .. } | Response::Name { .. }) => *to != i,
             _ => true,
         });
         let m = &mut self.machines[i];
@@ -634,7 +666,11 @@ impl World {
         let mut new = Machine::new(self.last_device + 1, 0);
         let mut folders = vec![ROOT];
         while let Some(folder) = folders.pop() {
-            assert_eq!(new.client.children(folder), Err(Error::NotLoaded(folder)), "shown before it is known");
+            assert_eq!(
+                new.client.children(folder),
+                Err(Error::NotLoaded(Unknown::Folder(folder))),
+                "shown before it is known"
+            );
             load(&mut self.server, &mut new, folder);
             let children = new.client.children(folder).expect("just loaded");
             folders.extend(children.iter().filter(|v| v.kind == Kind::Folder).map(|v| v.id));
@@ -647,7 +683,7 @@ impl World {
 }
 
 fn load(server: &mut Server<SimDisk<ServerTables>>, machine: &mut Machine, folder: NodeId) {
-    while let Some(request) = machine.client.load_request(folder) {
+    while let Some(request) = machine.client.ask(&Unknown::Folder(folder)).pop() {
         let response = server.handle(true, machine.device, request).expect("no crash armed");
         machine.client.handle(response.expect("always answered")).expect("no crash armed");
     }

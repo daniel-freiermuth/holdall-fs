@@ -2,7 +2,8 @@
 
 use crate::files::Shared;
 use crate::status::{halted, publish};
-use fileserver_core::protocol::{Envelope, NodeId, Reply, Request};
+use fileserver_core::client::Unknown;
+use fileserver_core::protocol::{Envelope, Reply, Request};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -95,11 +96,14 @@ impl Shared {
         Ok(())
     }
 
-    /// Fetches a folder before the rest of the list.
-    pub fn load_folder(&self, folder: NodeId) -> Result<(), String> {
+    /// Fetches something before the rest of the list.
+    pub fn find_out(&self, unknown: &Unknown) -> Result<(), String> {
         loop {
-            let Some(request) = self.lock().client.load_request(folder) else { return Ok(()) };
-            self.send(vec![request])?;
+            let requests = self.lock().client.ask(unknown);
+            if requests.is_empty() {
+                return Ok(());
+            }
+            self.send(requests)?;
         }
     }
 

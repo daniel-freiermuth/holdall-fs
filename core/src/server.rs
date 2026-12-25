@@ -158,6 +158,7 @@ impl<D: ServerDisk> Server<D> {
         Ok(match request {
             Request::Feed { since } => Some(self.feed(since)),
             Request::Folder { folder, after } => Some(self.folder(folder, after)),
+            Request::Name { folder, name } => Some(self.name(folder, name)),
             Request::Offer { content } if !may_write => Some(Response::Denied { content }),
             Request::Offer { content } => Some(Response::Missing { content, offsets: self.missing(content) }),
             Request::Part { content, offset, bytes } => {
@@ -186,6 +187,12 @@ impl<D: ServerDisk> Server<D> {
             nodes.extend(self.disk.lists().node(folder));
         }
         Response::Folder { folder, after, complete, nodes }
+    }
+
+    fn name(&self, folder: NodeId, name: String) -> Response {
+        let mut nodes = self.disk.lists().named(folder, &name);
+        nodes.extend(self.disk.lists().node(folder));
+        Response::Name { folder, name, nodes }
     }
 
     /// At most `feed_nodes`, and whether that is all.
