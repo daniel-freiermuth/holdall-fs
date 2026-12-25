@@ -1,4 +1,4 @@
-use crate::database::{Db, Write, must, put};
+use crate::database::{Db, Upgrade, Write, must, put};
 use crate::nodes::{self, node_id, number};
 use fileserver_core::disk::ServerLists;
 use fileserver_core::protocol::{ChangeId, Content, Node, NodeId, Outcome, Seq};
@@ -25,6 +25,8 @@ impl Write for ServerWrite {
     type State = ServerState;
 
     const SCHEMA: &'static str = SCHEMA;
+
+    const UPGRADES: &'static [Upgrade] = &[];
 
     fn store(&self, to: &Connection) -> rusqlite::Result<()> {
         match self {

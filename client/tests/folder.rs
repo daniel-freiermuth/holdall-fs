@@ -3,7 +3,7 @@
 //! Every test runs in its own namespace, so it needs no special rights and
 //! leaves no mounts behind. `SEED=42` repeats one random run.
 
-use fileserver_core::protocol::{Attributes, Content, Kind, Node, NodeId, ROOT};
+use fileserver_core::protocol::{Attributes, Content, Kind, Node, NodeId, PROTOCOL, PROTOCOL_HEADER, ROOT};
 use fileserver_core::server::ServerWrite;
 use fileserver_simulator::Rng;
 use fileserver_storage::Db;
@@ -14,6 +14,8 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -934,6 +936,76 @@ fn a_token_works_with_one_data_folder_only() {
     assert!(!output.status.success());
     let message = String::from_utf8_lossy(&output.stderr);
     assert!(message.contains("belongs to another data folder"), "{message}");
+}
+
+/// Answers every request like a server with this protocol, until told to stop.
+fn other_server(version: Option<u32>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+    let listener = TcpListener::bind("127.0.0.1:7070").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            let Ok((mut client, _)) = listener.accept() else {
+                sleep(Duration::from_millis(10));
+                continue;
+            };
+            client.set_nonblocking(false).unwrap();
+            client.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+            let _ = client.read(&mut [0; 65536]);
+            let header = version.map_or(String::new(), |v| format!("{PROTOCOL_HEADER}: {v}\r\n"));
+            // Even a success must not be believed.
+            let answer = format!("HTTP/1.1 200 OK\r\n{header}Content-Length: 3\r\nConnection: close\r\n\r\nabc");
+            let _ = client.write_all(answer.as_bytes());
+        }
+    })
+}
+
+#[test]
+fn other_versions_say_so_and_change_nothing() {
+    if !isolated("other_versions_say_so_and_change_nothing") {
+        return;
+    }
+    let mut world = World::new("versions");
+    let one = world.start("one");
+    fs::write(one.join("before"), "old").unwrap();
+    world.wait_until_safe("one");
+
+    // The server refuses other clients, whatever they send.
+    for header in ["", "fileserver-protocol: 999\r\n", "fileserver-protocol: x\r\n"] {
+        let mut connection = TcpStream::connect("127.0.0.1:7070").unwrap();
+        let request =
+            format!("POST /exchange HTTP/1.1\r\nHost: x\r\n{header}Content-Length: 3\r\nConnection: close\r\n\r\nabc");
+        connection.write_all(request.as_bytes()).unwrap();
+        let mut answer = String::new();
+        connection.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 426"), "{answer}");
+        assert!(answer.contains(&format!("{PROTOCOL_HEADER}: {PROTOCOL}")), "{answer}");
+    }
+
+    // The client keeps its changes until the versions fit.
+    world.kill_server();
+    let cases = [
+        (Some(PROTOCOL + 1), "please update this client"),
+        (Some(0), "please update the server"),
+        (None, "doesn't answer like a file server"),
+    ];
+    for (n, (version, message)) in cases.into_iter().enumerate() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = other_server(version, stop.clone());
+        fs::write(one.join(format!("pending{n}")), "new").unwrap();
+        wait_or("the message", || world.status("one").contains(message), || world.status("one"));
+        assert!(world.status("one").contains(&format!("{} pending", n + 1)), "{}", world.status("one"));
+        assert_eq!(fs::read(one.join("before")).unwrap(), b"old");
+        // A client that starts for the first time ends with the same message.
+        let output = world.command(&format!("new{n}")).output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+    world.start_server();
+    world.wait_until_safe("one");
+    let two = world.start("two");
+    wait("all files", || (0..3).all(|n| fs::read(two.join(format!("pending{n}"))).is_ok_and(|b| b == b"new")));
 }
 
 /// Creates this folder on a disk of 30 MB.

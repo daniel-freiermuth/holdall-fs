@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 44.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 46.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -28,16 +28,11 @@ Nothing in progress.
 
 ## Next
 
-### 3. Version for protocol and stored data
-
-- **Why:** clients and server won't always be updated together, but the protocol has no version yet. Stored data has one and is refused with a clear message if it doesn't fit, but it can't be upgraded.
-- **Done when:** client and server that don't fit together say so clearly and change nothing, and there is a tested way to upgrade stored data.
-
 ### 4. Make the first file list smaller
 
 - **Why:** estimated 300 MB for 3 million files, about 5 minutes at 1 MB/s. The target is 3 minutes.
 - **Done when:** measured at 1 MB/s, the list is complete within 3 minutes. Planned: compression, and checksums only when needed.
-- **Note:** changes the protocol
+- **Note:** changes the protocol, and probably the client's stored data. That would be the first real upgrade.
 
 ### 5. Open folders quickly while the list is loading
 
@@ -95,6 +90,7 @@ Nothing in progress.
 
 ### Milestone 5: trial
 
+- **44. Old database copies** are kept after every upgrade and never removed. Remove them once the new version has worked for a while.
 - **33. Installation, updates and monitoring** of client and server as services.
 - **34. Separate backup**, including a tested restore.
 
@@ -111,6 +107,7 @@ Nothing in progress.
 
 - **39. `turmoil`** to simulate the network with the real client and server code. Would it find more than our simulator and 20?
 - **40. OAuth** or another external login. Is it worth it for five users?
+- **45. Server also accepts the previous protocol**, so clients can be updated a bit later. Until they are, they can't open files that aren't cached. Worth it before the trial or with a phone app, not while the protocol still changes often.
 - **41. Per-folder cache rules**, e.g. "remove movies after one day".
 
 ## Questions for Daniel

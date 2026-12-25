@@ -1,4 +1,4 @@
-use crate::database::{Db, Write, put, remove};
+use crate::database::{Db, Upgrade, Write, put, remove};
 use crate::nodes;
 use fileserver_core::client::{ClientState, ClientWrite};
 use fileserver_core::disk::ClientLists;
@@ -9,6 +9,8 @@ impl Write for ClientWrite {
     type State = ClientState;
 
     const SCHEMA: &'static str = "CREATE INDEX places ON nodes (parent, name);";
+
+    const UPGRADES: &'static [Upgrade] = &[];
 
     fn store(&self, to: &Connection) -> rusqlite::Result<()> {
         match self {

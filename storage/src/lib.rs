@@ -7,4 +7,4 @@ mod nodes;
 mod server;
 
 pub use contents::{Contents, hash_file, hash_tree, parse_name};
-pub use database::Db;
+pub use database::{Db, Write};

@@ -3,6 +3,12 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+/// Client and server only talk if this is the same on both sides. Increase it
+/// with every change to the messages; `server/tests/protocol.rs` notices them.
+pub const PROTOCOL: u32 = 1;
+/// The HTTP header that carries it, in every request and every answer.
+pub const PROTOCOL_HEADER: &str = "fileserver-protocol";
+
 /// Position in the server's order of changes.
 pub type Seq = u64;
 

@@ -9,13 +9,15 @@ mod trees;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{Next, from_fn};
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use disk::Disk;
 use fileserver_core::disk::{Database, ServerLists};
 use fileserver_core::parts;
-use fileserver_core::protocol::{Envelope, Id, ReadRequest, Reply};
+use fileserver_core::protocol::{Envelope, Id, PROTOCOL, PROTOCOL_HEADER, ReadRequest, Reply};
 use fileserver_core::server::{Limits, Server};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -93,6 +95,15 @@ async fn read(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> A
     .await
 }
 
+/// Refuses clients of another version before anything of theirs is read.
+async fn check_protocol(request: Request, next: Next) -> Response {
+    let version = request.headers().get(PROTOCOL_HEADER).and_then(|v| v.to_str().ok()?.parse().ok());
+    let mut response =
+        if version == Some(PROTOCOL) { next.run(request).await } else { StatusCode::UPGRADE_REQUIRED.into_response() };
+    response.headers_mut().insert(PROTOCOL_HEADER, HeaderValue::from(PROTOCOL));
+    response
+}
+
 /// Serves until the process ends.
 pub async fn serve(folder: &Path, listener: tokio::net::TcpListener) -> io::Result<()> {
     let mut disk = Disk::open(folder)?;
@@ -104,6 +115,7 @@ pub async fn serve(folder: &Path, listener: tokio::net::TcpListener) -> io::Resu
         .route("/exchange", post(exchange))
         .route("/read", post(read))
         .layer(DefaultBodyLimit::max(MAX_REQUEST))
+        .layer(from_fn(check_protocol))
         .with_state(app);
     axum::serve(listener, router).await
 }

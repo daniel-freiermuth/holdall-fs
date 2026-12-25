@@ -1,4 +1,4 @@
-use fileserver_core::protocol::{Envelope, Part, ReadRequest, Reply};
+use fileserver_core::protocol::{Envelope, PROTOCOL, PROTOCOL_HEADER, Part, ReadRequest, Reply};
 use reqwest::StatusCode;
 use reqwest::blocking::Client;
 use std::io;
@@ -33,8 +33,16 @@ impl Remote {
     }
 
     fn post(&self, path: &str, body: Vec<u8>) -> Result<Vec<u8>, String> {
-        let request = self.http.post(format!("{}/{path}", self.url)).bearer_auth(&self.token).body(body);
+        let request = self.http.post(format!("{}/{path}", self.url)).bearer_auth(&self.token);
+        let request = request.header(PROTOCOL_HEADER, PROTOCOL).body(body);
         let response = request.send().map_err(|e| if e.is_connect() { "offline".into() } else { e.to_string() })?;
+        let version = response.headers().get(PROTOCOL_HEADER).and_then(|v| v.to_str().ok()?.parse::<u32>().ok());
+        match version {
+            Some(PROTOCOL) => {}
+            Some(newer) if newer > PROTOCOL => return Err("the server is newer; please update this client".into()),
+            Some(_) => return Err("the server is older than this client; please update the server".into()),
+            None => return Err("this address doesn't answer like a file server".into()),
+        }
         match response.status() {
             StatusCode::OK => Ok(response.bytes().map_err(|e| e.to_string())?.into()),
             StatusCode::UNAUTHORIZED => Err("the server doesn't accept this device".into()),

@@ -346,6 +346,13 @@ Deleting unused content is the most dangerous job on the server. Therefore:
 3. Immediately before deletion, the server checks again that nothing uses it.
 4. If the database was restored or reports an error, cleaning up stops until an administrator allows it.
 
+### Software versions
+
+- **Protocol:** every request and every answer carries one number. If it differs, the server doesn't read the request and the client doesn't believe the answer. Both say which side needs an update. Pending changes wait on the client and are sent once the versions fit again.
+- **No support for several protocols at once.** With five users, updating everyone is simpler than testing every combination.
+- **Stored data** has its own number, separately for client and server. Older data is upgraded at the start, in one transaction, after a copy was saved as `client.db.format-2`. A database from a newer version is refused before anything is written.
+- **Samples of every stored format are kept as tests**, because pending changes and answers are stored in the form of the Rust types, where even a new order of fields changes their meaning. Another test notices changes to the messages.
+
 ### Old versions and backup
 
 Three layers cover different problems:
