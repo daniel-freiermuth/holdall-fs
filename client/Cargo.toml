@@ -1,0 +1,20 @@
+[package]
+name = "fileserver-client"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fileserver-core = { workspace = true }
+fileserver-storage = { workspace = true }
+clap = { workspace = true }
+ctrlc = { workspace = true }
+fuser = { workspace = true }
+libc = { workspace = true }
+postcard = { workspace = true }
+reqwest = { workspace = true }
+rustix = { workspace = true }
+
+[dev-dependencies]
+fileserver-server = { path = "../server" }
+fileserver-simulator = { path = "../simulator" }
+tokio = { workspace = true }

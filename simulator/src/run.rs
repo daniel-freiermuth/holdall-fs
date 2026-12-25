@@ -1,12 +1,13 @@
 use crate::Rng;
 use crate::disk::{Crash, SimDisk};
-use fileserver_core::client::{Client, ClientState, Error, View};
+use fileserver_core::client::{self, Client, ClientState, Error, View};
 use fileserver_core::protocol::*;
-use fileserver_core::server::{Limits, Server, ServerState};
+use fileserver_core::server::{self, Server, ServerState};
 use std::collections::{BTreeMap, BTreeSet};
 
 const PART: u64 = 5;
-const LIMITS: Limits = Limits { part_size: PART, feed_nodes: 3 };
+const CLIENT: client::Limits = client::Limits { part_size: PART, upload_per_poll: 4 * PART };
+const SERVER: server::Limits = server::Limits { part_size: PART, feed_nodes: 3 };
 const NAMES: [&str; 5] = ["a", "b", "c.txt", "d.txt", "tmp"];
 /// Content that several users may create independently.
 const COMMON: &[u8] = b"same everywhere";
@@ -51,14 +52,14 @@ impl std::ops::AddAssign for Stats {
     }
 }
 
-type Tree = BTreeMap<String, Option<Hash>>;
+type Tree = BTreeMap<String, (Option<Content>, Attributes)>;
 
 /// What one operation meant for saved content: `saved` must be kept from now
 /// on, `replaced` was seen and given up by the user.
 #[derive(Debug, Clone, Default)]
 struct Effect {
-    saved: Option<Hash>,
-    replaced: Option<Hash>,
+    saved: Option<Content>,
+    replaced: Option<Content>,
     /// The file that held `replaced`.
     node: Option<NodeId>,
 }
@@ -87,9 +88,9 @@ struct World {
     network: Vec<Message>,
     next_token: u64,
     /// Everything ever saved, computed from what the user wrote.
-    written: BTreeSet<Hash>,
+    written: BTreeSet<Content>,
     /// Saved content and how often a user gave it up.
-    saved: BTreeMap<Hash, usize>,
+    saved: BTreeMap<Content, usize>,
     /// With one client, the exact expected tree.
     expected: Option<Tree>,
     stats: Stats,
@@ -97,11 +98,11 @@ struct World {
 
 pub fn run(seed: u64, config: Config) -> Stats {
     let mut server_disk = SimDisk::default();
-    let server = Server::start(&mut server_disk, LIMITS).expect("no crash armed");
+    let server = Server::start(&mut server_disk, SERVER).expect("no crash armed");
     let machines = (0..config.clients)
         .map(|i| {
             let mut disk = SimDisk::default();
-            let (client, _) = Client::start(&mut disk, i as u32 + 1, PART).expect("no crash armed");
+            let (client, _) = Client::start(&mut disk, i as u32 + 1, CLIENT).expect("no crash armed");
             Machine { disk, client, recent: Vec::new(), has_access: true }
         })
         .collect();
@@ -115,7 +116,7 @@ pub fn run(seed: u64, config: Config) -> Stats {
         server,
         network: Vec::new(),
         next_token: 0,
-        written: BTreeSet::from([Hash::of(COMMON)]),
+        written: BTreeSet::from([Content::of(COMMON)]),
         saved: BTreeMap::new(),
         expected: (config.clients == 1 && !config.power_cuts).then(Tree::new),
         stats: Stats::default(),
@@ -132,7 +133,7 @@ fn tree(client: &Client) -> Tree {
     fn walk(client: &Client, folder: NodeId, path: &str, out: &mut Tree) {
         for v in client.children(folder) {
             let path = format!("{path}/{}", v.name);
-            assert!(out.insert(path.clone(), v.content).is_none(), "two entries named {path}");
+            assert!(out.insert(path.clone(), (v.content, v.attributes)).is_none(), "two entries named {path}");
             if v.kind == Kind::Folder {
                 walk(client, v.id, &path, out);
             }
@@ -154,11 +155,16 @@ impl World {
                     self.deliver();
                 }
             }
-            86..88 => {
+            86..87 => {
                 let m = &mut self.machines[i];
                 if m.client.retry(&mut m.disk).is_err() {
                     self.crash_client(i, None);
                 }
+            }
+            87..88 => {
+                // Some programs keep files open for writing.
+                let held = (0..self.rng.below(3)).filter_map(|_| self.any_node(i)).map(|v| v.id).collect();
+                self.machines[i].client.set_held(held);
             }
             88..91 => {
                 let m = &mut self.machines[i];
@@ -186,6 +192,10 @@ impl World {
 
     // ---- Users ----
 
+    fn attributes(&mut self) -> Attributes {
+        Attributes { modified: self.rng.below(1000) as i64, executable: self.rng.percent(20) }
+    }
+
     fn token(&mut self) -> Vec<u8> {
         if self.rng.percent(8) {
             return COMMON.to_vec();
@@ -193,7 +203,7 @@ impl World {
         self.next_token += 1;
         let padding = self.rng.below(14);
         let bytes = format!("{}:{}", self.next_token, "x".repeat(padding)).into_bytes();
-        self.written.insert(Hash::of(&bytes));
+        self.written.insert(Content::of(&bytes));
         bytes
     }
 
@@ -225,21 +235,22 @@ impl World {
         let mut effect = Effect::default();
         let names = if self.config.edits_only { &NAMES[2..4] } else { &NAMES[..] };
         let name = names[self.rng.below(names.len())];
-        let kind = if self.config.edits_only { [2, 2, 2, 2, 7, 9][self.rng.below(6)] } else { self.rng.below(10) };
+        let attributes = self.attributes();
+        let kind = if self.config.edits_only { [2, 2, 2, 2, 7, 9, 10][self.rng.below(7)] } else { self.rng.below(12) };
         let result = match kind {
             0..2 => {
                 let folder = self.any_folder(i);
                 let m = &mut self.machines[i];
-                m.client.create_folder(&mut m.disk, folder, name).map(|_| ())
+                m.client.create_folder(&mut m.disk, folder, name, attributes).map(|_| ())
             }
             2..7 => {
                 let folder = self.any_folder(i);
                 let bytes = self.token();
-                effect.saved = Some(Hash::of(&bytes));
+                effect.saved = Some(Content::of(&bytes));
                 match self.machines[i].client.lookup(folder, name) {
                     None => {
                         let m = &mut self.machines[i];
-                        m.client.create_file(&mut m.disk, folder, name, &bytes).map(|_| ())
+                        m.client.create_file(&mut m.disk, folder, name, bytes, attributes).map(|_| ())
                     }
                     Some(v) if v.kind == Kind::Folder => Err(Error::Exists),
                     Some(v) => {
@@ -251,7 +262,7 @@ impl World {
                             self.deliver_to_open(i);
                         }
                         let m = &mut self.machines[i];
-                        m.client.close(&mut m.disk, handle, &bytes)
+                        m.client.close(&mut m.disk, handle, bytes, attributes).map(|_| ())
                     }
                 }
             }
@@ -266,13 +277,20 @@ impl World {
                     m.client.rename(&mut m.disk, v.id, folder, name)
                 }
             },
-            _ => match self.any_node(i) {
+            9 => match self.any_node(i) {
                 None => Ok(()),
                 Some(v) => {
                     effect.replaced = v.content;
                     effect.node = Some(v.id);
                     let m = &mut self.machines[i];
                     m.client.remove(&mut m.disk, v.id)
+                }
+            },
+            _ => match self.any_node(i) {
+                None => Ok(()),
+                Some(v) => {
+                    let m = &mut self.machines[i];
+                    m.client.set_attributes(&mut m.disk, v.id, attributes)
                 }
             },
         };
@@ -306,7 +324,7 @@ impl World {
     }
 
     fn happened(&mut self, effect: &Effect) {
-        let common = Hash::of(COMMON);
+        let common = Content::of(COMMON);
         if let Some(h) = effect.saved.filter(|h| *h != common) {
             self.saved.entry(h).or_insert(0);
         }
@@ -325,21 +343,21 @@ impl World {
         }
         let m = &mut self.machines[i];
         m.disk.crash(crash, &mut self.rng);
-        let (client, _) = Client::start(&mut m.disk, i as u32 + 1, PART).expect("no crash armed");
+        let (client, _) = Client::start(&mut m.disk, i as u32 + 1, CLIENT).expect("no crash armed");
         m.client = client;
         for hash in m.client.unconfirmed() {
-            let intact = m.disk.peek(hash).is_some_and(|b| Hash::of(b) == hash);
+            let intact = m.disk.peek(hash).is_some_and(|b| Content::of(b) == hash);
             assert!(intact, "pending content {hash:?} is damaged after a restart");
         }
 
         // Which of the unconfirmed operations are still there?
         // Pending files count even while their folder is only half received.
         let files = visible_files(&m.client);
-        let mut visible: BTreeSet<Hash> = files.iter().map(|(_, h)| *h).collect();
+        let mut visible: BTreeSet<Content> = files.iter().map(|(_, h)| *h).collect();
         visible.extend(m.client.unconfirmed());
         let mut uncertain: Vec<Effect> = if crash == Crash::Power { std::mem::take(&mut m.recent) } else { Vec::new() };
         uncertain.extend(interrupted);
-        let mut survived_later: BTreeSet<Hash> = BTreeSet::new();
+        let mut survived_later: BTreeSet<Content> = BTreeSet::new();
         for effect in uncertain.iter().rev() {
             let survived = match (effect.saved, effect.replaced) {
                 (Some(s), _) => visible.contains(&s) || survived_later.contains(&s),
@@ -363,7 +381,7 @@ impl World {
         self.stats.server_crashes += 1;
         let crash = if self.config.power_cuts && self.rng.percent(50) { Crash::Power } else { Crash::Process };
         self.server_disk.crash(crash, &mut self.rng);
-        self.server = Server::start(&mut self.server_disk, LIMITS).expect("no crash armed");
+        self.server = Server::start(&mut self.server_disk, SERVER).expect("no crash armed");
     }
 
     // ---- Network ----
@@ -468,6 +486,7 @@ impl World {
         self.server_disk.disarm();
         for m in &mut self.machines {
             m.disk.disarm();
+            m.client.set_held(BTreeSet::new());
             m.has_access = true;
         }
         for _ in 0..2_000 {
@@ -496,7 +515,7 @@ impl World {
 
         for (_, _, hash) in &state.versions {
             let bytes = self.server_disk.peek(*hash).expect("a version has lost its content");
-            assert_eq!(Hash::of(bytes), *hash, "stored content is damaged");
+            assert_eq!(Content::of(bytes), *hash, "stored content is damaged");
         }
         for n in &live {
             assert!(!state.nodes[&n.parent].deleted, "{n:?} lies in a deleted folder");
@@ -511,7 +530,7 @@ impl World {
             }
         }
 
-        let mut count: BTreeMap<Hash, usize> = BTreeMap::new();
+        let mut count: BTreeMap<Content, usize> = BTreeMap::new();
         live.iter().filter_map(|n| n.content).for_each(|h| *count.entry(h).or_insert(0) += 1);
         for (hash, given_up) in &self.saved {
             let copies = count.get(hash).copied().unwrap_or(0);
@@ -533,7 +552,7 @@ impl World {
     }
 }
 
-fn visible_files(client: &Client) -> BTreeSet<(NodeId, Hash)> {
+fn visible_files(client: &Client) -> BTreeSet<(NodeId, Content)> {
     let mut found = BTreeSet::new();
     let mut folders = vec![ROOT];
     while let Some(folder) = folders.pop() {

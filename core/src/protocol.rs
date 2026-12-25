@@ -1,28 +1,45 @@
 //! Identifiers and messages shared by client and server.
 
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Position in the server's order of changes.
 pub type Seq = u64;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Hash(pub [u8; 32]);
+/// Identifies one database, chosen at random when it is created.
+pub type Id = [u8; 16];
 
-impl Hash {
+/// Unchangeable file content, identified by its BLAKE3 checksum.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Content {
+    pub hash: [u8; 32],
+    pub size: u64,
+}
+
+impl Content {
     pub fn of(bytes: &[u8]) -> Self {
-        Self(*blake3::hash(bytes).as_bytes())
+        Self { hash: *blake3::hash(bytes).as_bytes(), size: bytes.len() as u64 }
     }
 }
 
-impl fmt::Debug for Hash {
+impl fmt::Debug for Content {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "#{:02x}{:02x}{:02x}", self.0[0], self.0[1], self.0[2])
+        write!(f, "#{:02x}{:02x}{:02x}", self.hash[0], self.hash[1], self.hash[2])
     }
+}
+
+/// What programs expect to be kept besides the content. Differences here are
+/// never a conflict.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attributes {
+    /// Nanoseconds since 1970.
+    pub modified: i64,
+    pub executable: bool,
 }
 
 /// Permanent identity of a file or folder. The creating device picks it, so
 /// files can be created without a connection. Device 0 is the server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct NodeId {
     pub device: u32,
     pub number: u32,
@@ -31,13 +48,13 @@ pub struct NodeId {
 pub const ROOT: NodeId = NodeId { device: 0, number: 0 };
 
 /// Lets the server recognise a repeated change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ChangeId {
     pub device: u32,
     pub number: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Folder,
     File,
@@ -47,13 +64,14 @@ pub enum Kind {
 ///
 /// Content and place have separate versions, so renaming a file on one device
 /// does not conflict with editing it on another.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
     pub id: NodeId,
     pub parent: NodeId,
     pub name: String,
     pub kind: Kind,
-    pub content: Option<Hash>,
+    pub content: Option<Content>,
+    pub attributes: Attributes,
     pub deleted: bool,
     pub content_version: Seq,
     pub place_version: Seq,
@@ -61,7 +79,7 @@ pub struct Node {
     pub seq: Seq,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Change {
     pub id: ChangeId,
     pub node: NodeId,
@@ -69,25 +87,46 @@ pub struct Change {
 }
 
 /// Every action names the version it is based on.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
-    Create { parent: NodeId, name: String, kind: Kind, content: Option<Hash> },
-    SetContent { base: Seq, content: Hash },
-    Move { base: Seq, parent: NodeId, name: String },
-    Delete { base: Seq },
+    Create {
+        parent: NodeId,
+        name: String,
+        kind: Kind,
+        content: Option<Content>,
+        attributes: Attributes,
+    },
+    SetContent {
+        base: Seq,
+        content: Content,
+        attributes: Attributes,
+    },
+    /// Has no effect if the content has changed since `base`.
+    SetAttributes {
+        base: Seq,
+        attributes: Attributes,
+    },
+    Move {
+        base: Seq,
+        parent: NodeId,
+        name: String,
+    },
+    Delete {
+        base: Seq,
+    },
 }
 
 impl Action {
-    pub fn content(&self) -> Option<Hash> {
+    pub fn content(&self) -> Option<Content> {
         match self {
             Action::Create { content, .. } => *content,
             Action::SetContent { content, .. } => Some(*content),
-            Action::Move { .. } | Action::Delete { .. } => None,
+            Action::SetAttributes { .. } | Action::Move { .. } | Action::Delete { .. } => None,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
     /// The change was handled; this is the node now. The server may have chosen
     /// another name, or kept a place or file that someone else changed first.
@@ -102,13 +141,17 @@ pub enum Outcome {
     NeedContent,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why a change needs the user's attention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Refusal {
     NoAccess,
     UnknownNode,
+    InvalidName,
+    /// Found by the client itself: its pending content can't be read.
+    Unreadable,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
     /// Changes after `since`.
     Feed {
@@ -116,12 +159,10 @@ pub enum Request {
     },
     /// Which parts of this content are missing?
     Offer {
-        content: Hash,
-        size: u64,
+        content: Content,
     },
     Part {
-        content: Hash,
-        size: u64,
+        content: Content,
         offset: u64,
         bytes: Vec<u8>,
     },
@@ -130,7 +171,7 @@ pub enum Request {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Response {
     /// Every node changed in `since..=upto`, in its latest state.
     Feed {
@@ -138,10 +179,57 @@ pub enum Response {
         upto: Seq,
         nodes: Vec<Node>,
     },
-    /// Offsets of missing parts; empty means the content is complete.
+    /// Offsets of missing parts, possibly not all of them; empty means the
+    /// content is complete.
     Missing {
-        content: Hash,
+        content: Content,
         offsets: Vec<u64>,
     },
+    /// This device may not upload.
+    Denied {
+        content: Content,
+    },
     Results(Vec<(ChangeId, Outcome)>),
+}
+
+/// What travels to the server: requests, and enough about the client to notice
+/// that one side was reset or restored from a backup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Envelope {
+    pub installation: Id,
+    /// The server this client has worked with so far.
+    pub server: Option<Id>,
+    pub cursor: Seq,
+    pub next_change: u64,
+    pub requests: Vec<Request>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Reply {
+    Ok {
+        server: Id,
+        seq: Seq,
+        responses: Vec<Response>,
+    },
+    /// Nothing was done. Going on could lose data.
+    Halt(Halt),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Halt {
+    /// This device already belongs to another data folder.
+    OtherInstallation,
+    OtherServer,
+    /// The server was restored from a backup.
+    ServerIsOlder,
+    /// The client's data folder was restored from a backup.
+    ClientIsOlder,
+}
+
+/// Asks for a piece of a file's content. A checksum alone gives no access.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ReadRequest {
+    pub node: NodeId,
+    pub content: Content,
+    pub offset: u64,
 }

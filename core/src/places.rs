@@ -1,0 +1,27 @@
+use crate::protocol::NodeId;
+use std::collections::BTreeSet;
+
+/// Index from folder and name to nodes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Places(BTreeSet<(NodeId, String, NodeId)>);
+
+const FIRST: NodeId = NodeId { device: 0, number: 0 };
+const LAST: NodeId = NodeId { device: u32::MAX, number: u32::MAX };
+
+impl Places {
+    pub fn add(&mut self, parent: NodeId, name: &str, id: NodeId) {
+        self.0.insert((parent, name.to_owned(), id));
+    }
+
+    pub fn remove(&mut self, parent: NodeId, name: &str, id: NodeId) {
+        self.0.remove(&(parent, name.to_owned(), id));
+    }
+
+    pub fn named(&self, parent: NodeId, name: &str) -> impl Iterator<Item = NodeId> + '_ {
+        self.0.range((parent, name.to_owned(), FIRST)..=(parent, name.to_owned(), LAST)).map(|(_, _, id)| *id)
+    }
+
+    pub fn inside(&self, parent: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        self.0.range((parent, String::new(), FIRST)..).take_while(move |(p, _, _)| *p == parent).map(|(_, _, id)| *id)
+    }
+}

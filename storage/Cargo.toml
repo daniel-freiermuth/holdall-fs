@@ -1,0 +1,13 @@
+[package]
+name = "fileserver-storage"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fileserver-core = { workspace = true }
+blake3 = { workspace = true }
+getrandom = { workspace = true }
+postcard = { workspace = true }
+rusqlite = { workspace = true }
+rustix = { workspace = true }
+serde = { workspace = true }

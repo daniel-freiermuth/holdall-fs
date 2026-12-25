@@ -1,10 +1,28 @@
 [workspace]
 resolver = "3"
-members = ["core", "simulator"]
+members = ["client", "core", "server", "simulator", "storage"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+
+[workspace.dependencies]
+fileserver-core = { path = "core" }
+fileserver-storage = { path = "storage" }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+blake3 = "1.8"
+clap = { version = "4.6", features = ["derive"] }
+ctrlc = { version = "3.5", features = ["termination"] }
+# Fixed on purpose: it changes quickly, and everything above depends on it.
+fuser = "=0.23.0"
+getrandom = "0.4"
+libc = "0.2"
+postcard = { version = "1.1", features = ["use-std"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+rustix = { version = "1.1", features = ["fs", "process"] }
+serde = { version = "1.0", features = ["derive"] }
+tokio = { version = "1.55", features = ["net", "macros", "rt-multi-thread"] }
 
 # The simulator runs many thousands of sequences; keep its assertions on.
 [profile.test]

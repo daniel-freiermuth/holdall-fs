@@ -43,10 +43,10 @@ A mixed solution, with dotfs as the server and a Rust client, would save some wo
 
 | Part | Contents |
 |---|---|
-| `core` | All decisions about pending changes, conflicts and recovery. **No direct access to disk, network or clock** |
-| `protocol` | Messages shared by client and server |
-| `client` | Linux folder, local storage, transfers, status |
-| `server` | Storage, permissions, sharing, web access |
+| `core` | All decisions about pending changes, conflicts and recovery, and the messages shared by client and server. **No direct access to disk, network or clock** |
+| `storage` | SQLite and content files on a real disk, for client and server |
+| `client` | Linux folder, transfers, status |
+| `server` | Connections, permissions, sharing, web access |
 | `simulator` | Runs `core` with a simulated disk, network and clock |
 
 Keeping `core` separate is the most important structural decision. It lets us test very many crash and network sequences quickly and repeat every failure exactly.
@@ -61,8 +61,9 @@ Rust prevents many memory and concurrency errors at compile time. **It does not 
 | Network | `tokio`, `axum`, `reqwest`, `rustls` | Established; ordinary HTTPS also serves browsers |
 | Database | `rusqlite` (SQLite) | Proven crash safety, with direct control over when data is written to disk |
 | Checksums | `blake3` | Fast, and suited to checking files in parts |
-| Instant copies | `reflink-copy` | Uses reflinks where the file system supports them |
-| Random tests | `proptest` | Reduces failures to small examples |
+| Messages, database rows | `postcard` | Compact, and defined by the Rust types themselves |
+
+Instant copies need no library: Rust's normal file copy uses reflinks where the file system supports them.
 
 **`fuser` needs caution.** Its authors state that a coding agent has written most of it since version 0.18, with at least a brief human review. Versions 0.21 to 0.23 appeared within three days, with breaking changes in the latest two. We therefore use a fixed version, update deliberately, rerun all tests each time and keep its use in one small module so it can be replaced.
 
@@ -169,6 +170,8 @@ sequenceDiagram
 - **One request can contain many changes**, so small files don't need a round trip each. Very small files are sent directly with the offer.
 - **Changes that depend on each other are sent together**, and the server treats one request as a unit. This is needed for swapping two names, or for `mkdir new; mv old/* new; rmdir old; mv new old`. Whole folder trees can also be uploaded without waiting for each level.
 - **A change that was sent stays unchanged until the server answers**, even if the user continues editing. It may have been applied although the answer was lost. Later edits follow as a separate change.
+- **A change that was sent only waits for others that were sent before**, never for newer ones. Otherwise changes could wait for each other forever.
+- **A file is not uploaded while a program has it open for writing.** Others would see it half-finished.
 - **Each change gets its own result.** One conflict doesn't block the others.
 - **If the connection breaks during upload**, it continues with the missing parts.
 - **If only the confirmation is lost**, the client repeats the commit. The server recognizes the change IDs and returns the same answer.
@@ -211,7 +214,9 @@ The client checks its records when it starts:
 
 ### 3.9 If the server was restored from a backup
 
-The server may then have older data than the clients. Each server state has an ID that changes on every restore. When a client notices:
+The server may then have older data than the clients. Both sides compare their numbers with every message and stop if they don't fit. This also covers a client whose data folder was deleted or restored: its numbers would start again, and the server would mistake new changes for old ones. Such a client needs a new device token.
+
+When a client notices that the server is older (only the first step exists so far):
 
 - it stops uploading and deletes nothing,
 - it compares checksums and lists files that are newer or exist only locally,
@@ -396,9 +401,35 @@ Each milestone must pass before the next one starts.
 | 4 | **Web access, links, thumbnails** | Works on phones; links stop when a user is disabled |
 | 5 | **Trial** | Several weeks of daily use with **copies** of real files, without unexplained differences |
 
-**Status of milestone 0:** `core` and `simulator` exist. They cover files, folders, conflicts, refused changes, uploads and restarts. Still missing: the minimal server on a real disk, the test folder with `fuser`, reading and editing parts of files, cleaning up old content, and a server restored from a backup (3.9). `core` still keeps its lists in memory instead of SQLite.
+**Status of milestone 0:** the simulator, a minimal server and a usable test folder exist. Normal programs can work in the folder, and pending changes survive kills of client and server. Still missing for this milestone:
 
-Run the simulator with `cargo test`; `SEEDS=20000 cargo test` runs more sequences and `SEED=42 cargo test <scenario>` repeats one.
+- a list of 3 million files: it is stored in SQLite, but client and server also keep it in memory,
+- working before the first list is loaded completely.
+
+Limits of the test version, to be solved in later milestones:
+
+- **The connection is not encrypted.** The server listens on this machine only unless told otherwise.
+- **Every device sees and may change everything.** There are no users yet.
+- Opening a file downloads it completely, and the cache is never cleaned up.
+- Old versions are kept, but can't be restored yet. Nothing on the server is ever deleted.
+- Symbolic links, hard links, extended attributes and permissions other than "executable" are not supported.
+- A file that stays open for a long time is not uploaded until it is closed.
+
+Measured on one machine without network delay: 10,000 files of 4 KB are copied into the folder in 14 s and are safe on the server almost immediately after. A 1.5 GB file takes 2 s to copy and 7 s to upload. The client needs about 25 MB of memory.
+
+**Tests:** `cargo test` runs the simulator and real processes with a real folder, which are killed at random. `SEEDS=20000 cargo test -p fileserver-simulator` runs more simulated sequences, `SEEDS=25 cargo test -p fileserver-client` more real ones, and `SEED=42` repeats one. The folder tests need `unshare`, but no special rights.
+
+**Try it** with generated files only:
+
+```sh
+cargo build --release
+target/release/fileserver-server --data /tmp/fs/server add-device laptop > /tmp/fs-token
+target/release/fileserver-server --data /tmp/fs/server serve
+# in another terminal
+mkdir -p ~/Files
+target/release/fileserver-client --server http://127.0.0.1:7070 --token-file /tmp/fs-token --data ~/.local/share/fileserver ~/Files
+cat ~/.local/share/fileserver/status
+```
 
 Only after milestone 5 may the system hold the main copy of real data. The separate backup must be working by then.
 

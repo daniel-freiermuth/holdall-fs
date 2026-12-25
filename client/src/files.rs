@@ -1,0 +1,541 @@
+//! Open files and their working copies.
+//!
+//! A file opened for writing gets a working copy with the first write. Saving
+//! moves that copy to the pending content; another write starts a new copy.
+
+use crate::disk::{Disk, Saved};
+use crate::remote::Remote;
+use fileserver_core::client::{Client, Error, Handle, Limits, View};
+use fileserver_core::protocol::{Attributes, Content, Id, Kind, NodeId, ROOT, ReadRequest};
+use fileserver_storage::hash_file;
+use fuser::Errno;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, Seek};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Inode numbers from here on don't follow from a node ID.
+const FREE_INODES: u64 = 1 << 63;
+
+pub struct OpenFile {
+    pub node: NodeId,
+    pub file: Arc<File>,
+    /// Path of the working copy, until it is saved.
+    copy: Option<PathBuf>,
+    handle: Handle,
+    content: Option<Content>,
+    dirty: bool,
+    /// Counts writes, to notice one during a save.
+    writes: u64,
+    /// Set by a program after its last write.
+    pub modified: Option<i64>,
+    pub written: i64,
+    users: usize,
+    writers: usize,
+    /// Deleted or replaced. Programs can go on, but nothing is saved.
+    pub detached: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Use {
+    inode: u64,
+    writes: bool,
+}
+
+pub struct State {
+    pub client: Client,
+    pub disk: Disk,
+    pub folder: PathBuf,
+    /// Memory may differ from the disk after a failure.
+    pub broken: bool,
+    pub installation: Id,
+    pub server: Option<Id>,
+    /// Why there is no connection.
+    pub problem: Option<String>,
+    /// Pending content without a record, found at the start.
+    pub lost: Vec<PathBuf>,
+    pub published: String,
+    files: HashMap<u64, OpenFile>,
+    uses: HashMap<u64, Use>,
+    next_use: u64,
+    /// Exceptions from the rule in `State::inode`.
+    inodes: HashMap<NodeId, u64>,
+    nodes: HashMap<u64, NodeId>,
+    next_inode: u64,
+}
+
+pub struct Shared {
+    state: Mutex<State>,
+    pub changed: Condvar,
+    pub remote: Remote,
+    pub ended: AtomicBool,
+}
+
+impl OpenFile {
+    /// Written since the last save.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+}
+
+pub fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64)
+}
+
+pub fn errno(e: io::Error) -> Errno {
+    e.into()
+}
+
+impl State {
+    fn stopped(&mut self) -> Errno {
+        self.broken = true;
+        let _ = self.repair();
+        Errno::from_i32(self.disk.failure.take().unwrap_or(libc::EIO))
+    }
+
+    /// After a failure, only what is on the disk counts.
+    pub fn repair(&mut self) -> Result<(), Errno> {
+        if self.broken {
+            let device = self.client.device();
+            let (client, _) = Client::start(&mut self.disk, device, Limits::default()).map_err(|_| Errno::EIO)?;
+            self.client = client;
+            self.broken = false;
+        }
+        Ok(())
+    }
+
+    pub fn failed(&mut self, e: Error) -> Errno {
+        match e {
+            Error::Stopped => self.stopped(),
+            Error::NotFound => Errno::ENOENT,
+            Error::Exists => Errno::EEXIST,
+            Error::NotEmpty => Errno::ENOTEMPTY,
+            Error::Invalid => Errno::EINVAL,
+        }
+    }
+
+    pub fn flush(&mut self) -> Result<(), Errno> {
+        self.repair()?;
+        self.client.flush(&mut self.disk).map_err(|_| self.stopped())
+    }
+
+    pub fn being_written(&self) -> Vec<NodeId> {
+        let files = self.files.values().filter(|f| f.writers > 0 && !f.detached);
+        files.map(|f| self.client.resolve(f.node)).collect()
+    }
+
+    // ---- Inodes ----
+
+    pub fn inode(&mut self, view: &View) -> u64 {
+        let usual = ((u64::from(view.id.device) << 32) | u64::from(view.id.number)) + 1;
+        let inode = self.inodes.get(&view.id).copied().unwrap_or(usual);
+        match self.files.get_mut(&inode) {
+            Some(f) if f.detached || (f.writers == 0 && !f.dirty && f.content != view.content) => {
+                // Replaced elsewhere. Programs that have it open keep the old
+                // version, others get the new one.
+                f.detached = true;
+                self.next_inode += 1;
+                self.assign(view.id, self.next_inode);
+                self.next_inode
+            }
+            _ => inode,
+        }
+    }
+
+    fn assign(&mut self, node: NodeId, inode: u64) {
+        self.inodes.insert(node, inode);
+        self.nodes.insert(inode, node);
+    }
+
+    pub fn node(&self, inode: u64) -> NodeId {
+        let usual = NodeId { device: ((inode - 1) >> 32) as u32, number: (inode - 1) as u32 };
+        self.client.resolve(self.nodes.get(&inode).copied().unwrap_or(usual))
+    }
+
+    pub fn view(&self, inode: u64) -> Result<View, Errno> {
+        let id = self.node(inode);
+        if id == ROOT {
+            let attributes = Attributes::default();
+            return Ok(View { id, parent: ROOT, name: String::new(), kind: Kind::Folder, content: None, attributes });
+        }
+        self.client.get(id).ok_or(Errno::ENOENT)
+    }
+
+    pub fn open_file(&self, inode: u64) -> Option<&OpenFile> {
+        self.files.get(&inode)
+    }
+
+    pub fn open_file_mut(&mut self, inode: u64) -> Option<&mut OpenFile> {
+        self.files.get_mut(&inode)
+    }
+
+    pub fn used_file(&mut self, fh: u64) -> Result<&mut OpenFile, Errno> {
+        let inode = self.uses.get(&fh).ok_or(Errno::EBADF)?.inode;
+        self.files.get_mut(&inode).ok_or(Errno::EBADF)
+    }
+
+    /// The file is gone from the folder; whoever has it open may go on.
+    fn detach(&mut self, inode: Option<u64>) {
+        if let Some(f) = inode.and_then(|i| self.files.get_mut(&i)) {
+            f.detached = true;
+        }
+    }
+
+    fn known_inode(&self, id: NodeId) -> Option<u64> {
+        let found =
+            |(inode, f): (&u64, &OpenFile)| (!f.detached && self.client.resolve(f.node) == id).then_some(*inode);
+        self.files.iter().find_map(found)
+    }
+
+    // ---- Opening and closing ----
+
+    fn add_use(&mut self, inode: u64, writes: bool) -> u64 {
+        let f = self.files.get_mut(&inode).expect("just opened");
+        f.users += 1;
+        f.writers += usize::from(writes);
+        self.next_use += 1;
+        self.uses.insert(self.next_use, Use { inode, writes });
+        self.next_use
+    }
+
+    /// `Ok(Err(..))` names content that has to be downloaded first.
+    fn try_open(&mut self, inode: u64, writes: bool, empty: bool) -> Result<Result<u64, (NodeId, Content)>, Errno> {
+        self.repair()?;
+        if !self.files.contains_key(&inode) {
+            let view = self.view(inode)?;
+            let content = view.content.ok_or(Errno::EISDIR)?;
+            let handle = self.client.open(view.id).map_err(|e| self.failed(e))?;
+            let (copy, file) = if empty {
+                let (path, file) = self.disk.working_copy(&view.name).map_err(errno)?;
+                (Some(path), file)
+            } else {
+                match self.disk.open_content(content) {
+                    Some(file) => (None, file),
+                    None => return Ok(Err((view.id, content))),
+                }
+            };
+            let f = OpenFile {
+                node: view.id,
+                file: Arc::new(file),
+                copy,
+                handle,
+                content: Some(content),
+                dirty: empty,
+                writes: 0,
+                modified: None,
+                written: now(),
+                users: 0,
+                writers: 0,
+                detached: false,
+            };
+            self.files.insert(inode, f);
+        } else if empty {
+            self.truncate(inode, 0)?;
+        }
+        Ok(Ok(self.add_use(inode, writes)))
+    }
+
+    fn own_copy(&mut self, inode: u64, keep: bool) -> Result<&mut OpenFile, Errno> {
+        let f = self.files.get_mut(&inode).ok_or(Errno::EBADF)?;
+        if f.copy.is_none() {
+            let name = self.client.get(self.client.resolve(f.node)).map_or(String::new(), |v| v.name);
+            let (path, file) = self.disk.working_copy(&name).map_err(errno)?;
+            if keep {
+                // Uses an instant copy if the file system supports it.
+                let copied = (&*f.file).rewind().and_then(|()| io::copy(&mut &*f.file, &mut &file));
+                if let Err(e) = copied {
+                    let _ = fs::remove_file(&path);
+                    return Err(errno(e));
+                }
+            }
+            f.copy = Some(path);
+            f.file = Arc::new(file);
+        }
+        Ok(f)
+    }
+
+    pub fn write(&mut self, fh: u64, offset: u64, data: &[u8]) -> Result<(), Errno> {
+        let inode = self.uses.get(&fh).ok_or(Errno::EBADF)?.inode;
+        let f = self.own_copy(inode, true)?;
+        f.dirty = true;
+        f.writes += 1;
+        f.written = now();
+        f.modified = None;
+        f.file.write_all_at(data, offset).map_err(errno)
+    }
+
+    pub fn truncate(&mut self, inode: u64, size: u64) -> Result<(), Errno> {
+        let f = self.own_copy(inode, size > 0)?;
+        f.dirty = true;
+        f.writes += 1;
+        f.written = now();
+        f.modified = None;
+        f.file.set_len(size).map_err(errno)
+    }
+
+    pub fn inode_of(&self, fh: u64) -> Result<u64, Errno> {
+        Ok(self.uses.get(&fh).ok_or(Errno::EBADF)?.inode)
+    }
+
+    fn store(&mut self, inode: u64, content: Content) -> Result<(), Errno> {
+        self.repair()?;
+        self.own_copy(inode, true)?;
+        let f = &self.files[&inode];
+        let node = self.client.resolve(f.node);
+        let executable = self.client.get(node).is_some_and(|v| v.attributes.executable);
+        let attributes = Attributes { modified: f.modified.unwrap_or(f.written), executable };
+        let path = f.copy.clone().expect("just made");
+        let handle = f.handle.clone();
+        let result = self.client.close(&mut self.disk, handle, Saved { path: path.clone(), content }, attributes);
+        let node = match result {
+            Ok(node) => node,
+            Err(Error::NotFound) => {
+                self.disk.set_aside(&path).map_err(errno)?;
+                self.detach(Some(inode));
+                self.files.get_mut(&inode).expect("still open").copy = None;
+                return Err(Errno::EIO);
+            }
+            Err(e) => {
+                // The next attempt makes a new copy if this one was moved.
+                if !path.exists() {
+                    self.files.get_mut(&inode).expect("still open").copy = None;
+                }
+                return Err(self.failed(e));
+            }
+        };
+        let handle = self.client.open(node).map_err(|e| self.failed(e))?;
+        self.assign(node, inode);
+        let f = self.files.get_mut(&inode).expect("still open");
+        f.node = node;
+        f.handle = handle;
+        f.content = Some(content);
+        f.copy = None;
+        f.dirty = false;
+        Ok(())
+    }
+
+    // ---- Names ----
+
+    /// A new empty file, open for writing.
+    pub fn create(&mut self, parent: NodeId, name: &str, executable: bool) -> Result<(View, u64, u64), Errno> {
+        self.repair()?;
+        if self.client.lookup(parent, name).is_some() {
+            return Err(Errno::EEXIST);
+        }
+        let (path, _) = self.disk.working_copy(name).map_err(errno)?;
+        let source = Saved { path: path.clone(), content: Content::of(&[]) };
+        let attributes = Attributes { modified: now(), executable };
+        let created = self.client.create_file(&mut self.disk, parent, name, source, attributes);
+        let id = created.map_err(|e| {
+            let _ = fs::remove_file(&path);
+            self.failed(e)
+        })?;
+        let view = self.client.get(id).ok_or(Errno::EIO)?;
+        let inode = self.inode(&view);
+        let fh = self.try_open(inode, true, false)?.map_err(|_| Errno::EIO)?;
+        Ok((view, inode, fh))
+    }
+
+    pub fn remove(&mut self, parent: NodeId, name: &str, kind: Kind) -> Result<(), Errno> {
+        self.repair()?;
+        let view = self.client.lookup(parent, name).ok_or(Errno::ENOENT)?;
+        match (view.kind, kind) {
+            (Kind::Folder, Kind::File) => return Err(Errno::EISDIR),
+            (Kind::File, Kind::Folder) => return Err(Errno::ENOTDIR),
+            _ => {}
+        }
+        let inode = self.known_inode(view.id);
+        self.client.remove(&mut self.disk, view.id).map_err(|e| self.failed(e))?;
+        self.detach(inode);
+        Ok(())
+    }
+
+    pub fn rename(&mut self, id: NodeId, parent: NodeId, name: &str) -> Result<(), Errno> {
+        self.repair()?;
+        let view = self.client.get(id).ok_or(Errno::ENOENT)?;
+        if view.parent == parent && view.name == name {
+            return Ok(());
+        }
+        let target = self.client.lookup(parent, name);
+        match target.as_ref().map(|t| (view.kind, t.kind)) {
+            Some((Kind::File, Kind::Folder)) => return Err(Errno::EISDIR),
+            Some((Kind::Folder, Kind::File)) => return Err(Errno::ENOTDIR),
+            _ => {}
+        }
+        let inode = self.inode(&view);
+        let replaced = target.as_ref().and_then(|t| self.known_inode(t.id));
+        self.client.rename(&mut self.disk, id, parent, name).map_err(|e| self.failed(e))?;
+        self.detach(replaced);
+        if let Some(target) = target
+            && self.client.get(id).is_none()
+        {
+            // Saved through a temporary file: it became a new version of the
+            // target. For the kernel, the temporary file has moved there.
+            self.assign(target.id, inode);
+            if self.files.contains_key(&inode) {
+                let handle = self.client.open(target.id).map_err(|e| self.failed(e))?;
+                let f = self.files.get_mut(&inode).expect("checked");
+                f.node = target.id;
+                f.handle = handle;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Shared {
+    pub fn open(folder: &Path, remote: Remote) -> io::Result<Self> {
+        let mut disk = Disk::open(folder)?;
+        let started = Client::start(&mut disk, remote.device(), Limits::default());
+        let (client, lost) = started.map_err(|_| io::Error::other("the local database can't be read"))?;
+        let state = State {
+            installation: disk.identity()?,
+            server: disk.db().setting("server")?.and_then(|id| id.try_into().ok()),
+            lost: lost.into_iter().map(|c| disk.pending_path(c)).collect(),
+            client,
+            disk,
+            folder: folder.to_owned(),
+            broken: false,
+            problem: None,
+            published: String::new(),
+            files: HashMap::new(),
+            uses: HashMap::new(),
+            next_use: 0,
+            inodes: HashMap::new(),
+            nodes: HashMap::new(),
+            next_inode: FREE_INODES,
+        };
+        Ok(Self { state: Mutex::new(state), changed: Condvar::new(), remote, ended: AtomicBool::new(false) })
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|_| {
+            // Going on with half-changed memory could damage files.
+            eprintln!("a file operation has crashed");
+            std::process::abort()
+        })
+    }
+
+    pub fn status(&self) -> String {
+        crate::status::text(&self.lock())
+    }
+
+    /// Makes everything durable and stops the background work.
+    pub fn end(&self) -> io::Result<()> {
+        self.ended.store(true, Ordering::Relaxed);
+        self.changed.notify_all();
+        let mut state = self.lock();
+        let result = state.flush();
+        crate::status::publish(&mut state);
+        result.map_err(|e| io::Error::from_raw_os_error(e.into()))
+    }
+
+    /// Like `State::flush`, but programs don't have to wait for the disk.
+    pub fn flush(&self) -> Result<(), Errno> {
+        let (pending, contents) = {
+            let state = self.lock();
+            (state.disk.pending(), state.client.unsynced_contents())
+        };
+        // Only a head start: whatever is missing or fails here comes again below.
+        let _ = pending.sync(&contents);
+        self.lock().flush()
+    }
+
+    /// Opens a file, downloading it if necessary.
+    pub fn open_inode(&self, inode: u64, writes: bool, empty: bool) -> Result<u64, Errno> {
+        loop {
+            let opened = self.lock().try_open(inode, writes, empty)?;
+            match opened {
+                Ok(fh) => return Ok(fh),
+                Err((node, content)) => self.download(node, content).map_err(|e| {
+                    eprintln!("download failed: {e}");
+                    errno(e)
+                })?,
+            }
+        }
+    }
+
+    /// Whether opening this file would need the network.
+    pub fn is_local(&self, inode: u64) -> bool {
+        let state = self.lock();
+        state.files.contains_key(&inode)
+            || state.view(inode).is_ok_and(|v| v.content.is_none_or(|c| state.disk.open_content(c).is_some()))
+    }
+
+    fn download(&self, node: NodeId, content: Content) -> io::Result<()> {
+        let (path, file) = self.lock().disk.download()?;
+        let fetch = || {
+            let mut offset = 0;
+            while offset < content.size {
+                let request = ReadRequest { node, content, offset };
+                // One more attempt, in case only this connection broke.
+                let bytes = self.remote.read(request).or_else(|_| self.remote.read(request));
+                let bytes = bytes.map_err(io::Error::other)?;
+                if bytes.is_empty() {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                file.write_all_at(&bytes, offset)?;
+                offset += bytes.len() as u64;
+            }
+            if hash_file(&file)? != content {
+                return Err(io::Error::other("the received content is damaged"));
+            }
+            file.sync_all()?;
+            self.lock().disk.add_to_cache(&path, content)
+        };
+        fetch().inspect_err(|_| {
+            let _ = fs::remove_file(&path);
+        })
+    }
+
+    /// Makes what was written so far the new content of the file.
+    pub fn save(&self, inode: u64) -> Result<(), Errno> {
+        for attempt in 0.. {
+            let mut state = self.lock();
+            let Some(f) = state.files.get(&inode).filter(|f| f.dirty && !f.detached) else {
+                return Ok(());
+            };
+            let (file, writes) = (f.file.clone(), f.writes);
+            if attempt == 2 {
+                // Someone keeps writing. Hold them up this time.
+                let content = hash_file(&file).map_err(errno)?;
+                return state.store(inode, content);
+            }
+            drop(state);
+            let content = hash_file(&file).map_err(errno)?;
+            let mut state = self.lock();
+            match state.files.get(&inode) {
+                Some(f) if f.dirty && !f.detached && f.writes == writes => return state.store(inode, content),
+                _ => {}
+            }
+        }
+        unreachable!("the third attempt always returns")
+    }
+
+    pub fn release(&self, fh: u64) -> Result<(), Errno> {
+        let inode = self.lock().inode_of(fh)?;
+        let saved = self.save(inode);
+        let mut state = self.lock();
+        let used = state.uses.remove(&fh).ok_or(Errno::EBADF)?;
+        let f = state.files.get_mut(&inode).ok_or(Errno::EBADF)?;
+        f.users -= 1;
+        f.writers -= usize::from(used.writes);
+        if f.users == 0 {
+            let f = state.files.remove(&inode).expect("just used");
+            if let Some(copy) = f.copy {
+                if f.detached {
+                    let _ = fs::remove_file(copy);
+                } else {
+                    // It could not be saved, so at least keep it.
+                    state.disk.set_aside(&copy).map_err(errno)?;
+                }
+            }
+        }
+        self.changed.notify_all();
+        saved
+    }
+}

@@ -3,9 +3,15 @@
 //! Content is made durable first; one database transaction then makes the
 //! change valid. Nothing is answered before that transaction is durable.
 
-use crate::disk::{Disk, Result};
+use crate::disk::{Result, ServerDisk};
+use crate::places::Places;
 use crate::protocol::*;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Enough for a client to go on; it asks again for the rest.
+const MAX_OFFSETS: usize = 1_000;
+const MAX_NAME: usize = 255;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -27,13 +33,17 @@ pub struct ServerState {
     pub next_node: u32,
     pub nodes: BTreeMap<NodeId, Node>,
     /// Content that is completely and durably stored.
-    pub contents: BTreeSet<Hash>,
+    pub contents: BTreeSet<Content>,
     /// Every content a file ever had.
-    pub versions: BTreeSet<(NodeId, Seq, Hash)>,
+    pub versions: BTreeSet<(NodeId, Seq, Content)>,
     pub applied: BTreeMap<ChangeId, Outcome>,
     /// New nodes that turned out to exist already. Clients may still use the
     /// ID they picked until they learn about it.
     pub merged: BTreeMap<NodeId, NodeId>,
+    /// The data folder each device was first used with.
+    pub installations: BTreeMap<u32, Id>,
+    /// Where the nodes are that are not deleted.
+    places: Places,
 }
 
 impl Default for ServerState {
@@ -44,6 +54,7 @@ impl Default for ServerState {
             name: String::new(),
             kind: Kind::Folder,
             content: None,
+            attributes: Attributes::default(),
             deleted: false,
             content_version: 0,
             place_version: 0,
@@ -57,18 +68,21 @@ impl Default for ServerState {
             versions: BTreeSet::new(),
             applied: BTreeMap::new(),
             merged: BTreeMap::new(),
+            installations: BTreeMap::new(),
+            places: Places::default(),
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServerWrite {
     Counters { seq: Seq, next_node: u32 },
     Node(Node),
-    Content(Hash),
-    Version(NodeId, Seq, Hash),
+    Content(Content),
+    Version(NodeId, Seq, Content),
     Applied(ChangeId, Outcome),
     Merged(NodeId, NodeId),
+    Installation(u32, Id),
 }
 
 impl ServerState {
@@ -79,7 +93,12 @@ impl ServerState {
                 self.next_node = *next_node;
             }
             ServerWrite::Node(n) => {
-                self.nodes.insert(n.id, n.clone());
+                if let Some(old) = self.nodes.insert(n.id, n.clone()) {
+                    self.places.remove(old.parent, &old.name, old.id);
+                }
+                if !n.deleted {
+                    self.places.add(n.parent, &n.name, n.id);
+                }
             }
             ServerWrite::Content(h) => {
                 self.contents.insert(*h);
@@ -93,27 +112,22 @@ impl ServerState {
             ServerWrite::Merged(from, to) => {
                 self.merged.insert(*from, *to);
             }
+            ServerWrite::Installation(device, id) => {
+                self.installations.insert(*device, *id);
+            }
         }
     }
-}
-
-struct Staged {
-    size: u64,
-    parts: BTreeMap<u64, Vec<u8>>,
 }
 
 pub struct Server {
     state: ServerState,
     limits: Limits,
-    /// Uploads in progress. Losing them only costs time.
-    staged: BTreeMap<Hash, Staged>,
+    /// Received parts of uploads in progress. Losing them only costs time.
+    staged: BTreeMap<Content, BTreeSet<u64>>,
 }
 
 impl Server {
-    pub fn start<D>(disk: &mut D, limits: Limits) -> Result<Self>
-    where
-        D: Disk<State = ServerState, Write = ServerWrite>,
-    {
+    pub fn start(disk: &mut impl ServerDisk, limits: Limits) -> Result<Self> {
         let state = disk.load()?;
         // The loaded state may still be waiting to reach the disk.
         disk.sync_db()?;
@@ -124,24 +138,72 @@ impl Server {
         &self.state
     }
 
-    /// Handles one request of an authenticated device.
-    pub fn handle<D>(
+    /// Handles everything one authenticated device sent at once.
+    pub fn exchange(
         &mut self,
-        disk: &mut D,
+        disk: &mut impl ServerDisk,
+        own_id: Id,
+        may_write: bool,
+        device: u32,
+        envelope: Envelope,
+    ) -> Result<Reply> {
+        if let Some(halt) = self.mismatch(own_id, device, &envelope) {
+            return Ok(Reply::Halt(halt));
+        }
+        if !self.state.installations.contains_key(&device) {
+            let write = ServerWrite::Installation(device, envelope.installation);
+            disk.commit(std::slice::from_ref(&write))?;
+            disk.sync_db()?;
+            self.state.apply(&write);
+        }
+        let mut responses = Vec::new();
+        for request in envelope.requests {
+            responses.extend(self.handle(disk, may_write, device, request)?);
+        }
+        Ok(Reply::Ok { server: own_id, seq: self.state.seq, responses })
+    }
+
+    /// Both sides count on numbers never being used twice. After a reset or a
+    /// restored backup that no longer holds, and a new change could be mistaken
+    /// for an old one.
+    fn mismatch(&self, own_id: Id, device: u32, envelope: &Envelope) -> Option<Halt> {
+        let first = ChangeId { device, number: 0 };
+        let last = ChangeId { device, number: u64::MAX };
+        if envelope.server.is_some_and(|id| id != own_id) {
+            Some(Halt::OtherServer)
+        } else if self.state.installations.get(&device).is_some_and(|id| *id != envelope.installation) {
+            Some(Halt::OtherInstallation)
+        } else if envelope.cursor > self.state.seq {
+            Some(Halt::ServerIsOlder)
+        } else if self.state.applied.range(first..=last).any(|(id, _)| id.number >= envelope.next_change) {
+            Some(Halt::ClientIsOlder)
+        } else {
+            None
+        }
+    }
+
+    /// Whether this content is, or once was, the content of this file.
+    pub fn has_version(&self, node: NodeId, content: Content) -> bool {
+        let first = (node, 0, Content { hash: [0; 32], size: 0 });
+        self.state.versions.range(first..).take_while(|v| v.0 == node).any(|v| v.2 == content)
+    }
+
+    /// Handles one request of an authenticated device.
+    pub fn handle(
+        &mut self,
+        disk: &mut impl ServerDisk,
         may_write: bool,
         device: u32,
         request: Request,
-    ) -> Result<Option<Response>>
-    where
-        D: Disk<State = ServerState, Write = ServerWrite>,
-    {
+    ) -> Result<Option<Response>> {
         Ok(match request {
             Request::Feed { since } => Some(self.feed(since)),
-            Request::Offer { content, size } => {
-                Some(Response::Missing { content, offsets: self.missing(content, size) })
-            }
-            Request::Part { content, size, offset, bytes } => {
-                self.receive(content, size, offset, bytes);
+            Request::Offer { content } if !may_write => Some(Response::Denied { content }),
+            Request::Offer { content } => Some(Response::Missing { content, offsets: self.missing(content) }),
+            Request::Part { content, offset, bytes } => {
+                if may_write {
+                    self.receive(disk, content, offset, &bytes)?;
+                }
                 None
             }
             Request::Commit { changes } => Some(Response::Results(self.commit(disk, may_write, device, changes)?)),
@@ -149,6 +211,9 @@ impl Server {
     }
 
     fn feed(&self, since: Seq) -> Response {
+        if since >= self.state.seq {
+            return Response::Feed { since, upto: since, nodes: Vec::new() };
+        }
         let mut nodes: Vec<&Node> = self.state.nodes.values().filter(|n| n.seq > since).collect();
         nodes.sort_by_key(|n| n.seq);
         let complete = nodes.len() <= self.limits.feed_nodes;
@@ -162,62 +227,46 @@ impl Server {
         (0..size.max(1)).step_by(self.limits.part_size as usize)
     }
 
-    fn missing(&self, content: Hash, size: u64) -> Vec<u64> {
+    fn missing(&self, content: Content) -> Vec<u64> {
         if self.state.contents.contains(&content) {
             return Vec::new();
         }
-        let staged = self.staged.get(&content).filter(|s| s.size == size);
-        self.offsets(size).filter(|o| staged.is_none_or(|s| !s.parts.contains_key(o))).collect()
+        let staged = self.staged.get(&content);
+        self.offsets(content.size).filter(|o| staged.is_none_or(|s| !s.contains(o))).take(MAX_OFFSETS).collect()
     }
 
-    fn receive(&mut self, content: Hash, size: u64, offset: u64, bytes: Vec<u8>) {
+    fn receive(&mut self, disk: &mut impl ServerDisk, content: Content, offset: u64, bytes: &[u8]) -> Result<()> {
         let part = self.limits.part_size;
-        let expected = size.saturating_sub(offset).min(part);
-        let in_range = offset == 0 || offset < size;
+        let expected = content.size.saturating_sub(offset).min(part);
+        let in_range = offset == 0 || offset < content.size;
         if self.state.contents.contains(&content)
             || !in_range
             || !offset.is_multiple_of(part)
             || bytes.len() as u64 != expected
         {
-            return;
+            return Ok(());
         }
-        let staged = self.staged.entry(content).or_insert_with(|| Staged { size, parts: BTreeMap::new() });
-        if staged.size == size {
-            staged.parts.insert(offset, bytes);
-        }
+        disk.put_part(content, offset, bytes)?;
+        self.staged.entry(content).or_default().insert(offset);
+        Ok(())
     }
 
-    /// Checks a complete upload and makes it durable.
-    fn store<D>(&mut self, disk: &mut D, content: Hash) -> Result<bool>
-    where
-        D: Disk<State = ServerState, Write = ServerWrite>,
-    {
-        let Some(size) = self.staged.get(&content).map(|s| s.size) else {
-            return Ok(false);
-        };
-        if !self.missing(content, size).is_empty() {
+    /// Checks a complete upload.
+    fn finish(&mut self, disk: &mut impl ServerDisk, content: Content) -> Result<bool> {
+        if !self.staged.contains_key(&content) || !self.missing(content).is_empty() {
             return Ok(false);
         }
-        let staged = self.staged.remove(&content).expect("checked above");
-        let bytes: Vec<u8> = staged.parts.into_values().flatten().collect();
-        if Hash::of(&bytes) != content {
-            return Ok(false);
-        }
-        disk.put_content(content, &bytes)?;
-        disk.sync_content(content)?;
-        Ok(true)
+        self.staged.remove(&content);
+        disk.finish_upload(content)
     }
 
-    fn commit<D>(
+    fn commit(
         &mut self,
-        disk: &mut D,
+        disk: &mut impl ServerDisk,
         may_write: bool,
         device: u32,
         changes: Vec<Change>,
-    ) -> Result<Vec<(ChangeId, Outcome)>>
-    where
-        D: Disk<State = ServerState, Write = ServerWrite>,
-    {
+    ) -> Result<Vec<(ChangeId, Outcome)>> {
         let mut results = Vec::with_capacity(changes.len());
         let mut runnable = Vec::new();
         let mut stored = BTreeSet::new();
@@ -235,7 +284,7 @@ impl Server {
                 && !self.state.contents.contains(&content)
                 && !stored.contains(&content)
             {
-                if !self.store(disk, content)? {
+                if !self.finish(disk, content)? {
                     results.push((change.id, Outcome::NeedContent));
                     continue;
                 }
@@ -245,6 +294,9 @@ impl Server {
         }
         if runnable.is_empty() {
             return Ok(results);
+        }
+        if !stored.is_empty() {
+            disk.sync_uploads()?;
         }
 
         let mut tx = Tx::new(&self.state, device);
@@ -273,7 +325,7 @@ struct Tx<'a> {
     seq: Seq,
     next_node: u32,
     nodes: BTreeMap<NodeId, Node>,
-    versions: Vec<(NodeId, Seq, Hash)>,
+    versions: Vec<(NodeId, Seq, Content)>,
     merged: BTreeMap<NodeId, NodeId>,
     /// Nodes this batch is about to move or delete. Their old names are free,
     /// which makes swapping two names work.
@@ -321,13 +373,16 @@ impl<'a> Tx<'a> {
         self.seq
     }
 
-    fn live(&self) -> impl Iterator<Item = &Node> {
-        let old = self.state.nodes.values().filter(|n| !self.nodes.contains_key(&n.id));
-        self.nodes.values().chain(old).filter(|n| !n.deleted && n.id != ROOT)
+    fn occupant(&self, parent: NodeId, name: &str, except: NodeId) -> Option<&Node> {
+        let old = self.state.places.named(parent, name).filter(|id| !self.nodes.contains_key(id));
+        let old = old.map(|id| &self.state.nodes[&id]);
+        let new = self.nodes.values().filter(|n| !n.deleted && n.parent == parent && n.name == name);
+        new.chain(old).find(|n| n.id != except && n.id != ROOT && !self.leaving.contains(&n.id))
     }
 
-    fn occupant(&self, parent: NodeId, name: &str, except: NodeId) -> Option<&Node> {
-        self.live().find(|n| n.parent == parent && n.name == name && n.id != except && !self.leaving.contains(&n.id))
+    fn is_filled(&self, folder: NodeId) -> bool {
+        self.state.places.inside(folder).any(|id| !self.nodes.contains_key(&id))
+            || self.nodes.values().any(|n| !n.deleted && n.parent == folder)
     }
 
     fn free_name(&self, parent: NodeId, name: &str, id: NodeId) -> String {
@@ -335,9 +390,11 @@ impl<'a> Tx<'a> {
             return name.to_owned();
         }
         let (stem, ext) = match name.rfind('.') {
-            Some(dot) if dot > 0 => name.split_at(dot),
+            Some(dot) if dot > 0 && name.len() - dot <= 32 => name.split_at(dot),
             _ => (name, ""),
         };
+        // Leaves room for what is added below.
+        let stem = &stem[..stem.floor_char_boundary(MAX_NAME - 32 - 48)];
         (1..)
             .map(|n| match n {
                 1 => format!("{stem} (conflict, device {}){ext}", self.device),
@@ -362,9 +419,19 @@ impl<'a> Tx<'a> {
     }
 
     fn one(&mut self, change: Change) -> Outcome {
+        if let Action::Create { name, .. } | Action::Move { name, .. } = &change.action
+            && !is_valid_name(name)
+        {
+            return Outcome::Refused(Refusal::InvalidName);
+        }
         match change.action {
-            Action::Create { parent, name, kind, content } => self.create(change.node, parent, name, kind, content),
-            Action::SetContent { base, content } => self.set_content(change.node, base, content),
+            Action::Create { parent, name, kind, content, attributes } => {
+                self.create(change.node, parent, name, kind, content, attributes)
+            }
+            Action::SetContent { base, content, attributes } => {
+                self.set_content(change.node, base, content, attributes)
+            }
+            Action::SetAttributes { base, attributes } => self.set_attributes(change.node, base, attributes),
             Action::Move { base, parent, name } => self.move_to(change.node, base, parent, name),
             Action::Delete { base } => self.delete(change.node, base),
         }
@@ -381,9 +448,18 @@ impl<'a> Tx<'a> {
         }
     }
 
-    fn create(&mut self, id: NodeId, parent: NodeId, name: String, kind: Kind, content: Option<Hash>) -> Outcome {
+    fn create(
+        &mut self,
+        id: NodeId,
+        parent: NodeId,
+        name: String,
+        kind: Kind,
+        content: Option<Content>,
+        attributes: Attributes,
+    ) -> Outcome {
         let parent = self.resolve(parent);
-        if self.get(parent).is_none_or(|p| p.kind != Kind::Folder) || self.get(id).is_some() {
+        let fits = content.is_some() == (kind == Kind::File);
+        if !fits || self.get(parent).is_none_or(|p| p.kind != Kind::Folder) || self.get(id).is_some() {
             return Outcome::Refused(Refusal::UnknownNode);
         }
         self.revive(parent);
@@ -406,6 +482,7 @@ impl<'a> Tx<'a> {
             name,
             kind,
             content,
+            attributes,
             deleted: false,
             content_version: version,
             place_version: version,
@@ -413,12 +490,23 @@ impl<'a> Tx<'a> {
         }))
     }
 
-    fn set_content(&mut self, id: NodeId, base: Seq, content: Hash) -> Outcome {
+    fn set_attributes(&mut self, id: NodeId, base: Seq, attributes: Attributes) -> Outcome {
+        let Some(node) = self.get(id).filter(|n| n.id != ROOT).cloned() else {
+            return Outcome::Refused(Refusal::UnknownNode);
+        };
+        if node.deleted || node.content_version != base || node.attributes == attributes {
+            return Outcome::Done(node);
+        }
+        self.next_seq();
+        Outcome::Done(self.put(Node { attributes, ..node }))
+    }
+
+    fn set_content(&mut self, id: NodeId, base: Seq, content: Content, attributes: Attributes) -> Outcome {
         let Some(node) = self.get(id).filter(|n| n.kind == Kind::File).cloned() else {
             return Outcome::Refused(Refusal::UnknownNode);
         };
         if node.content == Some(content) && !node.deleted {
-            return Outcome::Done(node);
+            return self.set_attributes(id, base, attributes);
         }
         if node.content_version != base && !node.deleted {
             let copy = NodeId { device: 0, number: self.next_node };
@@ -430,6 +518,7 @@ impl<'a> Tx<'a> {
                 id: copy,
                 name,
                 content: Some(content),
+                attributes,
                 content_version: version,
                 place_version: version,
                 ..node.clone()
@@ -445,6 +534,7 @@ impl<'a> Tx<'a> {
         Outcome::Done(self.put(Node {
             name,
             content: Some(content),
+            attributes,
             deleted: false,
             content_version: version,
             place_version,
@@ -491,7 +581,7 @@ impl<'a> Tx<'a> {
         };
         let still_needed = match node.kind {
             Kind::File => node.content_version != base,
-            Kind::Folder => self.live().any(|n| n.parent == id),
+            Kind::Folder => self.is_filled(id),
         };
         self.leaving.remove(&id);
         if node.deleted {
@@ -509,4 +599,10 @@ impl<'a> Tx<'a> {
         self.next_seq();
         Outcome::Done(self.put(Node { deleted: true, ..node }))
     }
+}
+
+/// Other clients show this name as it is, so it must not be able to point
+/// anywhere else.
+fn is_valid_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && name.len() <= MAX_NAME && !name.contains(['/', '\0'])
 }
