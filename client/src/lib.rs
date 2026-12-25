@@ -1,5 +1,6 @@
 //! The client: a normal folder whose files live on the server.
 
+mod cache;
 mod disk;
 mod download;
 mod files;
@@ -8,6 +9,7 @@ mod remote;
 mod status;
 mod sync;
 
+pub use cache::{Policy, parse_size};
 pub use files::Shared;
 pub use folder::mount;
 pub use remote::Remote;

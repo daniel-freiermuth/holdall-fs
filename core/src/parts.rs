@@ -145,6 +145,15 @@ impl Parts {
         self.missing == 0
     }
 
+    /// The part will be removed. Until that is saved, its data must stay.
+    pub fn remove(&mut self, part: u64) {
+        if self.has(part) {
+            self.bits[(part / 8) as usize] &= !(1 << (part % 8));
+            self.missing += 1;
+            self.unsaved = true;
+        }
+    }
+
     /// The part was checked and written.
     pub fn add(&mut self, part: u64) {
         if part < self.count && !self.has(part) {
@@ -176,6 +185,8 @@ pub trait PartsDisk {
     fn sync_parts(&self) -> Result<(), Self::Error>;
     /// Replaces what is known about the parts, completely or not at all.
     fn save_known(&self, known: &[u8]) -> Result<(), Self::Error>;
+    /// Frees the space of these parts, which then contain anything.
+    fn free(&self, parts: &[u64]) -> Result<(), Self::Error>;
 }
 
 /// Remembers parts for the next start. More parts may arrive meanwhile.
@@ -183,6 +194,12 @@ pub fn save<D: PartsDisk>(disk: &D, known: &[u8]) -> Result<(), D::Error> {
     // In this order: a part that is known but damaged would never be noticed.
     disk.sync_parts()?;
     disk.save_known(known)
+}
+
+/// Frees the space of parts that `known` doesn't contain any more.
+pub fn save_and_free<D: PartsDisk>(disk: &D, known: &[u8], parts: &[u64]) -> Result<(), D::Error> {
+    save(disk, known)?;
+    disk.free(parts)
 }
 
 #[cfg(test)]

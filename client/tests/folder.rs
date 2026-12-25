@@ -53,6 +53,7 @@ struct World {
     server: Option<Child>,
     /// Where new clients connect to.
     port: u16,
+    cache_size: &'static str,
     clients: BTreeMap<String, Child>,
 }
 
@@ -61,7 +62,7 @@ impl World {
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let mut world = Self { root, server: None, port: 7070, clients: BTreeMap::new() };
+        let mut world = Self { root, server: None, port: 7070, cache_size: "100G", clients: BTreeMap::new() };
         world.start_server();
         world
     }
@@ -93,6 +94,7 @@ impl World {
         }
         let mut command = Command::new(env!("CARGO_BIN_EXE_fileserver-client"));
         command.arg("--server").arg(format!("http://127.0.0.1:{}", self.port)).arg("--token-file").arg(token);
+        command.args(["--cache-size", self.cache_size, "--keep-free", "0"]);
         command.arg("--data").arg(self.data(client)).arg(self.mountpoint(client));
         command
     }
@@ -741,6 +743,132 @@ fn partly_downloaded_files_can_be_changed() {
     wait("the longer file", || fs::read(one.join("file")).is_ok_and(|b| b == longer));
 }
 
+/// What the cache takes on the disk, without pending changes.
+fn cache_size(data: &Path) -> u64 {
+    fn size(folder: &Path) -> u64 {
+        let files = fs::read_dir(folder).unwrap().filter_map(|f| {
+            let path = f.unwrap().path();
+            let meta = fs::metadata(&path).ok()?;
+            Some(if meta.is_dir() { size(&path) } else { meta.blocks() * 512 })
+        });
+        files.sum()
+    }
+    size(&data.join("cache")) + size(&data.join("partial"))
+}
+
+#[test]
+fn the_cache_keeps_its_limit_and_what_was_used_last() {
+    if !isolated("the_cache_keeps_its_limit_and_what_was_used_last") {
+        return;
+    }
+    const MB: usize = 1024 * 1024;
+    let mut world = World::new("limit");
+    world.cache_size = "10M";
+    let one = world.start("one");
+    let contents: Vec<Vec<u8>> = (0..12).map(|n| noise(100 + n, MB)).collect();
+    for (n, bytes) in contents.iter().enumerate() {
+        fs::write(one.join(n.to_string()), bytes).unwrap();
+    }
+    world.wait_until_safe("one");
+    wait("the cache to shrink", || cache_size(&world.data("one")) <= 10 * MB as u64);
+    let two = world.start("two");
+    wait("the files", || fs::read_dir(&two).unwrap().count() == 12);
+    let read = |n: usize| assert!(fs::read(two.join(n.to_string())).unwrap() == contents[n], "{n} differs");
+    let cached = |n: usize| {
+        let name = blake3_name(&contents[n]);
+        world.data("two").join("cache").join(&name[..2]).join(format!("{name}.{MB}")).exists()
+    };
+    (0..9).for_each(read);
+    sleep(Duration::from_millis(1100));
+    read(0);
+    sleep(Duration::from_secs(6));
+    (9..12).for_each(read);
+    wait("old files to go", || cache_size(&world.data("two")) <= 10 * MB as u64);
+    assert!(cached(0) && cached(11), "used last");
+    assert!(!cached(1), "unused for longest");
+    (0..12).for_each(read);
+
+    // What is there from before counts after a start with a lower limit.
+    world.kill("two");
+    world.cache_size = "4M";
+    let two = world.start("two");
+    wait("the cache to shrink", || cache_size(&world.data("two")) <= 4 * MB as u64);
+
+    // Pending changes don't count and never go.
+    world.kill_server();
+    let new: Vec<Vec<u8>> = (0..20).map(|n| noise(200 + n, MB)).collect();
+    for (n, bytes) in new.iter().enumerate() {
+        fs::write(two.join(format!("new{n}")), bytes).unwrap();
+    }
+    sleep(Duration::from_secs(8));
+    for (n, bytes) in new.iter().enumerate() {
+        assert!(fs::read(two.join(format!("new{n}"))).unwrap() == *bytes, "pending file {n} differs");
+    }
+    world.start_server();
+    world.wait_until_safe("two");
+    wait("all files", || (0..20).all(|n| fs::read(one.join(format!("new{n}"))).is_ok_and(|b| b == new[n])));
+}
+
+#[test]
+fn a_movie_larger_than_the_cache_can_be_played() {
+    if !isolated("a_movie_larger_than_the_cache_can_be_played") {
+        return;
+    }
+    const MB: usize = 1024 * 1024;
+    let mut world = World::new("larger");
+    let one = world.start("one");
+    let movie = noise(7, 80 * MB);
+    fs::write(one.join("movie"), &movie).unwrap();
+    world.wait_until_safe("one");
+    world.cache_size = "10M";
+    let mut largest = 0;
+    let mut two = world.start("two");
+    wait("the movie", || two.join("movie").exists());
+    let mut file = File::open(two.join("movie")).unwrap();
+    for (n, part) in movie.chunks(MB).enumerate() {
+        if n == 50 {
+            // What was dropped must not come back as zeros.
+            drop(file);
+            world.kill("two");
+            two = world.start("two");
+            file = File::open(two.join("movie")).unwrap();
+            file.seek(SeekFrom::Start((n * MB) as u64)).unwrap();
+        }
+        let mut bytes = vec![0; MB];
+        file.read_exact(&mut bytes).unwrap();
+        assert!(bytes == part, "megabyte {n} differs");
+        // Another program jumps around in what may just be going.
+        let mut other = File::open(two.join("movie")).unwrap();
+        for back in [1, 7, 15, 30] {
+            let at = n.saturating_sub(back) * MB;
+            other.seek(SeekFrom::Start(at as u64)).unwrap();
+            other.read_exact(&mut bytes).unwrap();
+            assert!(bytes == movie[at..][..MB], "megabyte {n} - {back} differs");
+        }
+        largest = largest.max(cache_size(&world.data("two")));
+        sleep(Duration::from_millis(100));
+    }
+    assert!(largest < 60 * MB as u64, "the cache took {largest} bytes");
+    drop(file);
+    // Changing it needs all of it at once, whatever the limit says.
+    let mut both = File::options().read(true).write(true).open(two.join("movie")).unwrap();
+    // Cleaning pauses for 10 s if it couldn't help.
+    sleep(Duration::from_secs(17));
+    let name = format!("{}.{}", blake3_name(&movie), movie.len());
+    let complete = world.data("two").join("cache").join(&name[..2]).join(name);
+    assert!(complete.exists(), "an open file was removed");
+    both.write_all(b"new").unwrap();
+    drop(both);
+    let changed = [b"new", &movie[3..]].concat();
+    world.wait_until_safe("two");
+    assert!(fs::read(two.join("movie")).unwrap() == changed);
+    wait_or(
+        "the cache to shrink",
+        || cache_size(&world.data("two")) <= 10 * MB as u64,
+        || cache_size(&world.data("two")).to_string(),
+    );
+}
+
 /// Forwards connections to the server and damages large answers.
 fn damaging_proxy(port: u16) {
     let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
@@ -808,15 +936,38 @@ fn a_token_works_with_one_data_folder_only() {
     assert!(message.contains("belongs to another data folder"), "{message}");
 }
 
+/// Creates this folder on a disk of 30 MB.
+fn small_disk(folder: &Path) {
+    fs::create_dir(folder).unwrap();
+    let mount = ["-t", "tmpfs", "-o", "size=30m", "small"];
+    assert!(Command::new("mount").args(mount).arg(folder).status().unwrap().success());
+}
+
+#[test]
+fn downloaded_content_makes_room_on_a_full_disk() {
+    if !isolated("downloaded_content_makes_room_on_a_full_disk") {
+        return;
+    }
+    let mut world = World::new("room");
+    small_disk(&world.data("one"));
+    let one = world.start("one");
+    let (old, new) = (noise(8, 15_000_000), noise(9, 20_000_000));
+    fs::write(one.join("old"), &old).unwrap();
+    world.wait_until_safe("one");
+    fs::write(one.join("new"), &new).unwrap();
+    assert!(fs::read(one.join("new")).unwrap() == new);
+    world.wait_until_safe("one");
+    assert!(fs::read(one.join("old")).unwrap() == old);
+    assert!(fs::read(one.join("new")).unwrap() == new);
+}
+
 #[test]
 fn a_full_disk_is_reported_and_harms_nothing() {
     if !isolated("a_full_disk_is_reported_and_harms_nothing") {
         return;
     }
     let mut world = World::new("full");
-    fs::create_dir(world.data("one")).unwrap();
-    let mount = ["-t", "tmpfs", "-o", "size=30m", "small"];
-    assert!(Command::new("mount").args(mount).arg(world.data("one")).status().unwrap().success());
+    small_disk(&world.data("one"));
     let one = world.start("one");
     fs::write(one.join("small"), "kept").unwrap();
     fs::write(one.join("large"), vec![1; 5_000_000]).unwrap();
@@ -824,6 +975,10 @@ fn a_full_disk_is_reported_and_harms_nothing() {
     let error = fs::write(one.join("large"), vec![2; 60_000_000]).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::StorageFull);
     assert_eq!(fs::read(one.join("small")).unwrap(), b"kept");
+    // It must not stay full: uploading frees the space again.
+    world.wait_until_safe("one");
+    fs::write(one.join("next"), noise(10, 15_000_000)).unwrap();
+    assert!(fs::read(one.join("next")).unwrap() == noise(10, 15_000_000));
 
     world.kill("one");
     let one = world.start("one");

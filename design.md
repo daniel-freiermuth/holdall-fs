@@ -243,8 +243,11 @@ It is available as a desktop icon and a command, with details for each file. A n
 - **Partly downloaded files survive a restart.** Which parts are there is noted only after they are safely on disk, so a power cut can't leave a damaged part that counts as good.
 - **Changed while reading:** an open file continues with the version it started with.
 - **Editing a large file that isn't cached:** version 1 downloads it completely first. At 1 MB/s that is slow, but it is simple and rare in our use.
-- **Cache policy:** maximum size, minimum free space and "always keep here". Otherwise the files unused for longest are removed first. Rules per folder can follow later.
-- **Disk full:** the cache is emptied first. If that isn't enough, saving fails with the normal "disk full" error.
+- **Cache policy:** maximum size (`--cache-size`, 100 GB) and minimum free space (`--keep-free`, 5 GB). The files unused for longest are removed first. "Always keep here" and rules per folder can follow later.
+- **Only confirmed content can be removed.** Pending changes are in another folder that the cleaning never looks at. They don't count towards the maximum size.
+- **A movie larger than the cache** can be played: parts that were already watched are dropped while it plays. The client first notes durably that a part is gone and only then frees its space, so it can never show zeros as content.
+- **Exceptions:** files that are open completely, or open for writing, stay until they are closed, even above the limit.
+- **Disk full:** the cache is emptied first. If that isn't enough, saving fails with the normal "disk full" error. Programs can't use the last 8 MB: the database needs them to confirm uploads, which is what frees space again.
 - **Thumbnails:** the server creates them and the client provides them to the file browser. Search tools are asked to skip the folder.
 
 ### Millions of files

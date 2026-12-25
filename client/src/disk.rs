@@ -1,17 +1,112 @@
+use crate::cache::{Cache, Item, Place};
 use fileserver_core::client::{ClientState, ClientWrite};
 use fileserver_core::disk::{ClientDisk, Database, Result, Stopped};
 use fileserver_core::protocol::{Content, Id};
-use fileserver_storage::{Contents, Db};
+use fileserver_storage::{Contents, Db, parse_name};
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 /// A finished working copy.
 pub struct Saved {
     pub path: PathBuf,
     pub content: Content,
+}
+
+/// What can be removed at any time, because the server has it.
+pub struct Store {
+    whole: Contents,
+    partial: PathBuf,
+}
+
+impl Store {
+    fn partial_path(&self, content: Content) -> PathBuf {
+        let path = self.whole.path(content);
+        self.partial.join(path.file_name().expect("contents have names"))
+    }
+
+    /// The file that collects the parts, where to remember which are there,
+    /// and which were there last time.
+    pub fn open_download(&self, content: Content) -> io::Result<(File, PathBuf, Option<Vec<u8>>)> {
+        let path = self.partial_path(content);
+        let known = path.with_added_extension("known");
+        let file = File::options().read(true).write(true).create(true).truncate(false).open(&path)?;
+        touch(&file);
+        if content.size > 0 && file.metadata()?.len() == content.size {
+            let saved = match fs::read(&known) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                saved => Some(saved?),
+            };
+            return Ok((file, known, saved));
+        }
+        // A new file. What is known about an older one doesn't apply to it,
+        // and must not come back after a power cut.
+        if known.exists() {
+            fs::remove_file(&known)?;
+            File::open(&self.partial)?.sync_all()?;
+        }
+        file.set_len(content.size)?;
+        Ok((file, known, None))
+    }
+
+    /// All parts are there and synced.
+    pub fn finish_download(&self, content: Content) -> io::Result<()> {
+        let path = self.partial_path(content);
+        self.whole.adopt(&path, content)?;
+        match fs::remove_file(path.with_added_extension("known")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn items(&self) -> io::Result<Vec<Item>> {
+        let whole = self.whole.list_with_times()?.into_iter();
+        let mut items: Vec<Item> =
+            whole.map(|(content, used)| Item { content, place: Place::Whole, used, bytes: content.size }).collect();
+        for file in fs::read_dir(&self.partial)? {
+            let file = file?;
+            let Some(content) = file.file_name().to_str().and_then(parse_name) else { continue };
+            match file.metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                data => {
+                    let data = data?;
+                    let (used, bytes) = (data.modified()?, data.blocks() * 512);
+                    items.push(Item { content, place: Place::Partial, used, bytes });
+                }
+            }
+        }
+        Ok(items)
+    }
+
+    pub fn remove(&self, content: Content, place: Place) -> io::Result<()> {
+        match place {
+            Place::Whole => fs::remove_file(self.whole.path(content)),
+            Place::Partial => {
+                let path = self.partial_path(content);
+                fs::remove_file(&path)?;
+                match fs::remove_file(path.with_added_extension("known")) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                    _ => Ok(()),
+                }
+            }
+        }
+    }
+}
+
+/// Remembers that a file was used, for `Item::used`.
+fn touch(file: &File) {
+    let now = SystemTime::now();
+    let recent = file
+        .metadata()
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age < Duration::from_secs(1)));
+    if !recent {
+        // Without it, the file is only removed too early.
+        let _ = file.set_modified(now);
+    }
 }
 
 /// ```text
@@ -26,21 +121,23 @@ pub struct Disk {
     folder: PathBuf,
     db: Db<ClientWrite>,
     pending: Arc<Contents>,
-    cache: Contents,
+    pub store: Arc<Store>,
+    pub cache: Arc<Cache>,
     next_file: u64,
     /// Why the last operation was stopped.
     pub failure: Option<i32>,
 }
 
 impl Disk {
-    pub fn open(folder: &Path) -> io::Result<Self> {
+    pub fn open(folder: &Path, cache: Arc<Cache>) -> io::Result<Self> {
         fs::create_dir_all(folder.join("open"))?;
         fs::create_dir_all(folder.join("recovered"))?;
         fs::create_dir_all(folder.join("partial"))?;
         let mut disk = Self {
             db: Db::open(&folder.join("client.db"))?,
             pending: Arc::new(Contents::open(folder.join("pending"))?),
-            cache: Contents::open(folder.join("cache"))?,
+            store: Arc::new(Store { whole: Contents::open(folder.join("cache"))?, partial: folder.join("partial") }),
+            cache,
             folder: folder.to_owned(),
             next_file: 0,
             failure: None,
@@ -95,46 +192,12 @@ impl Disk {
         }
     }
 
-    fn partial(&self, content: Content) -> PathBuf {
-        let path = self.cache.path(content);
-        self.folder.join("partial").join(path.file_name().expect("contents have names"))
-    }
-
-    /// The file that collects the parts, where to remember which are there,
-    /// and which were there last time.
-    pub fn open_download(&self, content: Content) -> io::Result<(File, PathBuf, Option<Vec<u8>>)> {
-        let path = self.partial(content);
-        let known = path.with_added_extension("known");
-        let file = File::options().read(true).write(true).create(true).truncate(false).open(&path)?;
-        if content.size > 0 && file.metadata()?.len() == content.size {
-            let saved = match fs::read(&known) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                saved => Some(saved?),
-            };
-            return Ok((file, known, saved));
-        }
-        // A new file. What is known about an older one doesn't apply to it,
-        // and must not come back after a power cut.
-        if known.exists() {
-            fs::remove_file(&known)?;
-            File::open(self.folder.join("partial"))?.sync_all()?;
-        }
-        file.set_len(content.size)?;
-        Ok((file, known, None))
-    }
-
-    /// All parts are there and synced.
-    pub fn finish_download(&self, content: Content) -> io::Result<()> {
-        let path = self.partial(content);
-        self.cache.adopt(&path, content)?;
-        match fs::remove_file(path.with_added_extension("known")) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        }
-    }
-
     pub fn open_content(&self, content: Content) -> Option<File> {
-        [&self.pending, &self.cache].into_iter().find_map(|c| File::open(c.path(content)).ok())
+        File::open(self.pending.path(content)).ok().or_else(|| {
+            let file = File::open(self.store.whole.path(content)).ok()?;
+            touch(&file);
+            Some(file)
+        })
     }
 
     pub fn pending(&self) -> Arc<Contents> {
@@ -152,7 +215,9 @@ impl Disk {
             file => {
                 // Without this a power cut could leave a damaged cached file.
                 file?.sync_all()?;
-                self.cache.adopt(&path, content)
+                self.store.whole.adopt(&path, content)?;
+                self.cache.added(content.size);
+                Ok(())
             }
         }
     }

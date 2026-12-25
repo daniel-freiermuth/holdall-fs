@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 43.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 44.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -27,12 +27,6 @@ Order of importance: possible data loss, security, what the current milestone ne
 Nothing in progress.
 
 ## Next
-
-### 2. Limit the cache
-
-- **Why:** every opened file stays on the laptop forever, so its disk fills up.
-- **Done when:** a size limit and a minimum of free space are kept, files not used for longest go first, and pending changes are never removed, also in the simulator.
-- **Includes:** partly downloaded files, which are kept forever too
 
 ### 3. Version for protocol and stored data
 
@@ -109,6 +103,7 @@ Nothing in progress.
 - **35. Regular mutation testing.** Planted bugs showed several gaps in the tests, but were planted by hand. Try `cargo-mutants`. It must restore the source even if a test hangs.
 - **36. Profiling and multithreading.** Measure first where time is spent, e.g. for 18.
 - **42. Damaged content on the server** is noticed when it is read, but only written to the log. It should be reported, and restored from the backup or a client that has it.
+- **43. Reading on a full disk.** If pending changes fill the disk, uploaded files larger than about 4 MB can't be opened until there is space. They could be read without storing them.
 - **37. Review how we use SQLite** against current recommendations: settings, indexes, queries.
 - **38. A folder with 250,000 entries takes 0.65 s to list.** Probably rare.
 

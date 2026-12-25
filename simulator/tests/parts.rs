@@ -1,6 +1,6 @@
 //! Partly downloaded content through crashes and power cuts.
 
-use fileserver_core::parts::{Parts, PartsDisk, save};
+use fileserver_core::parts::{Parts, PartsDisk, save, save_and_free};
 use fileserver_simulator::Rng;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,6 +51,14 @@ impl PartsDisk for Disk {
         *self.known.borrow_mut() = Some(known.to_vec());
         Ok(())
     }
+
+    fn free(&self, parts: &[u64]) -> Result<(), Crash> {
+        for part in parts {
+            self.step()?;
+            self.written.borrow_mut().remove(part);
+        }
+        Ok(())
+    }
 }
 
 fn random_part(rng: &mut Rng) -> u64 {
@@ -63,6 +71,16 @@ fn work(disk: &Disk, parts: &mut Parts, durable: &mut BTreeSet<u64>, rng: &mut R
         if !parts.has(part) {
             disk.write(part)?;
             parts.add(part);
+        }
+        if rng.percent(10) {
+            let unwanted: Vec<u64> = (0..COUNT).filter(|p| parts.has(*p) && rng.percent(40)).collect();
+            for part in &unwanted {
+                parts.remove(*part);
+                durable.remove(part);
+            }
+            if let Some(known) = parts.begin_save() {
+                save_and_free(disk, &known, &unwanted)?;
+            }
         }
         if rng.percent(30)
             && let Some(known) = parts.begin_save()

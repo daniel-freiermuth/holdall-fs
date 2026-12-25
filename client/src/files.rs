@@ -3,7 +3,8 @@
 //! A file opened for writing gets a working copy with the first write. Saving
 //! moves that copy to the pending content; another write starts a new copy.
 
-use crate::disk::{Disk, Saved};
+use crate::cache::{Cache, LEFT_BY_PROGRAMS, Policy};
+use crate::disk::{Disk, Saved, Store};
 use crate::download::Download;
 use crate::remote::Remote;
 use fileserver_core::client::{Client, Error, Handle, Limits, View};
@@ -77,6 +78,9 @@ pub struct Shared {
     state: Mutex<State>,
     pub changed: Condvar,
     pub remote: Remote,
+    pub folder: PathBuf,
+    pub store: Arc<Store>,
+    pub cache: Arc<Cache>,
     pub ended: AtomicBool,
 }
 
@@ -259,6 +263,10 @@ impl State {
         Ok(Ok(self.add_use(inode, writes)))
     }
 
+    pub fn has_open(&self, content: Content) -> bool {
+        self.files.values().any(|f| f.content == Some(content))
+    }
+
     /// This content is complete now.
     pub fn downloaded(&mut self, content: Content) {
         for f in self.files.values_mut() {
@@ -417,9 +425,11 @@ impl State {
 }
 
 impl Shared {
-    pub fn open(folder: &Path, remote: Remote) -> io::Result<Self> {
-        let started = Client::start(Disk::open(folder)?, remote.device(), Limits::default());
+    pub fn open(folder: &Path, remote: Remote, policy: Policy) -> io::Result<Self> {
+        let cache = Arc::new(Cache::new(policy));
+        let started = Client::start(Disk::open(folder, cache.clone())?, remote.device(), Limits::default());
         let (mut client, lost) = started.map_err(|_| io::Error::other("the local database can't be read"))?;
+        let store = client.disk.store.clone();
         let state = State {
             installation: client.disk.identity()?,
             server: client.disk.db().setting("server")?.and_then(|id| id.try_into().ok()),
@@ -438,7 +448,15 @@ impl Shared {
             nodes: HashMap::new(),
             next_inode: FREE_INODES,
         };
-        Ok(Self { state: Mutex::new(state), changed: Condvar::new(), remote, ended: AtomicBool::new(false) })
+        Ok(Self {
+            state: Mutex::new(state),
+            changed: Condvar::new(),
+            remote,
+            folder: folder.to_owned(),
+            store,
+            cache,
+            ended: AtomicBool::new(false),
+        })
     }
 
     pub fn lock(&self) -> MutexGuard<'_, State> {
@@ -524,6 +542,17 @@ impl Shared {
                 };
                 v.content.is_none_or(local)
             }),
+        }
+    }
+
+    pub fn write(&self, fh: u64, offset: u64, data: &[u8]) -> Result<(), Errno> {
+        let write = || {
+            self.check_space(data.len() as u64, LEFT_BY_PROGRAMS).map_err(errno)?;
+            self.lock().write(fh, offset, data)
+        };
+        match write() {
+            Err(e) if i32::from(e) == libc::ENOSPC && self.make_room(data.len() as u64) => write(),
+            result => result,
         }
     }
 

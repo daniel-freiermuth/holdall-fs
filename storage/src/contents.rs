@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// With more files than this, syncing the whole file system is faster.
 const SYNC_ONE_BY_ONE: usize = 16;
@@ -56,6 +57,18 @@ impl Contents {
         }
     }
 
+    /// With the time of the last change.
+    pub fn list_with_times(&self) -> io::Result<Vec<(Content, SystemTime)>> {
+        let mut found = Vec::new();
+        for content in self.list()? {
+            match fs::metadata(self.path(content)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                file => found.push((content, file?.modified()?)),
+            }
+        }
+        Ok(found)
+    }
+
     pub fn list(&self) -> io::Result<Vec<Content>> {
         let mut found = Vec::new();
         for folder in fs::read_dir(&self.root)? {
@@ -67,7 +80,8 @@ impl Contents {
     }
 }
 
-fn parse_name(name: &str) -> Option<Content> {
+/// The reverse of the names in [`Contents::path`].
+pub fn parse_name(name: &str) -> Option<Content> {
     let (hash, size) = name.split_once('.')?;
     Some(Content { hash: *blake3::Hash::from_hex(hash).ok()?.as_bytes(), size: size.parse().ok()? })
 }

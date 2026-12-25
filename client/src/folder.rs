@@ -460,7 +460,7 @@ impl Filesystem for Folder {
         _: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let result = self.shared.lock().write(fh.0, offset, data);
+        let result = self.shared.write(fh.0, offset, data);
         match result {
             Ok(()) => reply.written(data.len() as u32),
             Err(e) => reply.error(e),

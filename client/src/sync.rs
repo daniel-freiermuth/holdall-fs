@@ -128,10 +128,16 @@ impl Shared {
         // Like a normal file system, everything reaches the disk soon.
         let shared = self.clone();
         thread::spawn(move || {
+            let mut cleaned = shared.count_cache().map(|_| ());
             while !shared.ended.load(Ordering::Relaxed) {
                 thread::sleep(PAUSE);
                 let _ = shared.flush();
                 shared.save_downloads();
+                let result = shared.clean_cache();
+                if let (Ok(()), Err(e)) = (&cleaned, &result) {
+                    eprintln!("can't clean up the cache: {e}");
+                }
+                cleaned = result;
                 publish(&mut shared.lock());
             }
         });
