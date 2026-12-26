@@ -3,7 +3,7 @@
 use crate::files::Shared;
 use crate::status::{self, halted};
 use fileserver_core::client::Unknown;
-use fileserver_core::protocol::{Envelope, LONGEST_WAIT, Reply, Request, Seq};
+use fileserver_core::protocol::{Envelope, Halt, LONGEST_WAIT, Reply, Request, Seq};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -47,7 +47,7 @@ impl Shared {
             Envelope {
                 installation: state.installation,
                 server: state.server,
-                reached: known.reached,
+                reached: state.client.reached(),
                 next_change: known.next_change,
                 requests,
             }
@@ -55,8 +55,17 @@ impl Shared {
         let (server, position, responses) = match self.remote.exchange(&envelope)? {
             Reply::Ok { server, position, responses } => (server, position, responses),
             Reply::Halt(halt) => {
-                self.lock().halted = true;
-                return Err(halted(halt).into());
+                let mut state = self.lock();
+                let text = halted(&halt).into();
+                if let Halt::ServerIsOlder(runs) = halt {
+                    state.repair().map_err(|_| "local storage failed")?;
+                    if state.client.server_restored(&runs).is_err() {
+                        state.broken = true;
+                    }
+                } else {
+                    state.halted = true;
+                }
+                return Err(text);
             }
         };
         let mut state = self.lock();
@@ -85,6 +94,7 @@ impl Shared {
 
     /// Returns when to go on if there may be more to do.
     fn exchange(&self) -> Result<Option<Duration>, String> {
+        self.finish_recovery()?;
         let start = Instant::now();
         let durable = self.lock().client.is_durable();
         let requests = self.save_all(true).map_err(|_| "local storage failed")?;
@@ -108,7 +118,8 @@ impl Shared {
             body.push(request);
         }
         let seq = self.send(body)?;
-        Ok((busy || self.lock().client.state().cursor < seq).then_some(pause))
+        let client = &self.lock().client;
+        Ok((busy || client.can_finish_recovery() || client.cursor() < seq).then_some(pause))
     }
 
     /// Fails if the first contact with the server does, which usually means a
@@ -123,7 +134,13 @@ impl Shared {
     /// Fetches something before the rest of the list.
     pub fn find_out(&self, unknown: &Unknown) -> Result<(), String> {
         loop {
-            let requests = self.lock().client.ask(unknown);
+            let requests = {
+                let state = self.lock();
+                if state.client.state().recovery.is_some() {
+                    return Err("the list of the restored server is still being received".into());
+                }
+                state.client.ask(unknown)
+            };
             if requests.is_empty() {
                 return Ok(());
             }
@@ -193,7 +210,7 @@ impl Shared {
                 if state.problem.is_some() {
                     drop(state);
                     thread::sleep(pause);
-                } else if state.announced == Some(state.client.state().cursor) {
+                } else if state.announced == Some(state.client.cursor()) {
                     drop(shared.changed.wait_timeout(state, pause));
                 }
             }

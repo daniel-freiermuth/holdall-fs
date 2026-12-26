@@ -1,0 +1,16 @@
+Test: simulator --test restore a_device_number
+
+A restored server gives a device's number to another one. Its files count as the
+first one's, because they have the same IDs.
+
+--- a/core/src/client/recovery.rs
++++ b/core/src/client/recovery.rs
+@@ -219,7 +219,7 @@
+         let existed = shared(&old) || shared(&new);
+         let same_place = (old.parent, &old.name) == (new.parent, &new.name);
+         let same_content = old.content.is_some() && old.content == new.content;
+-        let same = existed || (id.device != 0 && old.kind == new.kind && (same_place || same_content));
++        let same = existed || id.device != 0 || (id.device != 0 && old.kind == new.kind && (same_place || same_content));
+         same.then_some(new)
+     }
+ 

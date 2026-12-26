@@ -1,14 +1,19 @@
 use crate::cache::{Cache, Item, Place};
+use crate::status::one_line;
 use fileserver_core::client::{ClientState, ClientWrite};
 use fileserver_core::disk::{ClientDisk, Database, Result, Stopped};
 use fileserver_core::protocol::{Content, Id};
-use fileserver_storage::{Contents, Db, Journal, has_one_name, parse_name};
+use fileserver_storage::{Contents, Db, Journal, content_name, has_one_name, parse_name};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write as _};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+/// The list of files that a restored server lacks and that aren't here either.
+const MISSING: &str = "missing files.txt";
 
 /// New content for a file.
 pub enum Saved {
@@ -24,6 +29,10 @@ pub struct Store {
 }
 
 impl Store {
+    pub fn is_intact(&self, content: Content) -> io::Result<bool> {
+        self.whole.is_intact(content)
+    }
+
     fn partial_path(&self, content: Content) -> PathBuf {
         let path = self.whole.path(content);
         self.partial.join(path.file_name().expect("contents have names"))
@@ -133,7 +142,7 @@ fn touch(file: &File) {
 /// cache/     content the server has; may be deleted at any time
 /// partial/   content of which only some parts are here
 /// open/      working copies of files being written
-/// recovered/ working copies left over from a crash
+/// recovered/ working copies left over from a crash, and `MISSING`
 /// ```
 pub struct Disk {
     folder: PathBuf,
@@ -189,10 +198,14 @@ impl Disk {
     /// was saved. It may be damaged, so it must not stand in for a file with the
     /// same content.
     pub fn set_unused_aside(&mut self, contents: Vec<Content>) -> io::Result<()> {
+        let listed = if contents.is_empty() { BTreeSet::new() } else { self.db.contents() };
         for content in contents {
             let path = self.pending.path(content);
             if fs::metadata(&path)?.len() == 0 {
                 fs::remove_file(path)?;
+            } else if listed.contains(&content) && self.pending.is_intact(content)? {
+                // Going on with a restored server was interrupted.
+                self.move_to_cache(content)?;
             } else {
                 self.set_aside(&path)?;
             }
@@ -209,7 +222,72 @@ impl Disk {
     }
 
     pub fn recovered(&self) -> io::Result<Vec<PathBuf>> {
-        fs::read_dir(self.folder.join("recovered"))?.map(|f| Ok(f?.path())).collect()
+        let files = fs::read_dir(self.folder.join("recovered"))?.map(|f| Ok(f?.path()));
+        files.filter(|path| path.as_ref().map_or(true, |p| *p != self.missing_file())).collect()
+    }
+
+    pub fn missing_file(&self) -> PathBuf {
+        self.folder.join("recovered").join(MISSING)
+    }
+
+    /// Each line has a path and the name of the content after a tab.
+    fn read_missing(&self) -> io::Result<BTreeSet<String>> {
+        match fs::read_to_string(self.missing_file()) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+            text => Ok(text?.lines().map(str::to_owned).collect()),
+        }
+    }
+
+    fn write_missing(&self, lines: &BTreeSet<String>) -> io::Result<()> {
+        let path = self.missing_file();
+        if lines.is_empty() {
+            return fs::remove_file(path);
+        }
+        let new = self.folder.join("missing.new");
+        let mut file = File::create(&new)?;
+        lines.iter().try_for_each(|line| writeln!(file, "{line}"))?;
+        file.sync_all()?;
+        fs::rename(new, path)?;
+        File::open(self.folder.join("recovered"))?.sync_all()
+    }
+
+    /// Paths from `note_missing`, without those that another device has brought
+    /// back since.
+    pub fn still_missing(&self) -> Vec<String> {
+        let read = || -> io::Result<BTreeSet<String>> {
+            let mut lines = self.read_missing()?;
+            let before = lines.len();
+            if before > 0 {
+                let there = self.db.contents();
+                let content = |line: &str| line.rsplit_once('\t').and_then(|(_, name)| parse_name(name));
+                lines.retain(|line| content(line).is_none_or(|c| !there.contains(&c)));
+            }
+            if lines.len() != before {
+                self.write_missing(&lines)?;
+            }
+            Ok(lines)
+        };
+        match read() {
+            Ok(lines) => lines.iter().map(|l| l.rsplit_once('\t').map_or(&**l, |(path, _)| path).to_owned()).collect(),
+            Err(e) => vec![format!("unknown, the list can't be used: {e}")],
+        }
+    }
+
+    /// The server may not have it any more. Returns whether it was still there.
+    pub fn move_from_cache(&mut self, content: Content) -> io::Result<bool> {
+        let moved = self.store.whole.separate(content).and_then(|intact| {
+            intact.then(|| self.pending.adopt(&self.store.whole.path(content), content)).transpose()
+        });
+        match moved {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            moved => {
+                let moved = moved?.is_some();
+                if moved {
+                    self.cache.moved_away(content.size);
+                }
+                Ok(moved)
+            }
+        }
     }
 
     pub fn identity(&mut self) -> io::Result<Id> {
@@ -335,5 +413,13 @@ impl ClientDisk for Disk {
 
     fn list_contents(&mut self) -> Result<Vec<Content>> {
         self.pending.list().map_err(|e| self.stop(e))
+    }
+
+    fn note_missing(&mut self, files: &[(String, Content)]) -> Result<()> {
+        let noted = self.read_missing().and_then(|mut lines| {
+            lines.extend(files.iter().map(|(path, content)| format!("{}\t{}", one_line(path), content_name(*content))));
+            self.write_missing(&lines)
+        });
+        noted.map_err(|e| self.stop(e))
     }
 }

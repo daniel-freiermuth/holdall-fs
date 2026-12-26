@@ -235,13 +235,41 @@ The client checks its records when it starts:
 
 ### 3.9 If the server was restored from a backup
 
-The server may then have older data than the clients. Comparing the number of the last change is not enough: other clients soon get a restored server past it. Each start of the server therefore gets a random ID, and clients remember the last change they heard of together with the start that made it. The server knows both, or it is older. Clients that have lost nothing go on normally, the others stop. Numbers also cover a client whose data folder was deleted or restored: its numbers would start again, and the server would mistake new changes for old ones. Such a client needs a new device token.
+The server then lacks its newest changes, although it has confirmed them, and clients may have the only copy. **Clients notice this and bring back what they still have, without being asked.**
 
-When a client notices that the server is older (only the first step exists so far):
+**Noticing it.** Comparing the number of the last change is not enough: other clients soon get a restored server past it. Each start of the server therefore gets a random ID, and clients remember the last change they heard of together with the start that made it. If the server doesn't know both, it is older, and answers with the list of all its starts. A client that lacks nothing goes on normally.
 
-- it stops uploading and deletes nothing,
-- it compares checksums and lists files that are newer or exist only locally,
-- the user decides whether to upload them again.
+Numbers also cover a client whose data folder was deleted or restored: its numbers would start again, and the server would mistake new changes for old ones. Such a client needs a new device token.
+
+**Bringing it back:**
+
+1. The client compares the starts of the server with those it knows. This shows the **last shared change**. Up to it, both have the same history; the server uses all later numbers a second time, for other changes.
+2. It receives the whole list of the restored server and keeps it beside its own. Until then, it sends nothing, deletes nothing from the cache, and programs still see the old list.
+3. It takes the content that the server lacks out of the cache.
+4. A single transaction replaces the old list and turns the differences into pending changes. A crash before it repeats these steps, a crash after it changes nothing.
+
+| Since the backup | Result |
+|---|---|
+| A file or folder was created, changed, moved or renamed | It is so again |
+| Something was deleted | It is deleted again, unless someone has changed it since the restore |
+| Someone saves the same file on the restored server first | Both versions stay, the newer one keeps its name |
+| Several devices have the same version | It is brought back once |
+| Someone else's version was never opened here | Only a device that has it can bring it back |
+
+**What neither the server nor this device has** is named in the status. This isn't necessarily lost: as soon as another device brings it back, the message disappears. Otherwise it may be in another backup, or gone. Deleting `recovered/missing files.txt` dismisses the message.
+
+**Rules that are easy to get wrong**, all found by the simulator:
+
+- **Numbers of the lost history mean nothing on the restored server.** A new file starts without any, and what was brought back carries a mark instead: it may only replace what existed before the backup.
+- **IDs can be given out twice**, too. The server picks those of conflict copies itself, and gives the number of a device that it doesn't remember to a new one. Something made after the backup is only the same if name or content also match.
+- **Nobody may replace what was brought back without having seen it**, not even a program that has had the file open all along. Both versions stay.
+- **The server counts every decision as a change**, also that two folders are one. Otherwise a restore that forgets only this couldn't be noticed.
+
+**Limits:**
+
+- A device that was never connected before the backup can't know which changes are shared. It brings everything back, but something deleted since then may reappear.
+- The restored server doesn't know devices that were added after the backup. They have to be added again and keep their data folder; then they bring back their files as well.
+- Without any device that has the newest files, they are lost. Clients keep everything they have saved or opened only until the cache is full.
 
 ### 3.10 Status
 
@@ -253,7 +281,9 @@ One line answers the most important question: **can I put the laptop away?**
 | 3 pending, 2.1 GB, about 35 min, oldest 12 min | Still uploading |
 | Offline, 3 pending | Waiting for a connection |
 | 1 needs attention | The user must decide |
-| Not certain that the server still has everything | The server or this device was restored from a backup |
+| The server was restored from a backup; finding out what it lacks | See section 3.9. Then "pending" until everything is back |
+| 2 not on the restored server and not on this device | Another device may still bring them back |
+| Not certain that the server still has everything | This device was reset or restored |
 | Not running | Nothing is being uploaded |
 
 **The running client answers this itself**, through a socket in its data folder. A stored answer could be outdated, and after a crash it would stay that way. If nobody answers, the status is "Not running", never "All safe". Files that are open or could not be saved count as not safe.
@@ -577,7 +607,13 @@ SEED=42 cargo test -p fileserver-simulator --test simulation three -- --nocaptur
 
 The last command repeats one run of the test whose name contains `three`, and prints every step. A failing test names its seeds. The usual way to a fix: read the log backwards from the failure, find the first step where something is wrong, correct it, and run many seeds again.
 
-Three smaller simulations work the same way: a hostile client, a server restored from a backup, and partly downloaded files. `simulator/tests/server.rs` adds exact examples for rules that random runs rarely reach.
+Three more simulations work the same way:
+
+- **A server that is restored from a backup** (`restore.rs`), again and again at any moment, with lost messages, crashes, power cuts, open files and caches that lose content. With one device, everything must be exactly as the user left it. With several, nothing may be lost that nobody has replaced. The rarest mistake here showed once in two million runs, so for changes in this area, run many.
+- **A hostile client.**
+- **Partly downloaded files.**
+
+`server.rs`, `client.rs` and the end of `restore.rs` add exact examples for what random runs rarely reach.
 
 **What it can't show:** mistakes outside of `core`, such as in SQLite, the file system or the Linux folder. Real processes and the virtual machine are there for that. It also only finds what it checks and what its users do.
 

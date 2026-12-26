@@ -1,0 +1,16 @@
+Test: simulator --test restore
+
+A program saves a file that it opened before a restore, and replaces a version it
+hasn't seen.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -778,7 +778,7 @@
+         let unseen = record.own_content() && !record.deleted && record.content != handle.seen;
+         let absorbed = handle.node == id && self.absorbed.contains(&id);
+         // What a restored server lacks may be the work of others.
+-        let recovered = handle.history != self.histories;
++        let recovered = false;
+         if unseen && (absorbed || recovered) {
+             let ours = Record {
+                 content: Some(hash),

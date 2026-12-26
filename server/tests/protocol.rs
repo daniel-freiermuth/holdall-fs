@@ -74,7 +74,8 @@ fn every_change_to_the_messages_has_a_new_version() {
     let position = Position { run: 4, run_id: [6; 16], seq: 5 };
     let (server, reached) = (Some([2; 16]), Some(position));
     let envelope = Envelope { installation: [1; 16], server, reached, next_change: 6, requests: requests() };
-    let halts = [Halt::OtherInstallation, Halt::OtherServer, Halt::ServerIsOlder, Halt::ClientIsOlder];
+    let older = Halt::ServerIsOlder(vec![position]);
+    let halts = [Halt::OtherInstallation, Halt::OtherServer, older, Halt::ClientIsOlder];
     let mut messages = vec![
         postcard::to_stdvec(&envelope),
         postcard::to_stdvec(&Reply::Ok { server: [3; 16], position, responses: responses() }),
@@ -87,7 +88,7 @@ fn every_change_to_the_messages_has_a_new_version() {
     let now = (PROTOCOL, blake3::hash(&all).to_hex().to_string());
     assert_eq!(
         (now.0, now.1.as_str()),
-        (5, "71b3932ccb64c0d3845956cc17a8fe56a90fc2f40ecfca656239221851c5475f"),
+        (6, "8381e1353cf32b6dfbdad5c43b25314ed7f0798d46b0444205f65df23ecd205f"),
         "the messages have changed: increase PROTOCOL, then put both values here"
     );
 }

@@ -42,6 +42,13 @@ pub trait ClientLists {
     fn synced(&self, id: NodeId) -> Option<Node>;
     fn synced_inside(&self, folder: NodeId) -> Vec<Node>;
     fn synced_named(&self, folder: NodeId, name: &str) -> Vec<Node>;
+
+    // The list of a restored server, while it is being received.
+
+    fn incoming(&self, id: NodeId) -> Option<Node>;
+    fn incoming_named(&self, folder: NodeId, name: &str) -> Vec<Node>;
+    /// Nodes that aren't the same in both lists: first ours, then the incoming.
+    fn differences(&self) -> Vec<(Option<Node>, Option<Node>)>;
 }
 
 /// The server's lists. As with [`ClientLists`], reading can't fail.
@@ -83,6 +90,9 @@ pub trait ClientDisk: Database<State = ClientState, Write = ClientWrite, Lists: 
     fn read_content(&mut self, content: Content, offset: u64, len: u64) -> Result<Option<Vec<u8>>>;
     fn delete_content(&mut self, content: Content) -> Result<()>;
     fn list_contents(&mut self) -> Result<Vec<Content>>;
+    /// Keeps the paths of files that a restored server lacks and that aren't
+    /// here either, for the user to see. May be called again with the same.
+    fn note_missing(&mut self, files: &[(String, Content)]) -> Result<()>;
 }
 
 /// The server's storage for content.

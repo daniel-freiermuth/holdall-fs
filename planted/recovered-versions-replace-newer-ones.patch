@@ -1,0 +1,16 @@
+Test: simulator --test restore newer
+
+After a second restore, a version that was brought back counts as based on the
+server's newest one.
+
+--- a/core/src/client/recovery.rs
++++ b/core/src/client/recovery.rs
+@@ -375,7 +375,7 @@
+     /// The version a change is based on, in the numbers of the restored server.
+     /// 0 means that both sides have changed, so nothing may be replaced.
+     fn base(&self, base: Seq, old: Seq, new: Seq, same: bool) -> Seq {
+-        if base == RECOVERED || !self.is_lost(base) {
++        if !self.is_lost(base) {
+             base
+         } else if !self.is_lost(new) || (same && base == old) {
+             new

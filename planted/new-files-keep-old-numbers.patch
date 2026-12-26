@@ -1,0 +1,16 @@
+Test: simulator --test restore numbers
+
+A new file keeps the version number of another one, which later stands for a
+version nobody has seen.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -98,8 +98,6 @@
+             touched: false,
+             moved: false,
+             deleted: false,
+-            base_content: 0,
+-            base_place: 0,
+             inflight: None,
+             attention: None,
+             ..self

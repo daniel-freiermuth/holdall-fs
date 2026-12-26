@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 72.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 73.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -30,15 +30,15 @@ Nothing in progress.
 
 ## Next
 
-### 15. Continue after the server is restored from a backup
-
-- **Why:** clients that know more than the backup stop. That is safe, but they can't send the missing changes again yet, although they may have the only copy.
-- **Done when:** after a restore, clients offer everything the backup lacks and they still have. Nothing newer on the server is overwritten, the status names what couldn't be recovered, and the simulator covers restores at any moment.
-
 ### 17. Copy in hundreds of thousands of files at once
 
-- **Why:** all changes go into one message, which the server refuses above 32 MB. With several hundred thousand pending changes, nothing would be uploaded any more. Nothing is lost, but it doesn't recover by itself. Pending changes are also kept in memory, and every round looks at all of them.
+- **Why:** all changes go into one message, which the server refuses above 32 MB. With several hundred thousand pending changes, nothing would be uploaded any more. Nothing is lost, but it doesn't recover by itself. Pending changes are also kept in memory, and every round looks at all of them. The same goes for what a restored server lacks.
 - **Done when:** a million new files copied in without a connection are uploaded once it is back, without the client getting slow or needing more than 1 GB of memory. The simulator splits changes into several messages, too.
+
+### 72. A device that is added again sends its new files
+
+- **Why:** if a device was removed and is added again with the same data folder, it gets another number. Files that were new and not yet uploaded are then refused, because their IDs have the old number. They stay on the device and the status names them, but with the wrong reason "no write access". After a restore it works (number 15).
+- **Done when:** they are uploaded under new IDs, tested with the real program.
 
 ### 9. Notice a new network at once
 

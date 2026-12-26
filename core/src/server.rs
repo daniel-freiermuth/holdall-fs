@@ -6,8 +6,8 @@
 use crate::disk::{Result, ServerDisk, ServerLists};
 use crate::places::Places;
 use crate::protocol::{
-    Action, Attributes, Change, ChangeId, Content, Envelope, Halt, Id, Kind, Node, NodeId, Outcome, Position, ROOT,
-    Refusal, Reply, Request, Response, Seq,
+    Action, Attributes, Change, ChangeId, Content, Envelope, Halt, Id, Kind, Node, NodeId, Outcome, Position,
+    RECOVERED, ROOT, Refusal, Reply, Request, Response, Seq,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -187,7 +187,8 @@ impl<D: ServerDisk> Server<D> {
         } else if self.state.installations.get(&device).is_some_and(|id| *id != envelope.installation) {
             Some(Halt::OtherInstallation)
         } else if envelope.reached.is_some_and(|p| !self.has_passed(p)) {
-            Some(Halt::ServerIsOlder)
+            let start = |(run, (run_id, seq)): (&u32, &(Id, Seq))| Position { run: *run, run_id: *run_id, seq: *seq };
+            Some(Halt::ServerIsOlder(self.state.runs.iter().map(start).collect()))
         } else if self.disk.lists().last_answer(device).is_some_and(|number| number >= envelope.next_change) {
             Some(Halt::ClientIsOlder)
         } else {
@@ -596,6 +597,9 @@ impl<'a, L: ServerLists> Tx<'a, L> {
         if node.content == Some(content) && !node.deleted {
             return self.set_attributes(id, base, attributes);
         }
+        if base == RECOVERED && self.had(id, content) {
+            return Outcome::Done(node);
+        }
         if node.content_version != base && !node.deleted {
             let copy = NodeId { device: 0, number: self.next_node };
             self.next_node += 1;
@@ -628,6 +632,11 @@ impl<'a, L: ServerLists> Tx<'a, L> {
             place_version,
             ..node
         }))
+    }
+
+    /// Whether this is, or once was, the content of this file.
+    fn had(&self, id: NodeId, content: Content) -> bool {
+        self.lists.has_version(id, content) || self.versions.iter().any(|(node, _, c)| (*node, *c) == (id, content))
     }
 
     fn inside(&self, id: NodeId, folder: NodeId) -> bool {

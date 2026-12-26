@@ -1,0 +1,16 @@
+Test: folder an_interrupted
+
+After a crash during a recovery, the user is told to look after files that are
+safe.
+
+--- a/client/src/disk.rs
++++ b/client/src/disk.rs
+@@ -203,7 +203,7 @@
+             let path = self.pending.path(content);
+             if fs::metadata(&path)?.len() == 0 {
+                 fs::remove_file(path)?;
+-            } else if listed.contains(&content) && self.pending.is_intact(content)? {
++            } else if listed.contains(&content) && content.size == 1 && self.pending.is_intact(content)? {
+                 // Going on with a restored server was interrupted.
+                 self.move_to_cache(content)?;
+             } else {

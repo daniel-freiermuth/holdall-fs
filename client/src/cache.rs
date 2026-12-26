@@ -86,8 +86,12 @@ impl Cache {
         self.size.fetch_add(bytes as i64, Ordering::Relaxed);
     }
 
-    fn removed(&self, bytes: u64) {
+    pub fn moved_away(&self, bytes: u64) {
         self.size.fetch_sub(bytes as i64, Ordering::Relaxed);
+    }
+
+    fn removed(&self, bytes: u64) {
+        self.moved_away(bytes);
         let mut freed = self.freed.lock().unwrap_or_else(PoisonError::into_inner);
         freed.push_back((Instant::now(), bytes));
     }
@@ -161,6 +165,9 @@ impl Shared {
     /// Removes files unused for longest. `excess` is asked after counting.
     fn remove_unused(&self, grace: Duration, excess: impl Fn() -> io::Result<u64>) -> io::Result<u64> {
         let _one = self.cache.cleaning.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.lock().client.state().recovery.is_some() {
+            return Ok(0); // The server may not have these files any more.
+        }
         let mut items = self.count_cache()?;
         let excess = excess()?;
         let mut removed = 0;

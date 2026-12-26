@@ -9,10 +9,14 @@
 //! answers, because it may have been applied even if the answer was lost.
 //! Later edits are collected beside it and sent afterwards.
 
+mod recovery;
+
+pub use recovery::{Recovered, Recovery};
+
 use crate::disk::{ClientDisk, ClientLists, Result, Stopped};
 use crate::places::Places;
 use crate::protocol::{
-    Action, Attributes, Change, ChangeId, Content, Kind, Node, NodeId, Outcome, Position, ROOT, Refusal, Request,
+    Action, Attributes, Change, ChangeId, Content, Id, Kind, Node, NodeId, Outcome, Position, ROOT, Refusal, Request,
     Response, Seq,
 };
 use serde::{Deserialize, Serialize};
@@ -84,6 +88,24 @@ impl Record {
         }
     }
 
+    /// The same as a new file or folder. The numbers of another one's versions
+    /// mean nothing for it, and could later be taken for its own.
+    fn renewed(self, id: NodeId) -> Self {
+        Self {
+            id,
+            created: true,
+            edited: false,
+            touched: false,
+            moved: false,
+            deleted: false,
+            base_content: 0,
+            base_place: 0,
+            inflight: None,
+            attention: None,
+            ..self
+        }
+    }
+
     fn sending(&self, matches: impl Fn(&Action) -> bool) -> bool {
         self.inflight.as_ref().is_some_and(|c| matches(&c.action))
     }
@@ -130,6 +152,11 @@ pub struct ClientState {
     /// The last position the server has told us. Changes it confirmed may be
     /// newer than `cursor`.
     pub reached: Option<Position>,
+    /// Every start of the server we have heard of.
+    pub runs: BTreeMap<u32, Id>,
+    /// Set after the server was restored from a backup, until its whole list is
+    /// here. Meanwhile, nothing is sent, and the old list is shown.
+    pub recovery: Option<Recovery>,
     /// The complete list was received once. Until then, a folder may contain
     /// more than is known here.
     pub listed: bool,
@@ -155,6 +182,14 @@ pub enum ClientWrite {
     Trash(Content),
     DropTrash(Content),
     Reached(Position),
+    Run(Position),
+    Recovery(Recovery),
+    EndRecovery,
+    /// Only in the lists: a node of the restored server.
+    Incoming(Node),
+    ForgetIncoming,
+    /// The server doesn't know this node any more.
+    Forget(NodeId),
 }
 
 impl ClientState {
@@ -179,7 +214,15 @@ impl ClientState {
             ClientWrite::Cursor(seq) => self.cursor = *seq,
             ClientWrite::Reached(position) => self.reached = Some(*position),
             ClientWrite::Listed => self.listed = true,
-            ClientWrite::Synced(_) => {}
+            ClientWrite::Run(start) => {
+                self.runs.insert(start.run, start.run_id);
+            }
+            ClientWrite::Recovery(recovery) => self.recovery = Some(recovery.clone()),
+            ClientWrite::EndRecovery => self.recovery = None,
+            ClientWrite::Synced(_)
+            | ClientWrite::Incoming(_)
+            | ClientWrite::ForgetIncoming
+            | ClientWrite::Forget(_) => {}
             ClientWrite::Record(r) => {
                 self.drop_record(r.id);
                 r.places().for_each(|(parent, name)| self.record_places.add(parent, name, r.id));
@@ -226,6 +269,14 @@ pub struct Handle {
     node: NodeId,
     seen: Option<Content>,
     base: Seq,
+    /// `Client::histories` at that time.
+    history: u64,
+}
+
+impl Handle {
+    pub fn node(&self) -> NodeId {
+        self.node
+    }
 }
 
 /// Something only the server knows so far, see [`Client::ask`].
@@ -299,6 +350,8 @@ pub struct Client<D> {
     /// The commit that made each content trash. Before that is synced, a power
     /// cut could bring back a record that needs the content.
     trashed: BTreeMap<Content, u64>,
+    /// Counts restored servers. Versions from before can't be compared.
+    histories: u64,
 }
 
 impl<D: ClientDisk> Client<D> {
@@ -320,6 +373,7 @@ impl<D: ClientDisk> Client<D> {
             needed: 0,
             synced: 0,
             trashed: BTreeMap::new(),
+            histories: 0,
         };
         let lost = client.restart()?;
         Ok((client, lost))
@@ -427,7 +481,14 @@ impl<D: ClientDisk> Client<D> {
             }
             self.needed = self.commits;
         }
-        writes.iter().for_each(|write| self.state.apply(write));
+        for write in &writes {
+            if let ClientWrite::Synced(Node { id, .. }) | ClientWrite::Record(Record { id, .. }) = write {
+                // Whatever exists is itself: a restored server gives the IDs of
+                // its conflict copies to other files.
+                self.merged.remove(id);
+            }
+            self.state.apply(write);
+        }
         Ok(())
     }
 
@@ -705,7 +766,7 @@ impl<D: ClientDisk> Client<D> {
             Some(r) if r.own_content() => r.base_content,
             _ => self.versions(id).0,
         };
-        Ok(Handle { node: id, seen: view.content, base })
+        Ok(Handle { node: id, seen: view.content, base, history: self.histories })
     }
 
     /// Replaces the content of an open file. Works even if the file was
@@ -714,8 +775,11 @@ impl<D: ClientDisk> Client<D> {
         let id = self.resolve(handle.node);
         let mut record = self.record(id)?;
         let hash = self.disk.put_content(source)?;
-        let unseen = record.own_content() && record.content != handle.seen;
-        if unseen && handle.node == id && self.absorbed.contains(&id) {
+        let unseen = record.own_content() && !record.deleted && record.content != handle.seen;
+        let absorbed = handle.node == id && self.absorbed.contains(&id);
+        // What a restored server lacks may be the work of others.
+        let recovered = handle.history != self.histories;
+        if unseen && (absorbed || recovered) {
             let ours = Record {
                 content: Some(hash),
                 attributes,
@@ -734,6 +798,7 @@ impl<D: ClientDisk> Client<D> {
             // version is the right base even if the number has changed.
             record.base_content = match self.synced(id) {
                 Some(n) if n.content == handle.seen => n.content_version,
+                _ if handle.history != self.histories => 0,
                 _ => handle.base,
             };
         }
@@ -991,6 +1056,10 @@ impl<D: ClientDisk> Client<D> {
     /// yet. Safe to call at any time and to lose: the next call includes again
     /// whatever is still unanswered.
     pub fn prepare(&mut self) -> Result<Prepared> {
+        if let Some(recovery) = &self.state.recovery {
+            let requests = vec![Request::Feed { since: recovery.cursor }];
+            return Ok(Prepared { requests, commits: self.needed });
+        }
         let mut requests = vec![Request::Feed { since: self.state.cursor }];
         let mut wanted = BTreeSet::new();
         let mut batch: BTreeMap<NodeId, Action> = BTreeMap::new();
@@ -1241,17 +1310,43 @@ impl<D: ClientDisk> Client<D> {
         nodes.into_iter().filter(|n| self.is_news(n)).map(ClientWrite::Synced).collect()
     }
 
+    /// What to tell the server about the last change we have heard of.
+    pub fn reached(&self) -> Option<Position> {
+        self.state.recovery.as_ref().map_or(self.state.reached, |r| r.reached)
+    }
+
+    /// Up to here, the server's changes were received.
+    pub fn cursor(&self) -> Seq {
+        self.state.recovery.as_ref().map_or(self.state.cursor, |r| r.cursor)
+    }
+
     /// Must be called before handling the answers that came with it. Without it,
     /// a server restored from a backup would not be noticed.
     pub fn reach(&mut self, position: Position) -> Result<()> {
+        if let Some(recovery) = &self.state.recovery {
+            if recovery.reached.is_some_and(|p| p.seq >= position.seq) {
+                return Ok(());
+            }
+            let recovery = Recovery { reached: Some(position), ..recovery.clone() };
+            return self.commit(vec![ClientWrite::Recovery(recovery)]);
+        }
         if self.state.reached.is_some_and(|p| p.seq >= position.seq) {
             return Ok(()); // An old answer, or nothing new.
         }
-        self.commit(vec![ClientWrite::Reached(position)])
+        let mut writes = vec![ClientWrite::Reached(position)];
+        if self.state.runs.get(&position.run) != Some(&position.run_id) {
+            writes.push(ClientWrite::Run(position));
+        }
+        self.commit(writes)
     }
 
     pub fn handle(&mut self, response: Response) -> Result<()> {
         match response {
+            Response::Feed { since, upto, complete, nodes } if self.state.recovery.is_some() => {
+                self.receive_list(since, upto, complete, nodes)
+            }
+            // Asked before we knew. They would mix both lists.
+            Response::Folder { .. } | Response::Name { .. } if self.state.recovery.is_some() => Ok(()),
             Response::Feed { since, upto, complete, nodes } => {
                 if since != self.state.cursor {
                     return Ok(()); // An old answer.
@@ -1409,15 +1504,7 @@ impl<D: ClientDisk> Client<D> {
     fn as_new_file(&self, record: Record, writes: &mut Vec<ClientWrite>) -> NodeId {
         let id = NodeId { device: self.device, number: self.state.next_node };
         writes.push(ClientWrite::Counters { next_node: id.number + 1, next_change: self.state.next_change });
-        writes.push(ClientWrite::Record(Record {
-            id,
-            created: true,
-            edited: false,
-            touched: false,
-            moved: false,
-            attention: None,
-            ..record
-        }));
+        writes.push(ClientWrite::Record(record.renewed(id)));
         id
     }
 

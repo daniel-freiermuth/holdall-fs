@@ -40,7 +40,7 @@ fn path(client: &Client<Disk>, id: NodeId) -> String {
 }
 
 /// A name may contain line breaks, and could otherwise pretend to be a status.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
         if c.is_control() { out.extend(c.escape_default()) } else { out.push(c) }
@@ -57,11 +57,11 @@ fn reason(refusal: Refusal) -> &'static str {
     }
 }
 
-pub(crate) fn halted(halt: Halt) -> &'static str {
+pub(crate) fn halted(halt: &Halt) -> &'static str {
     match halt {
         Halt::OtherInstallation => "this device token belongs to another data folder; add a new device",
         Halt::OtherServer => "this is not the server this data folder belongs to",
-        Halt::ServerIsOlder => "the server was restored from a backup and is older than this device",
+        Halt::ServerIsOlder(_) => "the server was restored from a backup; its list is needed first",
         Halt::ClientIsOlder => "this data folder was restored from a backup; add a new device",
     }
 }
@@ -83,8 +83,9 @@ fn status(state: &mut State) -> Status {
     let (attention, pending): (Vec<&Record>, Vec<&Record>) =
         client.state().records.values().partition(|r| r.attention.is_some());
     let recovered = state.client.disk.recovered().unwrap_or_default();
+    let missing = state.client.disk.still_missing();
     let writing = state.unsaved();
-    let unclear = attention.len() + recovered.len();
+    let unclear = attention.len() + recovered.len() + missing.len();
 
     let mut out = String::new();
     let _ = match &state.problem {
@@ -96,6 +97,8 @@ fn status(state: &mut State) -> Status {
     }
     if state.halted {
         out.push_str("It is not certain that the server still has everything\n");
+    } else if client.state().recovery.is_some() {
+        out.push_str("The server was restored from a backup; finding out what it lacks\n");
     } else if pending.is_empty() && unclear == 0 && writing.is_empty() {
         out.push_str("All safe\n");
         return Status { safe: true, text: out };
@@ -115,6 +118,12 @@ fn status(state: &mut State) -> Status {
     section("open, not uploaded", writing.len(), &mut writing.iter().map(|id| path(client, *id)));
     section("need attention", attention.len(), &mut attention.iter().map(|r| describe(client, r)));
     section("recovered after a crash", recovered.len(), &mut recovered.iter().map(file));
+    let title = format!(
+        "not on the restored server and not on this device; another device may still bring them back. \
+         Delete \"{}\" if they are no longer needed",
+        one_line(&client.disk.missing_file().display().to_string())
+    );
+    section(&title, missing.len(), &mut missing.iter().cloned());
     Status { safe: false, text: out }
 }
 

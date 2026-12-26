@@ -6,12 +6,16 @@ use std::time::Duration;
 
 /// Client and server only talk if this is the same on both sides. Increase it
 /// with every change to the messages; `server/tests/protocol.rs` notices them.
-pub const PROTOCOL: u32 = 5;
+pub const PROTOCOL: u32 = 6;
 /// The HTTP header that carries it, in every request and every answer.
 pub const PROTOCOL_HEADER: &str = "fileserver-protocol";
 
 /// Position in the server's order of changes.
 pub type Seq = u64;
+
+/// The base of content that a server restored from a backup may lack: if it was
+/// already a version of the file, nothing is changed. Otherwise both are kept.
+pub const RECOVERED: Seq = Seq::MAX;
 
 /// Identifies one database, chosen at random when it is created.
 pub type Id = [u8; 16];
@@ -266,13 +270,14 @@ pub enum Reply {
     Halt(Halt),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Halt {
     /// This device already belongs to another data folder.
     OtherInstallation,
     OtherServer,
-    /// The server was restored from a backup.
-    ServerIsOlder,
+    /// The server was restored from a backup. With all its starts, so that the
+    /// client can find out what both still have in common.
+    ServerIsOlder(Vec<Position>),
     /// The client's data folder was restored from a backup.
     ClientIsOlder,
 }

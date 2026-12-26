@@ -1,0 +1,15 @@
+Test: simulator --test restore
+
+A power cut takes files that were just brought back, and nothing remembers them.
+
+--- a/core/src/client/recovery.rs
++++ b/core/src/client/recovery.rs
+@@ -116,7 +116,7 @@
+         }
+         // Without the old list, nothing else remembers these files.
+         let restored: Vec<Content> = used.into_iter().filter(|c| found.get(c) == Some(&true)).collect();
+-        self.disk.sync_contents(&restored)?;
++        let _ = restored;
+         self.commit(writes)?;
+         for to in self.merged.values_mut() {
+             *to = ids.get(to).copied().unwrap_or(*to);

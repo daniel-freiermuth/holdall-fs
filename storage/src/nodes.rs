@@ -3,22 +3,33 @@
 use crate::database::must;
 use fileserver_core::protocol::{Attributes, Content, Kind, Node, NodeId};
 use rusqlite::{Connection, Params, Row, params};
+use std::collections::BTreeSet;
 
-pub(crate) const SCHEMA: &str = "
-    CREATE TABLE nodes (
-        id INTEGER PRIMARY KEY,
-        parent INTEGER NOT NULL,
-        name TEXT NOT NULL,
-        folder INTEGER NOT NULL,
-        hash BLOB,
-        size INTEGER,
-        modified INTEGER NOT NULL,
-        executable INTEGER NOT NULL,
-        deleted INTEGER NOT NULL,
-        content_version INTEGER NOT NULL,
-        place_version INTEGER NOT NULL,
-        seq INTEGER NOT NULL
-    ) STRICT;";
+macro_rules! table {
+    ($name:literal) => {
+        concat!(
+            "CREATE TABLE ",
+            $name,
+            " (
+                id INTEGER PRIMARY KEY,
+                parent INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                folder INTEGER NOT NULL,
+                hash BLOB,
+                size INTEGER,
+                modified INTEGER NOT NULL,
+                executable INTEGER NOT NULL,
+                deleted INTEGER NOT NULL,
+                content_version INTEGER NOT NULL,
+                place_version INTEGER NOT NULL,
+                seq INTEGER NOT NULL
+            ) STRICT;"
+        )
+    };
+}
+pub(crate) use table;
+
+pub(crate) const SCHEMA: &str = table!("nodes");
 
 const COLUMNS: &str =
     "id, parent, name, folder, hash, size, modified, executable, deleted, content_version, place_version, seq";
@@ -49,23 +60,57 @@ fn node(row: &Row) -> rusqlite::Result<Node> {
     })
 }
 
+/// Of files that aren't deleted.
+pub(crate) fn contents(connection: &Connection) -> BTreeSet<Content> {
+    let read = || -> rusqlite::Result<BTreeSet<Content>> {
+        let mut statement =
+            connection.prepare_cached("SELECT hash, size FROM nodes WHERE hash IS NOT NULL AND NOT deleted")?;
+        let content = |row: &Row| Ok(Content { hash: row.get(0)?, size: row.get::<_, i64>(1)? as u64 });
+        statement.query_map([], content)?.collect()
+    };
+    must(read())
+}
+
 /// `rest` is what follows `FROM nodes`.
 pub(crate) fn select(connection: &Connection, rest: &str, params: impl Params) -> Vec<Node> {
+    select_from(connection, "nodes", rest, params)
+}
+
+pub(crate) fn select_from(connection: &Connection, table: &str, rest: &str, params: impl Params) -> Vec<Node> {
     let read = || -> rusqlite::Result<Vec<Node>> {
-        let mut statement = connection.prepare_cached(&format!("SELECT {COLUMNS} FROM nodes {rest}"))?;
+        let mut statement = connection.prepare_cached(&format!("SELECT {COLUMNS} FROM {table} {rest}"))?;
         statement.query_map(params, node)?.collect()
     };
     must(read())
 }
 
+/// The IDs of all rows in `a` that `b` doesn't have or has with other values.
+pub(crate) fn different(connection: &Connection, a: &str, b: &str) -> Vec<NodeId> {
+    let columns = |table: &str| COLUMNS.split(", ").map(|c| format!("{table}.{c}")).collect::<Vec<_>>().join(", ");
+    let sql = format!(
+        "SELECT {a}.id FROM {a} LEFT JOIN {b} ON {b}.id = {a}.id WHERE ({}) IS NOT ({})",
+        columns(a),
+        columns(b)
+    );
+    let read = || -> rusqlite::Result<Vec<NodeId>> {
+        let mut statement = connection.prepare_cached(&sql)?;
+        statement.query_map([], |r| r.get(0).map(node_id))?.collect()
+    };
+    must(read())
+}
+
 pub(crate) fn put(connection: &Connection, n: &Node) -> rusqlite::Result<()> {
+    put_into(connection, "nodes", n)
+}
+
+pub(crate) fn put_into(connection: &Connection, table: &str, n: &Node) -> rusqlite::Result<()> {
     // Unlike REPLACE, this leaves the indexes alone if their columns are the same.
-    let mut statement = connection.prepare_cached(
-        "INSERT INTO nodes VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+    let mut statement = connection.prepare_cached(&format!(
+        "INSERT INTO {table} VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT (id) DO UPDATE SET
              parent = ?2, name = ?3, folder = ?4, hash = ?5, size = ?6, modified = ?7, executable = ?8,
-             deleted = ?9, content_version = ?10, place_version = ?11, seq = ?12",
-    )?;
+             deleted = ?9, content_version = ?10, place_version = ?11, seq = ?12"
+    ))?;
     statement.execute(params![
         number(n.id),
         number(n.parent),

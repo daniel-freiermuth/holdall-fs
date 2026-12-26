@@ -105,6 +105,13 @@ fn the_client_lists_match() {
             ClientWrite::Synced(node(&mut rng, seq)),
             ClientWrite::Trash(content(&mut rng)),
             ClientWrite::DropTrash(content(&mut rng)),
+            match rng.below(100) {
+                0 => ClientWrite::ForgetIncoming,
+                1..20 => ClientWrite::Forget(id(&mut rng)),
+                // Sometimes the same as in the list.
+                20..60 => tables.synced(id(&mut rng)).map_or(ClientWrite::EndRecovery, ClientWrite::Incoming),
+                _ => ClientWrite::Incoming(node(&mut rng, seq)),
+            },
         ];
         db.commit(&writes).unwrap();
         writes.iter().for_each(|w| tables.write(w));
@@ -118,6 +125,9 @@ fn the_client_lists_match() {
         assert_eq!(db.synced(node), tables.synced(node));
         assert_eq!(sorted(db.synced_inside(folder)), sorted(tables.synced_inside(folder)));
         assert_eq!(sorted(db.synced_named(folder, name)), sorted(tables.synced_named(folder, name)));
+        assert_eq!(db.incoming(node), tables.incoming(node));
+        assert_eq!(sorted(db.incoming_named(folder, name)), sorted(tables.incoming_named(folder, name)));
+        assert_eq!(db.differences(), tables.differences());
         assert_eq!(db.load().unwrap(), *tables.state());
     }
 }

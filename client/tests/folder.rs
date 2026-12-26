@@ -1411,43 +1411,185 @@ fn blake3_name(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
-/// Numbers of a new data folder start again. Without the check, the server
-/// would take new files for old ones it already has.
+impl World {
+    fn copy(&self, from: &str, to: &str) {
+        let (from, to) = (self.root.join(from), self.root.join(to));
+        let _ = fs::remove_dir_all(&to);
+        assert!(Command::new("cp").arg("-a").arg(from).arg(to).status().unwrap().success());
+    }
+
+    /// Copies the server's data, for `restore_server`.
+    fn back_up_server(&mut self) {
+        self.kill_server();
+        self.copy("server", "backup");
+        self.start_server();
+    }
+
+    fn restore_server(&mut self) {
+        self.kill_server();
+        self.copy("backup", "server");
+        self.start_server();
+    }
+}
+
 #[test]
-fn a_server_restored_from_a_backup_is_noticed_even_later() {
-    if !isolated("a_server_restored_from_a_backup_is_noticed_even_later") {
+fn a_restored_server_gets_back_what_it_lacks() {
+    if !isolated("a_restored_server_gets_back_what_it_lacks") {
         return;
     }
     let mut world = World::new("restored");
     let (a, b) = (world.start("a"), world.start("b"));
-    fs::write(a.join("old"), "old").unwrap();
+    for name in ["kept", "changed", "moved", "deleted", "open"] {
+        fs::write(a.join(name), "old").unwrap();
+    }
     world.wait_until_safe("a");
-    wait("the other device", || b.join("old").exists());
+    wait("the other device", || b.join("open").exists());
     world.kill("b");
-    let root = world.root.clone();
-    let copy = |from: &str, to: &str| {
-        let status = Command::new("cp").arg("-a").arg(root.join(from)).arg(root.join(to)).status();
-        assert!(status.unwrap().success());
-    };
-    world.kill_server();
-    copy("server", "backup");
-    world.start_server();
-    fs::write(a.join("lost"), "confirmed, but not in the backup").unwrap();
-    world.wait_until_safe("a");
-    world.kill("a");
+    world.back_up_server();
 
-    world.kill_server();
-    fs::remove_dir_all(world.root.join("server")).unwrap();
-    copy("backup", "server");
-    world.start_server();
+    fs::write(a.join("changed"), "new").unwrap();
+    fs::rename(a.join("moved"), a.join("renamed")).unwrap();
+    fs::remove_file(a.join("deleted")).unwrap();
+    fs::create_dir(a.join("folder")).unwrap();
+    fs::write(a.join("folder/lost"), "confirmed, but not in the backup").unwrap();
+    fs::write(a.join("folder/empty"), "").unwrap();
+    fs::write(a.join("folder/open"), "first").unwrap();
+    world.wait_until_safe("a");
+    let append = |path: &str| File::options().append(true).open(a.join(path)).unwrap();
+    let (mut old, mut new) = (append("open"), append("folder/open"));
+
+    world.restore_server();
     // This device has lost nothing. It gets the server past the old position.
     let b = world.start("b");
-    (0..5).for_each(|n| fs::write(b.join(format!("new {n}")), "new").unwrap());
+    (0..20).for_each(|n| fs::write(b.join(format!("new {n}")), "new").unwrap());
     world.wait_until_safe("b");
+    wait_or("what was lost", || b.join("folder/lost").exists(), || world.status("a"));
+    // The programs don't notice anything. Until they are done, others don't get
+    // these files.
+    assert!(world.status("a").contains("2 open, not uploaded"), "{}", world.status("a"));
+    old.write_all(b", and more").unwrap();
+    new.write_all(b", second").unwrap();
+    drop((old, new));
+
+    let read = |path: &str| fs::read_to_string(b.join(path)).unwrap_or_default();
+    wait("the open files", || read("open") == "old, and more" && read("folder/open") == "first, second");
+    world.wait_until_safe("a");
+    world.wait_until_safe("b");
+    assert_same(&a, &b, "after the restore");
+    assert_eq!(read("changed"), "new");
+    assert_eq!(read("folder/lost"), "confirmed, but not in the backup");
+    let mut names: Vec<_> = fs::read_dir(&b).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.retain(|n| !n.starts_with("new "));
+    names.sort();
+    assert_eq!(names, ["changed", "folder", "kept", "open", "renamed"]);
+}
+
+#[test]
+fn what_nobody_has_after_a_restore_is_named() {
+    if !isolated("what_nobody_has_after_a_restore_is_named") {
+        return;
+    }
+    let mut world = World::new("missing");
+    let (a, b) = (world.start("a"), world.start("b"));
+    fs::write(b.join("old"), "old").unwrap();
+    world.wait_until_safe("b");
+    wait("the other device", || a.join("old").exists());
+    world.back_up_server();
+    fs::create_dir(b.join("folder")).unwrap();
+    fs::write(b.join("folder/only b"), "never opened by the other one").unwrap();
+    world.wait_until_safe("b");
+    wait("the other device", || a.join("folder/only b").exists());
+    world.kill("b");
+    world.kill("a");
+
+    world.restore_server();
     let a = world.start("a");
-    wait_or("the warning", || world.status("a").contains("restored from a backup"), || world.status("a"));
-    assert!(!world.status("a").contains("All safe"), "{}", world.status("a"));
-    assert!(a.join("lost").exists() && !a.join("new 0").exists());
+    let named =
+        || world.status("a").contains("1 not on the restored server") && world.status("a").contains("folder/only b\n");
+    wait_or("the warning", named, || world.status("a"));
+    assert!(!a.join("folder/only b").exists() && a.join("old").exists());
+    // Everything else goes on.
+    fs::write(a.join("new"), "new").unwrap();
+    wait_or("the upload", || !world.status("a").contains("pending"), || world.status("a"));
+
+    // The other device still has it.
+    let b = world.start("b");
+    wait("the missing file", || fs::read(a.join("folder/only b")).is_ok_and(|t| t == b"never opened by the other one"));
+    world.wait_until_safe("a");
+    world.wait_until_safe("b");
+    assert_same(&a, &b, "after the restore");
+
+    // The user can accept a loss.
+    fs::write(b.join("lost for good"), "lost for good").unwrap();
+    world.wait_until_safe("b");
+    wait("the other device", || a.join("lost for good").exists());
+    world.kill("b");
+    world.restore_server();
+    wait_or("the warning", || world.status("a").contains("  lost for good\n"), || world.status("a"));
+    fs::remove_file(world.data("a").join("recovered/missing files.txt")).unwrap();
+    world.wait_until_safe("a");
+}
+
+/// The server doesn't know this device any more. Adding it again is enough, with
+/// the same data folder.
+#[test]
+fn a_device_added_after_the_backup_brings_its_files_back() {
+    if !isolated("a_device_added_after_the_backup_brings_its_files_back") {
+        return;
+    }
+    let mut world = World::new("added");
+    let a = world.start("a");
+    world.wait_until_safe("a");
+    world.back_up_server();
+    let b = world.start("b");
+    fs::write(b.join("sent"), "sent").unwrap();
+    world.wait_until_safe("b");
+    world.restore_server();
+    wait_or("the message", || world.status("b").contains("doesn't accept this device"), || world.status("b"));
+    fs::write(b.join("pending"), "pending").unwrap();
+    world.kill("b");
+
+    fs::remove_file(world.root.join("b.token")).unwrap();
+    // This one gets the old number.
+    let c = world.start("c");
+    ["x", "y", "z"].iter().for_each(|name| fs::write(c.join(name), "other").unwrap());
+    world.wait_until_safe("c");
+    let b = world.start("b");
+    wait_or("the files", || a.join("sent").exists() && a.join("pending").exists(), || world.status("b"));
+    ["a", "b", "c"].iter().for_each(|client| world.wait_until_safe(client));
+    assert_eq!(fs::read_dir(&a).unwrap().count(), 5);
+    assert_eq!(fs::read(a.join("sent")).unwrap(), b"sent");
+    assert_same(&a, &b, "after adding it again");
+    assert_same(&a, &c, "after adding it again");
+}
+
+/// A crash can happen after content was taken from the cache, and before
+/// anything uses it.
+#[test]
+fn an_interrupted_recovery_leaves_nothing_behind() {
+    if !isolated("an_interrupted_recovery_leaves_nothing_behind") {
+        return;
+    }
+    let mut world = World::new("interrupted");
+    let one = world.start("one");
+    fs::write(one.join("file"), "content").unwrap();
+    world.wait_until_safe("one");
+    let place = |folder: &str| {
+        let folders = fs::read_dir(world.data("one").join(folder)).unwrap();
+        folders
+            .flat_map(|f| fs::read_dir(f.unwrap().path()).unwrap())
+            .map(|f| f.unwrap().path())
+            .find(|p| fs::read(p).unwrap() == b"content")
+    };
+    wait("the cached file", || place("cache").is_some());
+    let cached = place("cache").unwrap();
+    let pending = world.data("one").join("pending").join(cached.strip_prefix(world.data("one").join("cache")).unwrap());
+    world.kill("one");
+    fs::rename(&cached, &pending).unwrap();
+    let one = world.start("one");
+    world.wait_until_safe("one");
+    assert!(cached.exists() && !pending.exists());
+    assert_eq!(fs::read(one.join("file")).unwrap(), b"content");
 }
 
 #[test]

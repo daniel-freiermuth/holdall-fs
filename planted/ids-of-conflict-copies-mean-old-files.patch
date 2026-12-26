@@ -1,0 +1,16 @@
+Test: simulator --test restore an_id
+
+After a restore, the server gives an ID to another file. Saving it changes the
+one that had this ID before.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -485,7 +485,7 @@
+             if let ClientWrite::Synced(Node { id, .. }) | ClientWrite::Record(Record { id, .. }) = write {
+                 // Whatever exists is itself: a restored server gives the IDs of
+                 // its conflict copies to other files.
+-                self.merged.remove(id);
++                let _ = id;
+             }
+             self.state.apply(write);
+         }

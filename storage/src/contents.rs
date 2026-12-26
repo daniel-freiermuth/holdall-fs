@@ -48,10 +48,10 @@ impl Contents {
     }
 
     pub fn path(&self, content: Content) -> PathBuf {
-        let hex = blake3::Hash::from_bytes(content.hash).to_hex();
+        let name = content_name(content);
         // Two digits give 256 folders, so that none gets too large.
-        let (start, _) = hex.split_at(2);
-        self.root.join(start).join(format!("{hex}.{}", content.size))
+        let (start, _) = name.split_at(2);
+        self.root.join(start).join(&name)
     }
 
     /// Moves a file in, whose content the caller has checked.
@@ -211,7 +211,12 @@ impl Contents {
     }
 }
 
-/// The reverse of the names in [`Contents::path`].
+/// The name of the file in [`Contents::path`].
+pub fn content_name(content: Content) -> String {
+    format!("{}.{}", blake3::Hash::from_bytes(content.hash).to_hex(), content.size)
+}
+
+/// The reverse of [`content_name`].
 pub fn parse_name(name: &str) -> Option<Content> {
     let (hash, size) = name.split_once('.')?;
     Some(Content { hash: *blake3::Hash::from_hex(hash).ok()?.as_bytes(), size: size.parse().ok()? })

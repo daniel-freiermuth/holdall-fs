@@ -5,6 +5,7 @@ mod disk;
 mod download;
 mod files;
 mod folder;
+mod recovery;
 mod remote;
 mod status;
 mod sync;

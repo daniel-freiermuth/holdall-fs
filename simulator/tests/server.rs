@@ -164,7 +164,10 @@ fn sides_that_do_not_fit_together_stop() {
     assert_eq!(ask(Some(SERVER), CLIENT, seq, next), None);
     assert_eq!(ask(Some([8; 16]), CLIENT, seq, next), Some(Halt::OtherServer));
     assert_eq!(ask(Some(SERVER), CLIENT, seq - 1, next), None);
-    assert_eq!(ask(Some(SERVER), CLIENT, seq + 1, next), Some(Halt::ServerIsOlder));
+    assert_eq!(
+        ask(Some(SERVER), CLIENT, seq + 1, next),
+        Some(Halt::ServerIsOlder(vec![Position { run: 1, run_id: RUN, seq: 0 }]))
+    );
     assert_eq!(ask(Some(SERVER), CLIENT, seq, next - 1), Some(Halt::ClientIsOlder));
     assert_eq!(ask(Some(SERVER), CLIENT, seq, next + 1), None);
 }

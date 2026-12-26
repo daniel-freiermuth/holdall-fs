@@ -1,0 +1,16 @@
+Test: simulator --test restore a_version_is
+
+Several devices bring back an old version of a file, though a newer one has
+already replaced it.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -597,7 +597,7 @@
+         if node.content == Some(content) && !node.deleted {
+             return self.set_attributes(id, base, attributes);
+         }
+-        if base == RECOVERED && self.had(id, content) {
++        if base == RECOVERED && self.had(id, content) && self.next_node == 0 {
+             return Outcome::Done(node);
+         }
+         if node.content_version != base && !node.deleted {

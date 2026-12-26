@@ -1,0 +1,15 @@
+Test: storage --test lists
+
+The list of a restored server still has entries from an interrupted attempt.
+
+--- a/storage/src/client.rs
++++ b/storage/src/client.rs
+@@ -54,7 +54,7 @@
+             ClientWrite::EndRecovery => remove(to, &7u8),
+             ClientWrite::Synced(n) => nodes::put(to, n),
+             ClientWrite::Incoming(n) => nodes::put_into(to, "incoming", n),
+-            ClientWrite::ForgetIncoming => to.prepare_cached("DELETE FROM incoming")?.execute([]).map(|_| ()),
++            ClientWrite::ForgetIncoming => to.prepare_cached("DELETE FROM incoming WHERE deleted")?.execute([]).map(|_| ()),
+             ClientWrite::Forget(id) => {
+                 to.prepare_cached("DELETE FROM nodes WHERE id = ?1")?.execute([nodes::number(*id)]).map(|_| ())
+             }

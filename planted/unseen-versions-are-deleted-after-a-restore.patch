@@ -1,0 +1,15 @@
+Test: simulator --test restore a_version
+
+A delete also removes a version that the user has never seen.
+
+--- a/core/src/client/recovery.rs
++++ b/core/src/client/recovery.rs
+@@ -344,7 +344,7 @@
+         let record = self.records.remove(&old.id).unwrap_or_else(|| Record::of(old));
+         let edited = record.edited;
+         // The server wouldn't have deleted a version that nobody here has seen.
+-        if (edited || record.deleted) && self.hides_other_version(&record, old) {
++        if edited && self.hides_other_version(&record, old) {
+             self.keep_beside(old);
+         }
+         if record.deleted || (old.deleted && !edited) {

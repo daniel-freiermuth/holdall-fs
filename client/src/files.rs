@@ -259,6 +259,27 @@ impl State {
         }
     }
 
+    /// With the content its programs see, unless they have changed it since.
+    pub fn open_files(&self) -> Vec<(u64, NodeId, Option<Content>)> {
+        let files = self.files.iter().filter(|(_, f)| !f.detached);
+        files.map(|(inode, f)| (*inode, f.node, f.content)).collect()
+    }
+
+    /// The node has a new ID now. A restored server may give the old one to
+    /// another file, which then needs another inode.
+    pub fn move_inode(&mut self, old: NodeId, new: NodeId, inode: u64) {
+        self.next_inode += 1;
+        self.assign(old, self.next_inode);
+        self.assign(new, inode);
+    }
+
+    pub fn follow(&mut self, inode: u64, node: NodeId, handle: Option<Handle>) {
+        if let Some(f) = self.files.get_mut(&inode) {
+            f.node = node;
+            f.handle = handle.unwrap_or_else(|| f.handle.clone());
+        }
+    }
+
     fn known_inode(&self, id: NodeId) -> Option<u64> {
         let found =
             |(inode, f): (&u64, &OpenFile)| (!f.detached && self.client.resolve(f.node) == id).then_some(*inode);

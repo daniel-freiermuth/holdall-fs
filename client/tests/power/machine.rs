@@ -200,7 +200,7 @@ impl World {
         }
         let db = fileserver_storage::Db::<fileserver_core::client::ClientWrite>::open(Path::new("/tmp/client.db"))?;
         let state = db.load()?;
-        println!("--- records, position {:?}", state.reached);
+        println!("--- records, position {:?}, recovery {:?}", state.reached, state.recovery);
         for (id, record) in &state.records {
             println!("{record:?}\n    before: {:?}", db.synced(*id));
         }

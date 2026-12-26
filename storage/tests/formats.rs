@@ -5,7 +5,7 @@
 //! has changed: add a step to `UPGRADES`, then write samples of the new format
 //! with `cargo test -p fileserver-storage --test formats write -- --ignored`.
 
-use fileserver_core::client::{ClientWrite, Record};
+use fileserver_core::client::{ClientWrite, Record, Recovery};
 use fileserver_core::disk::{ClientLists, ServerLists};
 use fileserver_core::protocol::*;
 use fileserver_core::server::ServerWrite;
@@ -75,6 +75,18 @@ fn client_samples(format: i64) -> Vec<ClientWrite> {
     ];
     if format > 2 {
         writes.push(ClientWrite::Reached(Position { run: 3, run_id: [4; 16], seq: 12_400 }));
+    }
+    if format > 3 {
+        let position = Position { run: 5, run_id: [6; 16], seq: 12_300 };
+        writes.push(ClientWrite::Run(Position { run: 2, run_id: [5; 16], seq: 9_000 }));
+        writes.push(ClientWrite::Run(position));
+        writes.push(ClientWrite::Recovery(Recovery {
+            shared: 9_100,
+            cursor: 9_200,
+            reached: Some(position),
+            complete: true,
+        }));
+        writes.extend((3..7).map(|n| ClientWrite::Incoming(node(n))));
     }
     writes.extend((1..9).map(|n| ClientWrite::Synced(node(n))));
     for (n, action) in actions().into_iter().enumerate() {
@@ -181,6 +193,7 @@ fn every_client_format_is_readable() {
         assert_eq!(db.load().unwrap(), *tables.state(), "format {format}");
         assert_eq!(sorted(db.synced_inside(id(3))), sorted(tables.synced_inside(id(3))));
         assert_eq!(sorted(db.synced_inside(ROOT)), sorted(tables.synced_inside(ROOT)));
+        assert_eq!(db.differences(), tables.differences(), "format {format}");
         drop(db);
         assert_eq!(schema(&path), new_schema::<ClientWrite>("client"), "format {format}");
     }

@@ -36,6 +36,10 @@ pub struct SimDisk<T: Tables> {
     /// How many commits there were, and how many of them are durable.
     synced: usize,
     contents: BTreeMap<Content, Stored>,
+    /// What a client keeps of confirmed content.
+    pub cache: BTreeMap<Content, Vec<u8>>,
+    /// What `note_missing` was told.
+    pub missing: Vec<(String, Content)>,
     parts: BTreeMap<(u32, Content), BTreeMap<u64, Vec<u8>>>,
     /// Stops at this many more operations.
     fuse: Option<usize>,
@@ -49,6 +53,8 @@ impl<T: Tables> Default for SimDisk<T> {
             unsynced: Vec::new(),
             synced: 0,
             contents: BTreeMap::new(),
+            cache: BTreeMap::new(),
+            missing: Vec::new(),
             parts: BTreeMap::new(),
             fuse: None,
         }
@@ -101,6 +107,16 @@ impl<T: Tables> SimDisk<T> {
         writes.flatten().for_each(|w| self.durable.write(&w));
         self.synced = self.synced.max(commits);
         Ok(())
+    }
+
+    /// Makes cached content pending content again, if it is here.
+    pub fn restore(&mut self, content: Content) -> bool {
+        if self.peek(content).is_none_or(|b| Content::of(b) != content) {
+            let cached = self.cache.get(&content).filter(|b| Content::of(b) == content).cloned();
+            let Some(bytes) = cached else { return false };
+            self.store(bytes);
+        }
+        true
     }
 
     /// Looks at stored content without counting as an operation.
@@ -183,13 +199,21 @@ impl ClientDisk for SimDisk<ClientTables> {
 
     fn delete_content(&mut self, content: Content) -> Result<()> {
         self.step()?;
-        self.contents.remove(&content);
+        if let Some(stored) = self.contents.remove(&content) {
+            self.cache.insert(content, stored.bytes);
+        }
         Ok(())
     }
 
     fn list_contents(&mut self) -> Result<Vec<Content>> {
         self.step()?;
         Ok(self.contents.keys().copied().collect())
+    }
+
+    fn note_missing(&mut self, files: &[(String, Content)]) -> Result<()> {
+        self.step()?;
+        self.missing.extend_from_slice(files);
+        Ok(())
     }
 }
 

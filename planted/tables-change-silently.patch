@@ -4,12 +4,12 @@ An index changes without an upgrade.
 
 --- a/storage/src/client.rs
 +++ b/storage/src/client.rs
-@@ -8,7 +8,7 @@
- impl Write for ClientWrite {
+@@ -28,7 +28,7 @@
      type State = ClientState;
  
--    const SCHEMA: &'static str = "CREATE INDEX places ON nodes (parent, name);";
-+    const SCHEMA: &'static str = "CREATE INDEX places ON nodes (name, parent);";
- 
-     /// `Reached` was added; nothing old changes.
-     const UPGRADES: &'static [Upgrade] = &[|_| Ok(())];
+     const SCHEMA: &'static str = concat!(
+-        "CREATE INDEX places ON nodes (parent, name);",
++        "CREATE INDEX places ON nodes (name, parent);",
+         nodes::table!("incoming"),
+         "CREATE INDEX incoming_places ON incoming (parent, name);"
+     );

@@ -20,6 +20,7 @@ pub struct ClientTables {
     state: ClientState,
     synced: BTreeMap<NodeId, Node>,
     places: Places,
+    incoming: BTreeMap<NodeId, Node>,
 }
 
 impl Tables for ClientTables {
@@ -32,11 +33,23 @@ impl Tables for ClientTables {
 
     fn write(&mut self, write: &ClientWrite) {
         self.state.apply(write);
-        if let ClientWrite::Synced(n) = write {
-            if let Some(old) = self.synced.insert(n.id, n.clone()) {
-                self.places.remove(old.parent, &old.name, old.id);
+        match write {
+            ClientWrite::Synced(n) => {
+                if let Some(old) = self.synced.insert(n.id, n.clone()) {
+                    self.places.remove(old.parent, &old.name, old.id);
+                }
+                self.places.add(n.parent, &n.name, n.id);
             }
-            self.places.add(n.parent, &n.name, n.id);
+            ClientWrite::Forget(id) => {
+                if let Some(old) = self.synced.remove(id) {
+                    self.places.remove(old.parent, &old.name, old.id);
+                }
+            }
+            ClientWrite::Incoming(n) => {
+                self.incoming.insert(n.id, n.clone());
+            }
+            ClientWrite::ForgetIncoming => self.incoming.clear(),
+            _ => {}
         }
     }
 }
@@ -52,6 +65,20 @@ impl ClientLists for ClientTables {
 
     fn synced_named(&self, folder: NodeId, name: &str) -> Vec<Node> {
         self.places.named(folder, name).map(|id| self.synced[&id].clone()).collect()
+    }
+
+    fn incoming(&self, id: NodeId) -> Option<Node> {
+        self.incoming.get(&id).cloned()
+    }
+
+    fn incoming_named(&self, folder: NodeId, name: &str) -> Vec<Node> {
+        self.incoming.values().filter(|n| n.parent == folder && n.name == name).cloned().collect()
+    }
+
+    fn differences(&self) -> Vec<(Option<Node>, Option<Node>)> {
+        let ids: BTreeSet<NodeId> = self.synced.keys().chain(self.incoming.keys()).copied().collect();
+        let both = ids.into_iter().map(|id| (self.synced(id), self.incoming(id)));
+        both.filter(|(old, new)| old != new).collect()
     }
 }
 
