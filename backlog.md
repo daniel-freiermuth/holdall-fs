@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 65.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 66.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -40,11 +40,15 @@ Nothing in progress.
 - **Why:** some folders must be available without a connection, and must not be removed from the cache.
 - **Done when:** a folder can be marked and unmarked, also with everything added to it later. It is downloaded ahead, is never cleaned up, and the status tells whether it is complete. If it doesn't fit on the disk, the status says so.
 
+### 9. Switch between local and remote connection
+
+- **Why:** at home the server is reachable directly and much faster than over the internet.
+- **Done when:** the client knows several addresses, uses the fastest that answers, and changes over without interrupting open files. It never sends its token to something that isn't our server, so this needs number 12 first or at the same time.
+
 ## Later
 
 ### Milestone 1: read-only folder
 
-- **9. Switch between local and remote connection** without interrupting open files.
 - **11. Prevent accidental mass downloads** by search indexers and thumbnails.
 
 ### Milestone 2: pending changes
@@ -108,7 +112,8 @@ Nothing in progress.
 
 ## Ideas
 
-- **39. `turmoil`** to simulate the network with the real client and server code. Would it find more than our simulator and 20?
+- **39. `turmoil`** to simulate the network with the real client and server code. It works with `tokio` only, but our client uses blocking connections and threads. Decide with number 20, or if the client moves to `tokio`.
+- **65. Shorten failing runs automatically**, as `proptest` does: leave out steps as long as the failure stays. Our simulator only prints the whole run. Its steps depend on each other through one random number, so they would first have to become a list.
 - **40. OAuth** or another external login. Is it worth it for five users?
 - **45. Server also accepts the previous protocol**, so clients can be updated a bit later. Until they are, they can't open files that aren't cached. Worth it before the trial or with a phone app, not while the protocol still changes often.
 - **47. WebDAV or SFTP** as an additional access for phones and other programs. Not a replacement for our protocol: neither has pending changes, change lists or conflict checks. WebDAV could spare us a phone app.
