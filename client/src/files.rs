@@ -8,7 +8,7 @@ use crate::disk::{Disk, Saved, Store};
 use crate::download::Download;
 use crate::remote::Remote;
 use fileserver_core::client::{Client, Error, Handle, Limits, Unknown, View};
-use fileserver_core::protocol::{Attributes, Content, Id, Kind, NodeId, ROOT};
+use fileserver_core::protocol::{Attributes, Content, Id, Kind, NodeId, ROOT, Seq};
 use fileserver_storage::hash_file;
 use fuser::{Errno, INodeNo, Notifier};
 use std::collections::HashMap;
@@ -92,6 +92,9 @@ pub struct State {
     not_loaded: Option<Unknown>,
     /// Why there is no connection.
     pub problem: Option<String>,
+    /// The server's last change, as far as known. `None` without a connection,
+    /// so that the server is asked.
+    pub announced: Option<Seq>,
     /// The server or this data folder was reset or restored, so the server may
     /// have lost what it once confirmed.
     pub halted: bool,
@@ -541,6 +544,7 @@ impl Shared {
             broken: false,
             not_loaded: None,
             problem: Some("the server hasn't answered yet".into()),
+            announced: None,
             halted: false,
             downloads: HashMap::new(),
             files: HashMap::new(),

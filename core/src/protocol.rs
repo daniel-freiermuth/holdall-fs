@@ -2,10 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::time::Duration;
 
 /// Client and server only talk if this is the same on both sides. Increase it
 /// with every change to the messages; `server/tests/protocol.rs` notices them.
-pub const PROTOCOL: u32 = 4;
+pub const PROTOCOL: u32 = 5;
 /// The HTTP header that carries it, in every request and every answer.
 pub const PROTOCOL_HEADER: &str = "fileserver-protocol";
 
@@ -275,6 +276,15 @@ pub enum Halt {
     /// The client's data folder was restored from a backup.
     ClientIsOlder,
 }
+
+/// Asks for the number of the last change, but only once it is not `known` any
+/// more. After [`LONGEST_WAIT`] the answer comes anyway.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct WaitRequest {
+    pub known: Seq,
+}
+
+pub const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
 /// Asks for one part of a file's content. A checksum alone gives no access.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

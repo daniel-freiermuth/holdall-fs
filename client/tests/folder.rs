@@ -854,6 +854,86 @@ fn folders_open_before_the_list_is_complete() {
     assert_eq!(fs::read_dir(&one).unwrap().count(), 3_001);
 }
 
+#[test]
+fn changes_from_other_devices_appear_at_once() {
+    if !isolated("changes_from_other_devices_appear_at_once") {
+        return;
+    }
+    let mut world = World::new("at-once");
+    let writer = world.start("writer");
+    let bytes = slow_proxy(7171, 1_000_000, Duration::from_millis(50));
+    world.port = 7171;
+    let reader = world.start("reader");
+    let mut times = Vec::new();
+    for n in 0..20 {
+        // Not always at the same moment of whatever happens regularly.
+        sleep(Duration::from_millis(150 + 37 * n));
+        let (from, to) = (writer.join(format!("file {n}")), reader.join(format!("file {n}")));
+        fs::write(from, "new").unwrap();
+        world.wait_until_safe("writer");
+        let safe = Instant::now();
+        while !to.exists() {
+            assert!(safe.elapsed() < Duration::from_secs(5), "file {n} doesn't appear");
+            sleep(Duration::from_millis(5));
+        }
+        times.push(safe.elapsed().as_millis());
+    }
+    times.sort_unstable();
+    println!("until a change appears: median {} ms, longest {} ms", times[10], times[19]);
+    // Once asking for news, once fetching them, and what the machine needs.
+    assert!(times[10] < 200, "{times:?}");
+
+    sleep(Duration::from_secs(2));
+    let before = bytes.load(Ordering::Relaxed);
+    sleep(Duration::from_secs(5));
+    assert_eq!(bytes.load(Ordering::Relaxed), before, "nothing has happened, but there was traffic");
+
+    world.kill_server();
+    wait("the lost connection", || world.status("reader").starts_with("Not connected"));
+    world.start_server();
+    fs::write(writer.join("later"), "new").unwrap();
+    wait("the change after the restart", || reader.join("later").exists());
+}
+
+/// Packets vanish without any error, as after changing networks.
+#[test]
+fn a_connection_that_breaks_silently_is_replaced() {
+    if !isolated("a_connection_that_breaks_silently_is_replaced") {
+        return;
+    }
+    let mut world = World::new("silent");
+    let writer = world.start("writer");
+    slow_proxy(7171, 100_000_000, Duration::ZERO);
+    world.port = 7171;
+    let reader = world.start("reader");
+    wait("both to be connected", || ["reader", "writer"].iter().all(|c| world.status(c) == "Connected\nAll safe\n"));
+    sleep(Duration::from_secs(1));
+    // Only what has been connected so far.
+    let connections = fs::read_to_string("/proc/net/tcp").unwrap();
+    let proxy = format!("0100007F:{:04X}", 7171);
+    let old: Vec<u16> = connections
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace().skip(1);
+            let (local, remote) = (words.next()?, words.next()?);
+            (remote == proxy).then(|| u16::from_str_radix(local.split_once(':')?.1, 16).ok())?
+        })
+        .collect();
+    assert!(!old.is_empty(), "{connections}");
+    for port in old {
+        for direction in ["--sport", "--dport"] {
+            let mut command = Command::new("iptables");
+            command.args(["-A", "INPUT", "-p", "tcp", direction, &port.to_string(), "-j", "DROP"]);
+            assert!(command.status().unwrap().success());
+        }
+    }
+    fs::write(writer.join("file"), "new").unwrap();
+    world.wait_until_safe("writer");
+    let broken = Instant::now();
+    wait("the change over a new connection", || reader.join("file").exists());
+    println!("noticed after {:.1} s", broken.elapsed().as_secs_f64());
+}
+
 /// Forwards connections to the server like an internet connection: answers
 /// share `rate` bytes per second, and everything takes half of `delay` each
 /// way. Counts the bytes of the answers.
@@ -895,7 +975,7 @@ fn slow_proxy(port: u16, rate: u64, delay: Duration) -> Arc<AtomicU64> {
     std::thread::spawn(move || {
         for client in listener.incoming() {
             let client = client.unwrap();
-            let server = TcpStream::connect("127.0.0.1:7070").unwrap();
+            let Ok(server) = TcpStream::connect("127.0.0.1:7070") else { continue };
             for stream in [&client, &server] {
                 stream.set_nodelay(true).unwrap();
             }

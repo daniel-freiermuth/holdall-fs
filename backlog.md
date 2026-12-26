@@ -40,11 +40,6 @@ Nothing in progress.
 - **Why:** required before the server is reachable from another machine, and for number 9.
 - **Done when:** client and server only talk encrypted, and the client recognizes its server without a public certificate. HTTP/1.1 and HTTP/2 are compared at 1 MB/s with some packet loss, and the faster one is kept. HTTP/3 only once phones matter.
 
-### 50. Changes from other devices appear at once
-
-- **Why:** clients ask the server every second. That delays changes, costs traffic and wakes up devices for nothing.
-- **Done when:** the server tells waiting clients about a change within 0.1 s plus the network delay, an idle client sends at most one small request per minute, and a broken connection is noticed and replaced.
-
 ## Later
 
 ### Milestone 2: pending changes

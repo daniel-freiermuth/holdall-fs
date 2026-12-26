@@ -32,11 +32,15 @@ use axum::routing::post;
 use disk::Disk;
 use fileserver_core::disk::{Database, ServerLists};
 use fileserver_core::parts;
-use fileserver_core::protocol::{self as protocol, Envelope, Id, PROTOCOL, PROTOCOL_HEADER, ReadRequest, Reply};
+use fileserver_core::protocol::{
+    self as protocol, Envelope, Id, LONGEST_WAIT, PROTOCOL, PROTOCOL_HEADER, ReadRequest, Reply, Seq, WaitRequest,
+};
 use fileserver_core::server::{Limits, Server};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::sync::watch;
+use tokio::time::timeout;
 
 /// Higher levels take longer and save almost nothing here.
 const COMPRESSION: i32 = 3;
@@ -48,6 +52,9 @@ struct App {
     folder: PathBuf,
     id: Id,
     core: Mutex<Server<Disk>>,
+    /// The number of the last change. Whoever waits for it needs neither the
+    /// lock nor the database.
+    last_change: watch::Sender<Seq>,
 }
 
 type Answer<T> = Result<T, StatusCode>;
@@ -89,15 +96,14 @@ impl App {
         }
         let reply: Reply = {
             let mut server = self.core();
-            if let Ok(reply) = server.exchange(self.id, true, device, envelope) {
-                reply
-            } else {
-                // Memory and disk may differ now; only the disk counts.
-                if server.restart().is_err() {
-                    std::process::exit(1);
-                }
-                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            let reply = server.exchange(self.id, true, device, envelope);
+            // Memory and disk may differ after a failure; only the disk counts.
+            if reply.is_err() && server.restart().is_err() {
+                std::process::exit(1);
             }
+            let seq = server.position().seq;
+            self.last_change.send_if_modified(|last| std::mem::replace(last, seq) != seq);
+            reply.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         };
         let bytes = postcard::to_stdvec(&reply).map_err(|e| broken(io::Error::other(e)))?;
         zstd::bulk::compress(&bytes, COMPRESSION).map_err(broken)
@@ -136,6 +142,17 @@ async fn read(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> A
     .await
 }
 
+async fn wait(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Answer<Vec<u8>> {
+    let mut last_change = app.last_change.subscribe();
+    blocking(move || app.device(&headers).map(|_| Vec::new())).await?;
+    let WaitRequest { known } = postcard::from_bytes(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let seq = match timeout(LONGEST_WAIT, last_change.wait_for(|seq| *seq != known)).await {
+        Ok(Ok(seq)) => *seq,
+        Ok(Err(_)) | Err(_) => known,
+    };
+    postcard::to_stdvec(&seq).map_err(|e| broken(io::Error::other(e)))
+}
+
 /// Refuses clients of another version before anything of theirs is read.
 async fn check_protocol(request: Request, next: Next) -> Response {
     let version = request.headers().get(PROTOCOL_HEADER).and_then(|v| v.to_str().ok()?.parse().ok());
@@ -153,10 +170,12 @@ pub async fn serve(folder: &Path, listener: tokio::net::TcpListener) -> io::Resu
     getrandom::fill(&mut run_id).map_err(io::Error::other)?;
     let server = Server::start(disk, Limits::default(), run_id);
     let server = server.map_err(|_| io::Error::other("the database can't be read"))?;
-    let app = Arc::new(App { folder: folder.to_owned(), id, core: Mutex::new(server) });
+    let last_change = watch::Sender::new(server.position().seq);
+    let app = Arc::new(App { folder: folder.to_owned(), id, core: Mutex::new(server), last_change });
     let router = Router::new()
         .route("/exchange", post(exchange))
         .route("/read", post(read))
+        .route("/wait", post(wait))
         .layer(DefaultBodyLimit::max(MAX_REQUEST))
         .layer(from_fn(check_protocol))
         .with_state(app);
@@ -175,7 +194,7 @@ mod tests {
         let mut disk = Disk::open(&folder).unwrap();
         let id = disk.identity().unwrap();
         let core = Mutex::new(Server::start(disk, Limits::default(), [1; 16]).unwrap());
-        let app = App { folder: folder.clone(), id, core };
+        let app = App { folder: folder.clone(), id, core, last_change: watch::Sender::new(0) };
         let crash = catch_unwind(AssertUnwindSafe(|| {
             let _server = app.core();
             panic!("on purpose");

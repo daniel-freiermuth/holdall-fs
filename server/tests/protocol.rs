@@ -80,13 +80,14 @@ fn every_change_to_the_messages_has_a_new_version() {
         postcard::to_stdvec(&Reply::Ok { server: [3; 16], position, responses: responses() }),
         postcard::to_stdvec(&ReadRequest { node: NODE, content: CONTENT, part: 2 }),
         postcard::to_stdvec(&Part { proof: vec![[4; 32]], bytes: vec![1, 2, 3] }),
+        postcard::to_stdvec(&WaitRequest { known: 8 }),
     ];
     messages.extend(halts.map(|halt| postcard::to_stdvec(&Reply::Halt(halt))));
     let all: Vec<u8> = messages.into_iter().flat_map(Result::unwrap).collect();
     let now = (PROTOCOL, blake3::hash(&all).to_hex().to_string());
     assert_eq!(
         (now.0, now.1.as_str()),
-        (4, "fd5834e549a4e013ed51c3b264d4e89c0436d6a396f29ac7141f742bdc5cd9c2"),
+        (5, "71b3932ccb64c0d3845956cc17a8fe56a90fc2f40ecfca656239221851c5475f"),
         "the messages have changed: increase PROTOCOL, then put both values here"
     );
 }

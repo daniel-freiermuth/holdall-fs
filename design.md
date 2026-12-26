@@ -322,6 +322,11 @@ Our own messages, sent over HTTP/1.1 as `POST`. HTTP only transports them; it ne
 |---|---|
 | `/exchange` | Everything about lists and changes. Many requests at once, answers compressed with zstd |
 | `/read` | One part of a file (256 KiB) with the hashes that prove it. Separate, so that reading doesn't wait for lists |
+| `/wait` | Answered as soon as the last change has another number than the client says, at the latest after a minute |
+
+**A connected client always has one `/wait` open.** When it is answered, the client fetches the changes with an exchange. So changes from other devices appear at once, and an idle client sends only two tiny requests per minute: the next `/wait`, and one exchange in case news ever got lost. The answer only says that there is news. If waiting fails, the client asks every second instead.
+
+An unused connection is tested every 10 seconds, because it can break without a sign, e.g. after changing networks. After 20 seconds without an answer it is replaced. The status can say "Connected" that long although the server is gone; "All safe" stays true.
 
 Every request carries the protocol number and the device's token. An exchange also names both databases and the last change the client has heard of, so that a reset or restored side is noticed (section 3.9).
 
@@ -340,7 +345,7 @@ Every request carries the protocol number and the device's token. An exchange al
 2. The client sends the `Part`s and another `Offer`. Now nothing is missing.
 3. The client sends `Commit`: change 17, new content for this file, based on version 4812. The server checks the content, stores everything durably and answers `Done` with version 4813.
 4. If this answer is lost, the client sends change 17 again. The server knows the number and repeats its answer.
-5. Ben's client asks every second for changes since 4812 and receives the new entry. The content is read through `/read` when Ben opens the file.
+5. Ben's client has been waiting for news. The server answers, the client asks for changes since 4812 and receives the new entry. The content is read through `/read` when Ben opens the file.
 
 If Ben had saved first, the file would no longer be at 4812. The server would then keep both versions and answer `Conflict`.
 

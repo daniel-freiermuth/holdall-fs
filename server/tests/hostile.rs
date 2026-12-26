@@ -99,6 +99,10 @@ fn nonsense_never_makes_the_server_fail() {
     assert_eq!(send(address, "/exchange", &token, &envelope(vec![Request::Feed { since: 0 }; 100_000])), 400);
     assert_eq!(send(address, "/exchange", "1:wrong", &envelope(Vec::new())), 401);
     assert_eq!(send(address, "/exchange", &token, &envelope(vec![Request::Feed { since: 0 }])), 200);
+    let wait = |known| postcard::to_stdvec(&WaitRequest { known }).unwrap();
+    assert_eq!(send(address, "/wait", &token, &wait(u64::MAX)), 200);
+    assert_eq!(send(address, "/wait", &token, &[0xff; 11]), 400);
+    assert_eq!(send(address, "/wait", "1:wrong", &wait(0)), 401);
     drop(runtime);
     std::fs::remove_dir_all(&folder).unwrap();
 }

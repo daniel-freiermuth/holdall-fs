@@ -3,17 +3,19 @@
 use crate::files::Shared;
 use crate::status::{self, halted};
 use fileserver_core::client::Unknown;
-use fileserver_core::protocol::{Envelope, Reply, Request};
+use fileserver_core::protocol::{Envelope, LONGEST_WAIT, Reply, Request, Seq};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Content sent at once; more would be lost when the connection breaks.
 const MAX_BODY: usize = 1024 * 1024;
 const PAUSE: Duration = Duration::from_secs(1);
 const MAX_PAUSE: Duration = Duration::from_secs(5);
+/// While someone else copies many files, news come together at this interval.
+const GATHER: Duration = Duration::from_millis(100);
 
 fn size(request: &Request) -> usize {
     match request {
@@ -37,7 +39,19 @@ impl Shared {
         }
     }
 
-    fn send(&self, requests: Vec<Request>) -> Result<u64, String> {
+    fn send(&self, requests: Vec<Request>) -> Result<Seq, String> {
+        let sent = self.try_send(requests);
+        let mut state = self.lock();
+        let was_connected = state.announced.is_some();
+        state.announced = sent.as_ref().ok().copied();
+        if !was_connected && sent.is_ok() {
+            // `wait_for_news` can go on.
+            self.changed.notify_all();
+        }
+        sent
+    }
+
+    fn try_send(&self, requests: Vec<Request>) -> Result<Seq, String> {
         let envelope = {
             let state = self.lock();
             let known = state.client.state();
@@ -83,6 +97,11 @@ impl Shared {
     /// Returns whether there may be more to do right away.
     fn exchange(&self) -> Result<bool, String> {
         let requests = self.next_requests()?;
+        if let [Request::Feed { since }] = requests[..]
+            && self.lock().announced == Some(since)
+        {
+            return Ok(false);
+        }
         let busy = requests.len() > 1;
         let mut body = Vec::new();
         let mut bytes = 0;
@@ -118,15 +137,53 @@ impl Shared {
         }
     }
 
+    /// Lets the server tell when something has changed, and notices when the
+    /// connection breaks. Should this fail, the server is asked every second.
+    fn wait_for_news(&self) {
+        while !self.ended.load(Ordering::Relaxed) {
+            let state = self.lock();
+            let Some(known) = state.announced else {
+                drop(self.changed.wait_timeout(state, PAUSE));
+                continue;
+            };
+            drop(state);
+            let news = self.remote.wait(known);
+            let mut state = self.lock();
+            let pause = match news {
+                Ok(seq) if seq == known => continue,
+                Ok(seq) => {
+                    // Without a connection, only an exchange may say that there is one.
+                    state.announced = state.announced.and(Some(seq));
+                    GATHER
+                }
+                Err(_) => {
+                    state.announced = None;
+                    PAUSE
+                }
+            };
+            drop(state);
+            self.changed.notify_all();
+            thread::sleep(pause);
+        }
+    }
+
     pub fn run_in_background(self: &Arc<Self>) {
         if let Err(e) = status::serve(self) {
             // Uploading matters more. Whoever asks is told that nothing runs.
             eprintln!("can't tell the status: {e}");
         }
         let shared = self.clone();
+        thread::spawn(move || shared.wait_for_news());
+        let shared = self.clone();
         thread::spawn(move || {
             let mut pause = PAUSE;
+            let mut asked = Instant::now();
             while !shared.ended.load(Ordering::Relaxed) {
+                if asked.elapsed() > LONGEST_WAIT {
+                    // Whatever goes wrong with waiting, nothing is missed for long.
+                    shared.lock().announced = None;
+                    asked = Instant::now();
+                }
                 let result = shared.exchange();
                 let mut state = shared.lock();
                 state.problem = result.as_ref().err().cloned();
@@ -138,7 +195,7 @@ impl Shared {
                 if state.problem.is_some() {
                     drop(state);
                     thread::sleep(pause);
-                } else {
+                } else if state.announced == Some(state.client.state().cursor) {
                     drop(shared.changed.wait_timeout(state, pause));
                 }
             }
