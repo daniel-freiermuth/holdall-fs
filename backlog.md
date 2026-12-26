@@ -41,13 +41,17 @@ Nothing in progress.
 - **Why:** a router that sends requests straight back makes one address enough at home and elsewhere. But when the laptop changes networks, a movie stops for about 7 seconds, and changes from others need up to 16 seconds. Without any connection for longer than about 10 seconds, reading fails with an error.
 - **Done when:** the client hears from Linux that the network has changed and connects again within a second. Reading waits a sensible time for a connection before it fails. Both are tested through Caddy.
 
+### 15. Continue after the server is restored from a backup
+
+- **Why:** clients that know more than the backup stop. That is safe, but they can't send the missing changes again yet, although they may have the only copy.
+- **Done when:** after a restore, clients offer everything the backup lacks and they still have. Nothing newer on the server is overwritten, the status names what couldn't be recovered, and the simulator covers restores at any moment.
+
 ## Later
 
 ### Milestone 2: pending changes
 
 - **13. Upload only changed parts** of large files.
 - **14. Priorities:** opened files before bulk transfers. Also for parts read ahead: at 1 MB/s, opening another file right after playing a movie took 2 s.
-- **15. Server restored from a backup.** Clients that know more than the backup stop, but can't send the missing changes again yet.
 - **16. Upload files that stay open for a long time.** Currently they wait until they are closed.
 - **17. Copy in millions of files at once.** Pending changes are kept in memory, so this may need too much. All changes also go into one message, which the server refuses above 32 MB: with several hundred thousand at once, nothing would be uploaded any more. Nothing is lost, but it doesn't recover by itself.
 - **19. Instant moving and copying inside the folder.** Moving already is, except between shared folders later. Copies could reuse the content instead of reading and storing it again.
