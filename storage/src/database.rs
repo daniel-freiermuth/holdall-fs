@@ -7,13 +7,15 @@ use std::fs::{self, File};
 use std::io;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The oldest format that can still be upgraded.
 const OLDEST: i64 = 2;
 /// In KB. Enough for the inner pages of all indexes with millions of files.
 const CACHE: i64 = 32 * 1024;
 /// How large the journal gets before it is moved into the database.
-const JOURNAL: u64 = 4 * 1024 * 1024;
+/// Pages that change often are then only written to the database once.
+const JOURNAL: u64 = 32 * 1024 * 1024;
 
 const SCHEMA: &str = "
     CREATE TABLE settings (name TEXT PRIMARY KEY, value BLOB NOT NULL) STRICT, WITHOUT ROWID;
@@ -71,6 +73,28 @@ enum Doubt {
     Everything,
 }
 
+/// The journal, to sync it while others use the database. SQLite writes there
+/// in order, so this takes along everything committed before.
+pub struct Journal {
+    file: File,
+    /// The system reports a failure only once, but everyone has to know.
+    failed: Mutex<bool>,
+}
+
+impl Journal {
+    pub fn sync(&self) -> io::Result<()> {
+        let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+        if *failed {
+            return Err(io::Error::other("the journal of the database couldn't be written before"));
+        }
+        self.file.sync_data().inspect_err(|_| *failed = true)
+    }
+
+    fn has_failed(&self) -> bool {
+        *self.failed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// A SQLite database that no other process can open at the same time.
 ///
 /// ```text
@@ -83,6 +107,8 @@ pub struct Db<W> {
     connection: Connection,
     path: PathBuf,
     doubt: Doubt,
+    /// Opened after the first sync, so there is nothing it hasn't heard of.
+    journal: Option<Arc<Journal>>,
     writes: PhantomData<fn(W)>,
 }
 
@@ -188,7 +214,7 @@ impl<W: Write> Db<W> {
         }
         connection.pragma_update(None, "synchronous", "NORMAL").map_err(error)?;
         let doubt = if beside(path, "failed").exists() { Doubt::Everything } else { Doubt::Journal };
-        Ok(Self { connection, path: path.to_owned(), doubt, writes: PhantomData })
+        Ok(Self { connection, path: path.to_owned(), doubt, journal: None, writes: PhantomData })
     }
 
     pub fn connection(&self) -> &Connection {
@@ -262,6 +288,10 @@ impl<W: Write> Db<W> {
     /// In this journal mode SQLite writes in order but syncs only when asked
     /// to: one synced transaction takes all earlier ones along.
     pub fn sync(&mut self) -> io::Result<()> {
+        if self.journal.as_ref().is_some_and(|j| j.has_failed()) {
+            self.doubt = Doubt::Everything;
+            note_failure(&self.path);
+        }
         match self.doubt {
             Doubt::Nothing => {}
             // Writes a second time what may only be in the system's memory.
@@ -277,8 +307,25 @@ impl<W: Write> Db<W> {
         };
         let result = run();
         self.checked(result)?;
+        if self.journal.is_none() {
+            let file = File::open(journal(&self.path))?;
+            self.journal = Some(Arc::new(Journal { file, failed: Mutex::default() }));
+        }
         self.doubt = Doubt::Nothing;
         Ok(())
+    }
+
+    /// Syncing this is enough, instead of `sync`. `None` after a failure.
+    /// `finish_sync` has to follow.
+    pub fn journal(&self) -> Option<Arc<Journal>> {
+        self.journal.clone().filter(|_| self.doubt == Doubt::Nothing)
+    }
+
+    /// Everything committed before `journal` was called is durable if this
+    /// succeeds.
+    pub fn finish_sync(&mut self, journal: Option<&Arc<Journal>>) -> io::Result<()> {
+        let same = |now: Arc<Journal>| journal.is_some_and(|j| Arc::ptr_eq(&now, j) && !j.has_failed());
+        if self.journal().is_some_and(same) { Ok(()) } else { self.sync() }
     }
 
     /// Moves everything from the journal into the database file.
@@ -398,6 +445,48 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_outside_leads_to_a_new_file() {
+        let path = old("outside");
+        let mut db = Db::<Old>::open(&path).unwrap();
+        assert!(db.journal().is_none(), "nobody knows what happened before");
+        db.finish_sync(None).unwrap();
+        let inode = || std::os::unix::fs::MetadataExt::ino(&fs::metadata(&path).unwrap());
+        let first = inode();
+        db.commit(&[Old(8)]).unwrap();
+        let journal = db.journal().unwrap();
+        journal.sync().unwrap();
+        db.finish_sync(Some(&journal)).unwrap();
+        assert_eq!(inode(), first, "replaced without need");
+
+        *journal.failed.lock().unwrap() = true;
+        assert!(journal.sync().is_err(), "a failure was forgotten");
+        db.finish_sync(Some(&journal)).unwrap();
+        let second = inode();
+        assert_ne!(second, first, "still the same file");
+        // It belongs to the old file, so it says nothing about this one.
+        db.commit(&[Old(9)]).unwrap();
+        db.finish_sync(Some(&journal)).unwrap();
+        assert_eq!(inode(), second, "replaced again");
+        assert_eq!(db.load().unwrap(), 9);
+
+        // The same if that one hasn't failed itself.
+        let journal = db.journal().unwrap();
+        db.doubt = Doubt::Everything;
+        db.sync().unwrap();
+        db.commit(&[Old(10)]).unwrap();
+        let before = db.setting("synced").unwrap();
+        db.finish_sync(Some(&journal)).unwrap();
+        assert_ne!(db.setting("synced").unwrap(), before, "taken for synced because of another file");
+
+        // This can't be synced. The system would report it every time, but a
+        // disk does so only once.
+        let journal = Journal { file: File::open("/dev/null").unwrap(), failed: Mutex::default() };
+        assert!(journal.sync().is_err());
+        assert!(journal.has_failed(), "a failure was forgotten");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn replacing_can_be_interrupted() {
         for step in 0..3 {
             let path = old(&format!("interrupted-{step}"));
@@ -424,7 +513,7 @@ mod tests {
     fn the_journal_stays_small() {
         let path = old("journal");
         let mut db = Db::<Old>::open(&path).unwrap();
-        for n in 0..3000 {
+        for n in 0..12_000 {
             db.commit(&[Old(n as u8)]).unwrap();
         }
         assert!(fs::metadata(journal(&path)).unwrap().len() < JOURNAL * 11 / 10);

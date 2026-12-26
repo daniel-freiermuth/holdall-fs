@@ -27,6 +27,7 @@ pub trait Database {
 
     fn load(&mut self) -> Result<Self::State>;
     fn commit(&mut self, writes: &[Self::Write]) -> Result<()>;
+    /// The client also syncs without this, while it goes on, see `Client`.
     fn sync_db(&mut self) -> Result<()>;
     /// Includes everything committed so far.
     fn lists(&self) -> &Self::Lists;
@@ -68,7 +69,8 @@ pub trait ServerLists {
 /// The client's storage for pending content.
 ///
 /// Content survives a power cut only after `sync_contents`; before that it may
-/// vanish or be damaged. Storing content again never harms an intact copy.
+/// vanish or be damaged. Storing content again never harms an intact copy, not
+/// even in a power cut.
 pub trait ClientDisk: Database<State = ClientState, Write = ClientWrite, Lists: ClientLists> {
     /// Where new content comes from, e.g. the working copy of an open file.
     type Source;

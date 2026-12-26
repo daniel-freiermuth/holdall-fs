@@ -134,9 +134,19 @@ stateDiagram-v2
 
 "Durable" here means on the client. The status still shows the file as pending until the server confirms it.
 
+**Nobody waits for the disk without asking for it.** Syncing takes long, so it runs in the background, in steps:
+
+1. Sync all new content.
+2. Note in the database which content is synced, and which changes will be sent.
+3. Sync the database, once for everything.
+4. Only now, send the changes and delete content that is no longer needed.
+
+Programs can go on between all steps. What they save meanwhile belongs to the next round, and doesn't count as durable yet. While many files are saved, the client pauses between the rounds, so the disk has time for the programs, and many files share one sync. The simulator lets anything happen between the steps, including power cuts.
+
 **When the disk refuses a write**, nothing can be taken for granted any more. Linux reports the failure only once; the next `fsync` succeeds without writing anything. On ext4, even writing the same data to the same place again doesn't help: after a power cut the file contains zeros. Therefore:
 
 - **What could not be synced is written again to a new file**, never to the same place. This applies to content and to both databases. Downloaded parts are freed and fetched again.
+- **It gets the old place only after it is synced.** Other pending files may have the same content, and the old copy may be fine after all.
 - **SQLite doesn't empty its journal on its own.** It ignores errors when it does, so we do it ourselves.
 - **After a start, only what the database calls synced is trusted.** Another process may have seen the failure before.
 - **Damaged content never becomes a new version.** Before a program's changes are added to a file whose last version isn't synced yet, that version is checked. A file that was written over a longer time is synced before its checksum is calculated.
@@ -530,32 +540,32 @@ The simulator keeps its own notes for this, made from what the users wrote and n
 Before a change counts as pending, its content must be durable on the disk (section 3.3). In `Client::flush`, one line does that:
 
 ```rust
-self.disk.sync_contents(&contents)?;
+self.disk.sync_contents(&unsynced)?;
 ```
 
-Without it, everything seems to work: 1,000 runs without power cuts find nothing. With power cuts, 876 of 1,000 fail. The shortest failure we found takes six steps. This is its log, with seed 415:
+Without it, everything seems to work: 1,000 runs without power cuts find nothing. With power cuts, 757 of 1,000 fail. The shortest failure we found takes seven steps. This is its log, with seed 11690:
 
 ```text
-   2  laptop 1: makes everything durable, sends 1 messages
-   3  arrives   laptop 1 to server: what changed after 0?
-   3  arrives   server to laptop 1: changes 0 to 0: nothing
-   4  laptop 1: save /d.txt #4f0e4e
-   5  laptop 1: makes everything durable, sends 2 messages
-   6  laptop 1: power cut, starts again
+   1  laptop 1: makes everything durable, sends 1 messages
+   2  arrives   laptop 1 to server: what changed after 0?
+   2  arrives   server to laptop 1: changes 0 to 0: nothing
+   4  laptop 1: save /a #98aa48
+   5  laptop 1: makes everything durable
+   7  laptop 1: power cut, starts again
 
-pending content #4f0e4e is damaged after a restart
+pending content #98aa48 is damaged after a restart
 ```
 
 Read it like this:
 
-- **Steps 2 and 3:** the laptop asks for the list of files. There are none yet.
-- **Step 4:** the user saves `d.txt`. `#4f0e4e` is the beginning of the checksum of its content.
-- **Step 5:** the client believes that everything is durable now, and offers the content to the server. The database is synced, the content is not.
-- **Step 6:** after the power cut, the database still says that `d.txt` waits for its upload, but the content is damaged. The server has not received it yet, so it is lost.
+- **Steps 1 and 2:** the laptop asks for the list of files. There are none yet.
+- **Step 4:** the user saves `a`. `#98aa48` is the beginning of the checksum of its content.
+- **Step 5:** the client believes that everything is durable now. The database is synced, the content is not.
+- **Step 7:** after the power cut, the database still says that `a` waits for its upload, but the content is damaged. The server has not received it yet, so it is lost.
 
-In step 1, the dice chose something that had no effect. **With the line in place**, the same run goes on: the laptop uploads the content, and the server confirms `version 1 of d.txt`.
+In steps 3 and 6, the dice chose something that had no effect. **With the line in place**, the same run goes on: the laptop uploads the content, and the server confirms `version 1 of a`.
 
-This is also how we check the tests themselves: a mistake planted on purpose must be found.
+This is also how we check the tests themselves: a mistake planted on purpose must be found. `just planted` does that with every patch in `planted`, including this one.
 
 #### Working with it
 
@@ -608,7 +618,7 @@ Still missing for this: permissions per user or device, storage limits and resto
 | After changes to `core`, before every milestone | `just simulate`: many more random sequences |
 | After changes to the connection, before every milestone | `just proxy`: a real Caddy, wrong certificates, broken connections. Needs Caddy |
 | After changes to anything that writes to a disk, before every milestone | `just power`: power cuts and failing disks in a virtual machine. Needs QEMU |
-| After changes to level 1 | `just mutants <file>` |
+| After changes to level 1 | `just mutants <file>`, and `just planted` with the bugs we know |
 | Now and then | `just coverage`: lines no test reaches |
 
 This can't prove that there are no bugs. It makes them rare, and limits what one of them can damage.
@@ -630,7 +640,7 @@ Each milestone must pass before the next one starts.
 
 **The test version is not ready for real files:** every device sees and may change everything. All known limits and open work are in `backlog.md`.
 
-Measured on one machine without network delay: 10,000 files of 4 KB are copied into the folder in about 19 s and are safe on the server almost immediately after. A 1.5 GB file takes 2.7 s to copy and 7 s to upload.
+Measured on one machine without network delay: 10,000 tiny files are copied into the folder in 10 to 12 s and are safe on the server 1 to 2 s later. On Daniel's desktop it takes 7 to 9 s. `copying_small_files` in `client/tests/folder.rs` measures it. A 1.5 GB file takes 2.7 s to copy and 7 s to upload.
 
 A 10-minute video of 292 MB, over a simulated connection with 1 MB/s and 50 ms delay:
 

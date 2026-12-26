@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 71.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 72.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -29,12 +29,6 @@ Empty.
 Nothing in progress.
 
 ## Next
-
-### 18. Faster copying of many small files
-
-- **Why:** on Daniel's desktop, 10,000 tiny files take between 21 and 86 s, a plain disk needs 0.7 s in the test environment. Copying 2,000 files of one byte writes 180 to 420 MB to the disk.
-- **Known so far:** programs wait while the client syncs its database, because both need the same lock. It syncs about 1,500 times for 2,000 files, which took 31 to 48% of the time in fast runs. Slow runs with the same program happen when it is 3 to 5 times slower; the likely reason is that syncing takes longer then, but that isn't measured yet.
-- **Done when:** no program waits for a sync it hasn't asked for, a copy causes a few syncs per second instead of hundreds, and 10,000 tiny files reliably take less than 10 s on the desktop. All power cut tests still pass.
 
 ### 70. Keep planted bugs and measurements
 
@@ -109,6 +103,7 @@ Nothing in progress.
 - **43. Reading on a full disk.** If pending changes fill the disk, uploaded files larger than about 4 MB can't be opened until there is space. They could be read without storing them.
 - **37. Review how we use SQLite** against current recommendations: settings, indexes, queries.
 - **49. Use waiting times during the first list.** At 1 MB/s it takes 165 s, of which only 128 s are the transfer. The client could ask for the next block while it stores the last one.
+- **71. Deleted files stay in the lists forever,** on client and server. Reading a folder also reads everything that was ever deleted in it. Measure first; the client may only need deleted folders.
 - **38. A folder with 250,000 entries takes 0.65 s to list.** Probably rare.
 
 ### Polishing

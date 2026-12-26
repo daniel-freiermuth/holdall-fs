@@ -33,6 +33,8 @@ pub struct SimDisk<T: Tables> {
     /// Includes what is not synced yet.
     current: T,
     unsynced: Vec<Vec<T::Write>>,
+    /// How many commits there were, and how many of them are durable.
+    synced: usize,
     contents: BTreeMap<Content, Stored>,
     parts: BTreeMap<(u32, Content), BTreeMap<u64, Vec<u8>>>,
     /// Stops at this many more operations.
@@ -45,6 +47,7 @@ impl<T: Tables> Default for SimDisk<T> {
             durable: T::default(),
             current: T::default(),
             unsynced: Vec::new(),
+            synced: 0,
             contents: BTreeMap::new(),
             parts: BTreeMap::new(),
             fuse: None,
@@ -70,6 +73,7 @@ impl<T: Tables> SimDisk<T> {
         for writes in self.unsynced.drain(..).take(kept) {
             writes.iter().for_each(|w| self.durable.write(w));
         }
+        self.synced += kept;
         self.current = self.durable.clone();
         self.parts.clear();
         self.contents.retain(|_, c| {
@@ -84,6 +88,19 @@ impl<T: Tables> SimDisk<T> {
             }
             true
         });
+    }
+
+    pub fn commits(&self) -> usize {
+        self.synced + self.unsynced.len()
+    }
+
+    /// Syncs only these first commits, as if the others came too late.
+    pub fn sync_first(&mut self, commits: usize) -> Result<()> {
+        self.step()?;
+        let writes = self.unsynced.drain(..commits.saturating_sub(self.synced));
+        writes.flatten().for_each(|w| self.durable.write(&w));
+        self.synced = self.synced.max(commits);
+        Ok(())
     }
 
     /// Looks at stored content without counting as an operation.
@@ -134,11 +151,7 @@ impl<T: Tables> Database for SimDisk<T> {
     }
 
     fn sync_db(&mut self) -> Result<()> {
-        self.step()?;
-        for writes in self.unsynced.drain(..) {
-            writes.iter().for_each(|w| self.durable.write(w));
-        }
-        Ok(())
+        self.sync_first(self.commits())
     }
 }
 

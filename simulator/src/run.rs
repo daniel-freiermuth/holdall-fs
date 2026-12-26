@@ -1,8 +1,8 @@
 use crate::Rng;
 use crate::disk::{Crash, SimDisk};
 use crate::tables::{ClientTables, ServerTables};
-use fileserver_core::client::{self, Client, Error, Unknown, View};
-use fileserver_core::disk::{ClientLists, Database};
+use fileserver_core::client::{self, Client, Error, Prepared, Unknown, View};
+use fileserver_core::disk::{ClientDisk, ClientLists, Database};
 use fileserver_core::protocol::{
     Action, Attributes, ChangeId, Content, Kind, Node, NodeId, Outcome, ROOT, Refusal, Request, Response, Seq,
 };
@@ -77,6 +77,14 @@ struct Effect {
     node: Option<NodeId>,
 }
 
+/// How far a client has got with making everything durable, while its user goes
+/// on. `covered` is how many of the recent effects it includes.
+enum Saving {
+    Contents { unsynced: Vec<Content>, covered: usize },
+    Records { unsynced: Vec<Content>, covered: usize },
+    Database { prepared: Prepared, commits: u64, on_disk: usize, covered: usize },
+}
+
 struct Machine {
     /// Changes when a new laptop takes the place of an old one.
     device: u32,
@@ -87,13 +95,14 @@ struct Machine {
     asked: BTreeMap<Unknown, Seq>,
     /// Effects a power cut may still undo.
     recent: Vec<Effect>,
+    saving: Option<Saving>,
     has_access: bool,
 }
 
 impl Machine {
     fn new(device: u32, added: Seq) -> Self {
         let (client, _) = Client::start(SimDisk::default(), device, CLIENT).expect("no crash armed");
-        Self { device, client, added, asked: BTreeMap::new(), recent: Vec::new(), has_access: true }
+        Self { device, client, added, asked: BTreeMap::new(), recent: Vec::new(), saving: None, has_access: true }
     }
 }
 
@@ -248,7 +257,8 @@ impl World {
         let i = self.rng.below(self.machines.len());
         match self.rng.below(100) {
             0..30 => self.operate(i),
-            30..50 => self.poll(i),
+            30..36 => self.poll(i),
+            36..50 => self.save_a_bit(i),
             50..86 => {
                 for _ in 0..self.network_speed {
                     self.deliver();
@@ -270,6 +280,7 @@ impl World {
             }
             88..91 => {
                 self.log(|| format!("laptop {}: makes everything durable", i + 1));
+                self.finish_saving(i);
                 let m = &mut self.machines[i];
                 if m.client.flush().is_err() {
                     self.crash_client(i, None);
@@ -557,7 +568,12 @@ impl World {
             Crash::Power => self.stats.power_cuts += 1,
         }
         self.log(|| format!("laptop {}: {}, starts again", i + 1, crash.name()));
+        // If only an operation has failed, the client still goes on with this.
+        let goes_on = crash == Crash::Process && self.rng.percent(50);
         let m = &mut self.machines[i];
+        if !goes_on {
+            m.saving = None;
+        }
         m.client.disk.crash(crash, &mut self.rng);
         m.client.restart().expect("no crash armed");
         m.asked.clear();
@@ -614,7 +630,53 @@ impl World {
 
     // ---- Network ----
 
+    /// One step of making everything durable.
+    fn save_a_bit(&mut self, i: usize) {
+        let m = &mut self.machines[i];
+        let done = match m.saving.take() {
+            None => {
+                let (unsynced, covered) = (m.client.unsynced(), m.recent.len());
+                m.saving = Some(Saving::Contents { unsynced, covered });
+                Ok(None)
+            }
+            Some(Saving::Contents { unsynced, covered }) => m.client.disk.sync_contents(&unsynced).map(|()| {
+                m.saving = Some(Saving::Records { unsynced, covered });
+                None
+            }),
+            Some(Saving::Records { unsynced, covered }) => {
+                m.client.contents_synced(&unsynced).and_then(|()| m.client.prepare()).map(|prepared| {
+                    let (commits, on_disk) = (m.client.commits(), m.client.disk.commits());
+                    m.saving = Some(Saving::Database { prepared, commits, on_disk, covered });
+                    None
+                })
+            }
+            Some(Saving::Database { prepared, commits, on_disk, covered }) => {
+                let synced = m.client.disk.sync_first(on_disk).and_then(|()| m.client.db_synced(commits));
+                synced.map(|()| {
+                    m.recent.drain(..covered);
+                    Some(m.client.release(prepared).expect("the database is synced"))
+                })
+            }
+        };
+        match done {
+            Err(_) => self.crash_client(i, None),
+            Ok(None) => self.log(|| format!("laptop {}: goes on making everything durable", i + 1)),
+            Ok(Some(requests)) => {
+                self.log(|| format!("laptop {}: earlier changes are durable, {} messages", i + 1, requests.len()));
+                self.network.extend(requests.into_iter().map(|r| Message::ToServer(i, r)));
+            }
+        }
+    }
+
+    /// Only one attempt runs at a time.
+    fn finish_saving(&mut self, i: usize) {
+        while self.machines[i].saving.is_some() {
+            self.save_a_bit(i);
+        }
+    }
+
     fn poll(&mut self, i: usize) {
+        self.finish_saving(i);
         let m = &mut self.machines[i];
         match m.client.poll() {
             Err(_) => self.crash_client(i, None),

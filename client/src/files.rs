@@ -8,7 +8,7 @@ use crate::disk::{Disk, Saved, Store};
 use crate::download::Download;
 use crate::remote::Remote;
 use fileserver_core::client::{Client, Error, Handle, Limits, Unknown, View};
-use fileserver_core::protocol::{Attributes, Content, Id, Kind, NodeId, ROOT, Seq};
+use fileserver_core::protocol::{Attributes, Content, Id, Kind, NodeId, ROOT, Request, Seq};
 use fileserver_storage::hash_file;
 use fuser::{Errno, INodeNo, Notifier};
 use std::collections::HashMap;
@@ -17,7 +17,7 @@ use std::io::{self, Seek};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -113,6 +113,8 @@ pub struct State {
 pub struct Shared {
     kernel: OnceLock<Notifier>,
     state: Mutex<State>,
+    /// Held during `Shared::save_all`, always taken before `state`.
+    saving: Mutex<()>,
     pub changed: Condvar,
     pub remote: Remote,
     pub folder: PathBuf,
@@ -174,11 +176,6 @@ impl State {
 
     pub fn look_up(&mut self, parent: NodeId, name: &str) -> Result<Option<View>, Errno> {
         self.client.lookup(parent, name).map_err(|e| self.failed(e))
-    }
-
-    pub fn flush(&mut self) -> Result<(), Errno> {
-        self.repair()?;
-        self.client.flush().map_err(|_| self.stopped())
     }
 
     pub fn being_written(&self) -> Vec<NodeId> {
@@ -361,7 +358,7 @@ impl State {
             let expected = f.failed.or(f.content);
             let name = view.map_or(String::new(), |v| v.name);
             let (path, file) = self.client.disk.working_copy(&name).map_err(errno)?;
-            if keep {
+            if keep && expected.is_none_or(|c| c.size > 0) {
                 assert!(f.download.is_none(), "files are complete before anyone writes");
                 // Uses an instant copy if the file system supports it.
                 let copied = (&*f.file).rewind().and_then(|()| io::copy(&mut &*f.file, &mut &file));
@@ -428,7 +425,7 @@ impl State {
         let attributes = Attributes { modified: f.modified.unwrap_or(f.written), executable };
         let path = f.copy.clone().expect("just made");
         let handle = f.handle.clone();
-        let result = self.client.close(handle, Saved { path: path.clone(), content }, attributes);
+        let result = self.client.close(handle, Saved::Copy(path.clone(), content), attributes);
         let node = match result {
             Ok(node) => node,
             Err(Error::NotFound) => {
@@ -468,14 +465,9 @@ impl State {
         if self.look_up(parent, name)?.is_some() {
             return Err(Errno::EEXIST);
         }
-        let (path, _) = self.client.disk.working_copy(name).map_err(errno)?;
-        let source = Saved { path: path.clone(), content: Content::of(&[]) };
         let attributes = Attributes { modified: now(), executable };
-        let created = self.client.create_file(parent, name, source, attributes);
-        let id = created.map_err(|e| {
-            let _ = fs::remove_file(&path);
-            self.failed(e)
-        })?;
+        let created = self.client.create_file(parent, name, Saved::Empty, attributes);
+        let id = created.map_err(|e| self.failed(e))?;
         let view = self.client.get(id).ok_or(Errno::EIO)?;
         let inode = self.inode(&view);
         let fh = self.try_open(inode, true, false)?.map_err(|_| Errno::EIO)?;
@@ -558,6 +550,7 @@ impl Shared {
         Ok(Self {
             kernel: OnceLock::new(),
             state: Mutex::new(state),
+            saving: Mutex::default(),
             changed: Condvar::new(),
             remote,
             folder: folder.to_owned(),
@@ -628,20 +621,55 @@ impl Shared {
         self.ended.store(true, Ordering::Relaxed);
         self.changed.notify_all();
         self.save_downloads();
-        let mut state = self.lock();
-        state.flush().map_err(|e| io::Error::from_raw_os_error(e.into()))
+        self.flush().map_err(|e| io::Error::from_raw_os_error(e.into()))
     }
 
-    /// Like `State::flush`, but programs don't have to wait for the disk.
+    /// Everything done so far survives a power cut from now on.
     pub fn flush(&self) -> Result<(), Errno> {
+        self.save_all(false).map(|_| ())
+    }
+
+    /// Makes everything done so far durable and returns what to send, if asked
+    /// for. Programs can go on while the disk is busy.
+    pub fn save_all(&self, send: bool) -> Result<Vec<Request>, Errno> {
+        let _one = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
         let (pending, contents) = {
-            let state = self.lock();
-            (state.client.disk.pending(), state.client.unsynced_contents())
+            let mut state = self.lock();
+            state.repair()?;
+            (state.client.disk.pending(), state.client.unsynced())
         };
-        // Only a head start: whatever is missing or fails here comes again below.
-        // `Contents` remembers a failure, which the system reports only once.
-        let _ = pending.sync(&contents);
-        self.lock().flush()
+        if !contents.is_empty() {
+            // After a failure, the second attempt writes everything again.
+            let synced = pending.sync(&contents).or_else(|_| pending.sync(&contents));
+            if let Err(e) = synced {
+                let mut state = self.lock();
+                state.client.disk.stop(e);
+                return Err(state.stopped());
+            }
+        }
+        let (prepared, commits, journal) = {
+            let mut state = self.lock();
+            state.repair()?;
+            state.client.contents_synced(&contents).map_err(|_| state.stopped())?;
+            let mut prepared = None;
+            if send {
+                let held = state.being_written().into_iter().collect();
+                state.client.set_held(held);
+                prepared = Some(state.client.prepare().map_err(|_| state.stopped())?);
+            }
+            if state.client.is_durable() {
+                return Ok(prepared.and_then(|p| state.client.release(p)).unwrap_or_default());
+            }
+            (prepared, state.client.commits(), state.client.disk.db().journal())
+        };
+        if let Some(journal) = &journal {
+            // `finish_sync` notices a failure and tries another way.
+            let _ = journal.sync();
+        }
+        let mut state = self.lock();
+        let finished = state.client.disk.finish_sync(journal.as_ref());
+        finished.and_then(|()| state.client.db_synced(commits)).map_err(|_| state.stopped())?;
+        Ok(prepared.and_then(|p| state.client.release(p)).unwrap_or_default())
     }
 
     /// Opens a file. For reading, the first part must be here, so that a

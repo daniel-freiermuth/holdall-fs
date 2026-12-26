@@ -2,7 +2,7 @@ use crate::cache::{Cache, Item, Place};
 use fileserver_core::client::{ClientState, ClientWrite};
 use fileserver_core::disk::{ClientDisk, Database, Result, Stopped};
 use fileserver_core::protocol::{Content, Id};
-use fileserver_storage::{Contents, Db, has_one_name, parse_name};
+use fileserver_storage::{Contents, Db, Journal, has_one_name, parse_name};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -10,10 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-/// A finished working copy.
-pub struct Saved {
-    pub path: PathBuf,
-    pub content: Content,
+/// New content for a file.
+pub enum Saved {
+    Empty,
+    /// A finished working copy.
+    Copy(PathBuf, Content),
 }
 
 /// What can be removed at any time, because the server has it.
@@ -240,6 +241,11 @@ impl Disk {
         self.pending.clone()
     }
 
+    /// See `Db::finish_sync`.
+    pub fn finish_sync(&mut self, journal: Option<&Arc<Journal>>) -> Result<()> {
+        self.db.finish_sync(journal).map_err(|e| self.stop(e))
+    }
+
     fn move_to_cache(&self, content: Content) -> io::Result<()> {
         let path = self.pending.path(content);
         // Without this a power cut could leave a damaged cached file.
@@ -257,7 +263,7 @@ impl Disk {
         }
     }
 
-    fn stop(&mut self, e: io::Error) -> Stopped {
+    pub fn stop(&mut self, e: io::Error) -> Stopped {
         eprintln!("local storage failed: {e}");
         self.failure = Some(match e.kind() {
             io::ErrorKind::StorageFull => libc::ENOSPC,
@@ -301,8 +307,12 @@ impl ClientDisk for Disk {
     type Source = Saved;
 
     fn put_content(&mut self, source: Saved) -> Result<Content> {
-        self.pending.adopt(&source.path, source.content).map_err(|e| self.stop(e))?;
-        Ok(source.content)
+        let (content, stored) = match source {
+            Saved::Empty => (Content::of(&[]), self.pending.adopt_empty()),
+            Saved::Copy(path, content) => (content, self.pending.adopt(&path, content)),
+        };
+        stored.map_err(|e| self.stop(e))?;
+        Ok(content)
     }
 
     fn sync_contents(&mut self, contents: &[Content]) -> Result<()> {

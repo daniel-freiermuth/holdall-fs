@@ -1610,6 +1610,65 @@ fn listing() {
     }
 }
 
+/// Measures copying many tiny files. `FOLDER=~/Fileserver-Test` measures there
+/// instead, e.g. on a real desktop.
+#[test]
+#[ignore = "only measures"]
+fn copying_small_files() {
+    let measure = |folder: &Path| {
+        for round in 0..3 {
+            let folder = folder.join(format!("small {round}"));
+            fs::create_dir(&folder).unwrap();
+            let start = Instant::now();
+            let mut times: Vec<_> = (0..10_000)
+                .map(|n| {
+                    let start = Instant::now();
+                    fs::write(folder.join(format!("file {n:05}.txt")), format!("{round} {n}")).unwrap();
+                    start.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            let total = start.elapsed().as_secs_f64();
+            times.sort_by(f64::total_cmp);
+            println!(
+                "10,000 files in {total:.1} s; one takes {:.2} ms, 1% more than {:.1} ms, the slowest {:.0} ms",
+                times[5000], times[9900], times[9999]
+            );
+        }
+    };
+    if let Some(folder) = std::env::var_os("FOLDER") {
+        let folder = Path::new(&folder).join("copying small files");
+        fs::create_dir(&folder).unwrap();
+        measure(&folder);
+        return fs::remove_dir_all(&folder).unwrap();
+    }
+    if !isolated("copying_small_files") {
+        return;
+    }
+    let mut world = World::new("small");
+    let one = world.start("one");
+    let pid = world.clients["one"].id().to_string();
+    let mut meanwhile =
+        std::env::var_os("MEANWHILE").map(|c| Command::new("sh").arg("-c").arg(c).env("PID", pid).spawn().unwrap());
+    let folder = one.join("copying");
+    for what in ["", "Deleted and created again:"] {
+        println!("{what}");
+        fs::create_dir(&folder).unwrap();
+        measure(&folder);
+        fs::remove_dir_all(&folder).unwrap();
+    }
+    if let Some(command) = &mut meanwhile {
+        command.wait().unwrap();
+    }
+    let start = Instant::now();
+    wait_or("the upload", || world.status("one") == "Connected\nAll safe\n", || world.status("one"));
+    println!("on the server {:.1} s later", start.elapsed().as_secs_f64());
+    for (what, process) in [("client", &world.clients["one"]), ("server", world.server.as_ref().unwrap())] {
+        let io = fs::read_to_string(format!("/proc/{}/io", process.id())).unwrap();
+        let written = io.lines().find_map(|l| l.strip_prefix("write_bytes: ")).unwrap();
+        println!("the {what} has written {} MB", written.parse::<u64>().unwrap() / 1_000_000);
+    }
+}
+
 impl World {
     /// Starts a real Caddy in front of the server. `authority` is the folder
     /// with the keys for its certificates.

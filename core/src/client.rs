@@ -113,10 +113,11 @@ impl Record {
         std::iter::once((self.parent, self.name.as_str())).chain(sending)
     }
 
-    fn uses(&self, hash: Content) -> bool {
-        (self.own_content() && self.content == Some(hash))
-            || self.fallback.contains(&hash)
-            || self.inflight.as_ref().and_then(|c| c.action.content()) == Some(hash)
+    /// All content that must not be deleted because of this record.
+    fn contents(&self) -> impl Iterator<Item = Content> + '_ {
+        let own = self.content.filter(|_| self.own_content());
+        let sending = self.inflight.as_ref().and_then(|c| c.action.content());
+        self.fallback.iter().copied().chain(own).chain(sending)
     }
 }
 
@@ -255,6 +256,14 @@ impl From<Stopped> for Error {
     }
 }
 
+/// Messages that must wait until the database is synced. Otherwise a power cut
+/// could undo here what the server already knows.
+#[derive(Debug)]
+pub struct Prepared {
+    requests: Vec<Request>,
+    commits: u64,
+}
+
 enum Upload {
     Asking,
     Missing(Vec<u64>),
@@ -281,8 +290,15 @@ pub struct Client<D> {
     /// Names the server was asked for in folders that aren't loaded. If nothing
     /// has such a name here, the server had nothing either.
     names: BTreeMap<NodeId, BTreeSet<String>>,
-    /// Commits since the last sync.
-    unsynced: bool,
+    /// All commits are numbered. This is the last one.
+    commits: u64,
+    /// The last one that matters after a power cut.
+    needed: u64,
+    /// Up to here, they survive a power cut.
+    synced: u64,
+    /// The commit that made each content trash. Before that is synced, a power
+    /// cut could bring back a record that needs the content.
+    trashed: BTreeMap<Content, u64>,
 }
 
 impl<D: ClientDisk> Client<D> {
@@ -300,7 +316,10 @@ impl<D: ClientDisk> Client<D> {
             loaded: BTreeSet::new(),
             loading: BTreeMap::new(),
             names: BTreeMap::new(),
-            unsynced: true,
+            commits: 0,
+            needed: 0,
+            synced: 0,
+            trashed: BTreeMap::new(),
         };
         let lost = client.restart()?;
         Ok((client, lost))
@@ -318,7 +337,10 @@ impl<D: ClientDisk> Client<D> {
         self.loaded.clear();
         self.loading.clear();
         self.names.clear();
-        self.unsynced = true;
+        // What was loaded may not be synced.
+        self.commits += 1;
+        self.needed = self.commits;
+        self.trashed = self.state.trash.iter().map(|c| (*c, self.commits)).collect();
 
         let mut writes = Vec::new();
         for record in self.state.records.values().filter(|r| r.unsynced) {
@@ -364,7 +386,8 @@ impl<D: ClientDisk> Client<D> {
         }
 
         let mut lost = self.disk.list_contents()?;
-        lost.retain(|h| !self.state.trash.contains(h) && !self.in_use(*h));
+        let used = self.in_use();
+        lost.retain(|h| !self.state.trash.contains(h) && !used.contains(h));
         Ok(lost)
     }
 
@@ -378,7 +401,8 @@ impl<D: ClientDisk> Client<D> {
 
     /// Everything done so far survives a power cut.
     pub fn is_durable(&self) -> bool {
-        !self.unsynced
+        // A synced record may still point to content that isn't.
+        self.synced >= self.needed && !self.state.records.values().any(|r| r.unsynced)
     }
 
     fn commit(&mut self, writes: Vec<ClientWrite>) -> Result<()> {
@@ -386,10 +410,19 @@ impl<D: ClientDisk> Client<D> {
             return Ok(());
         }
         self.disk.commit(&writes)?;
-        self.unsynced = true;
+        self.commits += 1;
         for write in &writes {
-            self.state.apply(write);
+            if let ClientWrite::DropTrash(content) = write {
+                // If this gets lost, the content is just deleted again.
+                self.trashed.remove(content);
+                continue;
+            }
+            if let ClientWrite::Trash(content) = write {
+                self.trashed.insert(*content, self.commits);
+            }
+            self.needed = self.commits;
         }
+        writes.iter().for_each(|write| self.state.apply(write));
         Ok(())
     }
 
@@ -398,8 +431,8 @@ impl<D: ClientDisk> Client<D> {
         self.state.records.get(&id).expect("only nodes with a record have pending changes")
     }
 
-    fn in_use(&self, hash: Content) -> bool {
-        self.state.records.values().any(|r| r.uses(hash))
+    fn in_use(&self) -> BTreeSet<Content> {
+        self.state.records.values().flat_map(Record::contents).collect()
     }
 
     /// Current content of files the server has not confirmed yet.
@@ -831,41 +864,78 @@ impl<D: ClientDisk> Client<D> {
         Ok(self.commit(writes)?)
     }
 
-    /// Content that `flush` has to sync. Syncing it earlier makes `flush` faster.
-    pub fn unsynced_contents(&self) -> Vec<Content> {
-        self.state.records.values().filter(|r| r.unsynced).filter_map(|r| r.content).collect()
+    // ---- Surviving a power cut ----
+    //
+    // Syncing takes long, so nobody should have to wait for it. It is split into
+    // steps, and anything may happen between them:
+    //
+    // 1. `unsynced`, then sync this content.
+    // 2. `contents_synced`, `prepare` and `commits`, then sync the database.
+    // 3. `db_synced`, then `release` the messages.
+    //
+    // Only `db_synced` deletes content, so nobody else may be at one of these
+    // steps at the same time.
+
+    /// Content that has to be synced first.
+    pub fn unsynced(&self) -> Vec<Content> {
+        let contents: BTreeSet<Content> =
+            self.state.records.values().filter(|r| r.unsynced).filter_map(|r| r.content).collect();
+        contents.into_iter().collect()
     }
 
-    /// Makes everything done so far survive a power cut: content first, then
-    /// the records that point to it. Only then is old content deleted.
-    pub fn flush(&mut self) -> Result<()> {
-        if !self.unsynced {
-            return Ok(());
-        }
+    /// Records that this content is on the disk now.
+    pub fn contents_synced(&mut self, synced: &[Content]) -> Result<()> {
+        let synced: BTreeSet<&Content> = synced.iter().collect();
         let mut writes = Vec::new();
-        let mut contents = Vec::new();
         for record in self.state.records.values().filter(|r| r.unsynced) {
-            contents.push(record.content.expect("only content can be unsynced"));
-            writes.extend(record.fallback.iter().copied().map(ClientWrite::Trash));
-            writes.push(ClientWrite::Record(Record { unsynced: false, fallback: Vec::new(), ..record.clone() }));
-        }
-        self.disk.sync_contents(&contents)?;
-        self.commit(writes)?;
-        self.disk.sync_db()?;
-        self.unsynced = false;
-
-        let trash: Vec<Content> = self.state.trash.iter().copied().collect();
-        for hash in &trash {
-            if !self.in_use(*hash) {
-                self.disk.delete_content(*hash)?;
+            // Others were saved too late.
+            if record.content.is_some_and(|c| synced.contains(&c)) {
+                writes.extend(record.fallback.iter().copied().map(ClientWrite::Trash));
+                writes.push(ClientWrite::Record(Record { unsynced: false, fallback: Vec::new(), ..record.clone() }));
             }
         }
-        if !trash.is_empty() {
-            self.commit(trash.into_iter().map(ClientWrite::DropTrash).collect())?;
-            self.disk.sync_db()?;
-            self.unsynced = false;
+        self.commit(writes)
+    }
+
+    /// The number of the last commit, for `db_synced`.
+    pub fn commits(&self) -> u64 {
+        self.commits
+    }
+
+    /// The database was synced after this commit. Only now, content can be
+    /// deleted that is no longer needed.
+    pub fn db_synced(&mut self, commits: u64) -> Result<()> {
+        self.synced = self.synced.max(commits);
+        let trash: Vec<Content> = self.trashed.iter().filter(|(_, at)| **at <= self.synced).map(|(c, _)| *c).collect();
+        if trash.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let used = self.in_use();
+        for content in trash.iter().filter(|c| !used.contains(c)) {
+            self.disk.delete_content(*content)?;
+        }
+        self.commit(trash.into_iter().map(ClientWrite::DropTrash).collect())
+    }
+
+    /// The messages, once a power cut can't undo any more what they say.
+    pub fn release(&self, prepared: Prepared) -> Option<Vec<Request>> {
+        (self.synced >= prepared.commits).then_some(prepared.requests)
+    }
+
+    /// All steps at once.
+    pub fn flush(&mut self) -> Result<()> {
+        if self.is_durable() {
+            return Ok(());
+        }
+        let unsynced = self.unsynced();
+        self.disk.sync_contents(&unsynced)?;
+        self.contents_synced(&unsynced)?;
+        self.sync_db()
+    }
+
+    fn sync_db(&mut self) -> Result<()> {
+        self.disk.sync_db()?;
+        self.db_synced(self.commits)
     }
 
     // ---- Talking to the server ----
@@ -902,17 +972,27 @@ impl<D: ClientDisk> Client<D> {
         }
     }
 
-    /// Everything worth sending now. Safe to call at any time and to lose:
-    /// the next call sends again whatever is still unanswered.
+    /// Like `prepare`, with all steps until the messages can be sent.
     pub fn poll(&mut self) -> Result<Vec<Request>> {
-        // Nothing may be sent that a power cut could still undo here.
         self.flush()?;
+        let prepared = self.prepare()?;
+        if !self.is_durable() {
+            self.sync_db()?;
+        }
+        Ok(self.release(prepared).expect("everything is synced"))
+    }
+
+    /// Everything worth sending now, except files whose content isn't synced
+    /// yet. Safe to call at any time and to lose: the next call includes again
+    /// whatever is still unanswered.
+    pub fn prepare(&mut self) -> Result<Prepared> {
         let mut requests = vec![Request::Feed { since: self.state.cursor }];
         let mut wanted = BTreeSet::new();
         let mut batch: BTreeMap<NodeId, Action> = BTreeMap::new();
         for r in self.state.records.values().filter(|r| r.attention.is_none()) {
             let action = match &r.inflight {
                 Some(change) => change.action.clone(),
+                None if r.unsynced => continue,
                 None => match Self::next_action(r) {
                     Some(action) if action.content().is_none() || !self.held.contains(&r.id) => action,
                     _ => continue,
@@ -952,7 +1032,6 @@ impl<D: ClientDisk> Client<D> {
         if !writes.is_empty() {
             writes.push(ClientWrite::Counters { next_node: self.state.next_node, next_change: number });
             self.commit(writes)?;
-            self.flush()?;
         }
         if !changes.is_empty() {
             requests.push(Request::Commit { changes });
@@ -965,7 +1044,7 @@ impl<D: ClientDisk> Client<D> {
         for content in wanted {
             self.upload(content, &mut budget, &mut requests)?;
         }
-        Ok(requests)
+        Ok(Prepared { requests, commits: self.needed })
     }
 
     /// Holds back changes that depend on something not in this batch.
@@ -1148,7 +1227,7 @@ impl<D: ClientDisk> Client<D> {
     /// Stops trying until the user asks for it.
     fn not_uploaded(&mut self, content: Content, reason: Refusal) -> Result<()> {
         self.uploads.remove(&content);
-        let affected = self.state.records.values().filter(|r| r.uses(content));
+        let affected = self.state.records.values().filter(|r| r.contents().any(|c| c == content));
         let writes = affected.map(|r| ClientWrite::Record(Record { attention: Some(reason), ..r.clone() })).collect();
         self.commit(writes)
     }

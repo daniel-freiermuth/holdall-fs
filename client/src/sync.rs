@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 const MAX_BODY: usize = 1024 * 1024;
 const PAUSE: Duration = Duration::from_secs(1);
 const MAX_PAUSE: Duration = Duration::from_secs(5);
+/// After syncing, the disk is left alone for this many times as long.
+const REST: u32 = 4;
+const LONGEST_REST: Duration = Duration::from_millis(250);
 /// While someone else copies many files, news come together at this interval.
 const GATHER: Duration = Duration::from_millis(100);
 
@@ -25,20 +28,6 @@ fn size(request: &Request) -> usize {
 }
 
 impl Shared {
-    fn next_requests(&self) -> Result<Vec<Request>, String> {
-        self.flush().map_err(|_| "local storage failed")?;
-        let mut state = self.lock();
-        state.repair().map_err(|_| "local storage failed")?;
-        let held = state.being_written().into_iter().collect();
-        state.client.set_held(held);
-        if let Ok(requests) = state.client.poll() {
-            Ok(requests)
-        } else {
-            state.broken = true;
-            Err("local storage failed".into())
-        }
-    }
-
     fn send(&self, requests: Vec<Request>) -> Result<Seq, String> {
         let sent = self.try_send(requests);
         let mut state = self.lock();
@@ -94,13 +83,18 @@ impl Shared {
         Ok(position.seq)
     }
 
-    /// Returns whether there may be more to do right away.
-    fn exchange(&self) -> Result<bool, String> {
-        let requests = self.next_requests()?;
+    /// Returns when to go on if there may be more to do.
+    fn exchange(&self) -> Result<Option<Duration>, String> {
+        let start = Instant::now();
+        let durable = self.lock().client.is_durable();
+        let requests = self.save_all(true).map_err(|_| "local storage failed")?;
+        // While a program saves many files, they are sent together. Otherwise
+        // the disk would be busy only with syncing.
+        let pause = if durable { Duration::ZERO } else { (start.elapsed() * REST).min(LONGEST_REST) };
         if let [Request::Feed { since }] = requests[..]
             && self.lock().announced == Some(since)
         {
-            return Ok(false);
+            return Ok(None);
         }
         let busy = requests.len() > 1;
         let mut body = Vec::new();
@@ -114,7 +108,7 @@ impl Shared {
             body.push(request);
         }
         let seq = self.send(body)?;
-        Ok(busy || self.lock().client.state().cursor < seq)
+        Ok((busy || self.lock().client.state().cursor < seq).then_some(pause))
     }
 
     /// Fails if the first contact with the server does, which usually means a
@@ -188,8 +182,12 @@ impl Shared {
                 let mut state = shared.lock();
                 state.problem = result.as_ref().err().cloned();
                 pause = match result {
-                    Ok(true) => continue,
-                    Ok(false) => PAUSE,
+                    Ok(Some(pause)) => {
+                        drop(state);
+                        thread::sleep(pause);
+                        continue;
+                    }
+                    Ok(None) => PAUSE,
                     Err(_) => (pause * 2).min(MAX_PAUSE),
                 };
                 if state.problem.is_some() {

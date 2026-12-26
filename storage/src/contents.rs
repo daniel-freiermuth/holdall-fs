@@ -59,7 +59,28 @@ impl Contents {
         // Others may rely on an intact copy, which may be synced already while
         // the new one is not. A power cut may have damaged it, though.
         let trusted = !self.doubtful().contains(&content);
-        if trusted && self.is_intact(content)? { fs::remove_file(file) } else { self.replace(file, content) }
+        if trusted && self.is_intact(content)? {
+            return fs::remove_file(file);
+        }
+        if !trusted {
+            // Others may use the old one, which may be on the disk after all.
+            File::open(file)?.sync_all()?;
+        }
+        self.replace(file, content)
+    }
+
+    /// Like `adopt` with an empty file. Every new file starts empty, so this
+    /// avoids making a file only to find that there is one already.
+    pub fn adopt_empty(&self) -> io::Result<()> {
+        let empty = Content::of(&[]);
+        let path = self.path(empty);
+        if !self.doubtful().contains(&empty) && fs::metadata(&path).is_ok_and(|m| m.len() == 0) {
+            return Ok(());
+        }
+        // Not a content's name, so `list` skips it if it is left behind.
+        let new = self.root.join("00").join("empty");
+        create_new(&new)?;
+        self.adopt(&new, empty)
     }
 
     /// Like `adopt`, for content nobody relies on yet. A copy left behind by a
@@ -274,6 +295,21 @@ mod tests {
         assert_ne!(put(), second, "a doubtful file was kept");
         contents.sync(&[content]).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"important");
+
+        // The same for the empty file.
+        let empty = contents.path(Content::of(b""));
+        let put = || {
+            contents.adopt_empty().unwrap();
+            fs::metadata(&empty).unwrap().ino()
+        };
+        let first = put();
+        assert_eq!(put(), first, "an intact file was replaced");
+        contents.distrust(Content::of(b""));
+        assert_ne!(put(), first, "a doubtful file was kept");
+        fs::write(&empty, b"damaged").unwrap();
+        put();
+        assert_eq!(fs::read(&empty).unwrap(), b"");
+        fs::remove_file(&empty).unwrap();
 
         // What is damaged can't be saved by writing it again.
         contents.distrust(content);
