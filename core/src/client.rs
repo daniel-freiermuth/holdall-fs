@@ -488,18 +488,32 @@ impl<D: ClientDisk> Client<D> {
     }
 
     /// A folder deleted elsewhere stays visible while it holds local changes.
-    fn holds_changes(&self, folder: NodeId, depth: u32) -> bool {
-        depth > 0
-            && self.around(folder).into_iter().any(|(id, synced)| {
-                let deeper = || self.holds_changes(id, depth - 1);
-                let gone = |n: &Node| n.deleted && n.kind == Kind::Folder && n.parent == folder && id != folder;
-                let gone = synced.as_ref().is_some_and(gone);
-                let changed = self.state.records.contains_key(&id)
-                    && self
-                        .view(id, synced)
-                        .is_some_and(|(v, live)| v.parent == folder && (live || (v.kind == Kind::Folder && deeper())));
-                changed || (gone && deeper())
-            })
+    ///
+    /// Searches upwards from the changes: there may be far more deleted files
+    /// than changes. Half-received moves can form a loop, so each folder is
+    /// passed only once.
+    fn holds_changes(&self, folder: NodeId) -> bool {
+        let changes = self.state.records.iter().filter_map(|(id, r)| {
+            // What the server says about our new files makes no difference.
+            let synced = if r.created { None } else { self.synced(*id) };
+            self.view(*id, synced).filter(|(_, live)| *live).map(|(v, _)| v.parent)
+        });
+        let mut next: BTreeSet<NodeId> = changes.collect();
+        let mut passed = BTreeSet::new();
+        while let Some(id) = next.pop_first() {
+            if id == folder {
+                return true;
+            }
+            if !passed.insert(id) {
+                continue;
+            }
+            let synced = self.synced(id);
+            next.extend(synced.as_ref().filter(|n| n.deleted && n.kind == Kind::Folder).map(|n| n.parent));
+            if self.state.records.contains_key(&id) {
+                next.extend(self.view(id, synced).filter(|(v, _)| v.kind == Kind::Folder).map(|(v, _)| v.parent));
+            }
+        }
+        false
     }
 
     /// Follows a file that turned out to exist on the server under another ID.
@@ -520,7 +534,7 @@ impl<D: ClientDisk> Client<D> {
         let kept = || {
             view.kind == Kind::Folder
                 && !self.state.records.get(&id).is_some_and(|r| r.deleted)
-                && self.holds_changes(id, 64)
+                && self.holds_changes(id)
         };
         (live || kept()).then_some(view)
     }
