@@ -35,8 +35,13 @@ def run(command):
         output, _ = process.communicate(timeout=HANGS.get(test, 300))
         return process.returncode, output
     except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.communicate()
+        # Each test has its own process group, which only nextest can end.
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            process.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
         return "hangs", ""
 
 
