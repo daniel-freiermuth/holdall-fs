@@ -433,6 +433,39 @@ fn open_files_behave_as_programs_expect() {
 }
 
 #[test]
+fn a_program_that_starts_another_while_writing_goes_on() {
+    if !isolated("a_program_that_starts_another_while_writing_goes_on") {
+        return;
+    }
+    let mut world = World::new("helper");
+    let one = world.start("one");
+    let path = one.join("report.txt");
+    fs::write(&path, "old").unwrap();
+    let mut file = File::create(&path).unwrap();
+    file.write_all(b"new, unfinished").unwrap();
+    // It inherits the open file and closes it.
+    assert!(Command::new("true").status().unwrap().success());
+    world.kill("one");
+    drop(file);
+    let one = world.start("one");
+    assert_eq!(fs::read(one.join("report.txt")).unwrap(), b"old");
+
+    // Another thread closes the file, or another process writes it.
+    let path = one.join("report.txt");
+    let mut file = File::create(&path).unwrap();
+    file.write_all(b"from a thread").unwrap();
+    std::thread::spawn(move || drop(file)).join().unwrap();
+    world.kill("one");
+    let one = world.start("one");
+    assert_eq!(fs::read(one.join("report.txt")).unwrap(), b"from a thread");
+    let file = File::create(one.join("report.txt")).unwrap();
+    assert!(Command::new("echo").arg("from a process").stdout(file).status().unwrap().success());
+    world.kill("one");
+    let one = world.start("one");
+    assert_eq!(fs::read(one.join("report.txt")).unwrap(), b"from a process\n");
+}
+
+#[test]
 fn a_kill_during_a_write_keeps_the_old_file_and_the_new_part() {
     if !isolated("a_kill_during_a_write_keeps_the_old_file_and_the_new_part") {
         return;

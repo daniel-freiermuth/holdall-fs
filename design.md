@@ -121,7 +121,7 @@ stateDiagram-v2
 ### 3.3 Saving
 
 1. Opening a file for writing creates a separate working copy. The cached original stays unchanged.
-2. The program reads and writes the working copy. Only a program that writes can finish a new version by closing it, never one that only reads the file at that moment, such as a search indexer.
+2. The program reads and writes the working copy. Only a program that writes can finish a new version by closing it, never one that only reads the file at that moment, such as a search indexer. The same goes for programs that the writing one starts: they inherit its open files and close them, although it goes on writing.
 3. On close, the client records the change and returns immediately, without waiting for the network.
 4. The content is safely on disk **before** its record counts as pending and before anything is sent. Until then the previous content is kept, and a restart checks the checksum and returns to it if the newer content is damaged.
 

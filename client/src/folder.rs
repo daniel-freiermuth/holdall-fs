@@ -368,12 +368,18 @@ impl Filesystem for Folder {
         });
     }
 
-    fn open(&self, _: &Request, inode: INodeNo, flags: OpenFlags, _: bool, reply: ReplyOpen) {
+    fn open(&self, request: &Request, inode: INodeNo, flags: OpenFlags, _: bool, reply: ReplyOpen) {
         let writes = !matches!(flags.acc_mode(), OpenAccMode::O_RDONLY);
         let empty = flags.0 & libc::O_TRUNC != 0;
         let shared = self.shared.clone();
+        let thread = request.pid();
         let work = move || match shared.open_inode(inode.0, writes, empty) {
-            Ok(fh) => reply.opened(FileHandle(fh), FopenFlags::empty()),
+            Ok(fh) => {
+                if writes {
+                    shared.lock().written_by(fh, thread);
+                }
+                reply.opened(FileHandle(fh), FopenFlags::empty());
+            }
             Err(e) => reply.error(e),
         };
         if empty || self.shared.is_local(inode.0, writes) { work() } else { elsewhere(work) }
@@ -381,7 +387,7 @@ impl Filesystem for Folder {
 
     fn create(
         &self,
-        _: &Request,
+        request: &Request,
         parent: INodeNo,
         name: &OsStr,
         mode: Mode,
@@ -394,12 +400,14 @@ impl Filesystem for Folder {
     ) {
         let name = name.to_owned();
         let executable = mode.contains(Mode::S_IXUSR);
+        let thread = request.pid();
         self.run(move |this| {
             let created = text(&name).and_then(|name| {
                 this.shared.with_folders(|state| state.create(state.node(parent.0), name, executable))
             });
             match created {
                 Ok((view, inode, fh)) => {
+                    this.shared.lock().written_by(fh, thread);
                     let attr = this.attr_of(inode, &view);
                     reply.created(&TTL, &attr, Generation(0), FileHandle(fh), FopenFlags::empty());
                 }
@@ -447,7 +455,7 @@ impl Filesystem for Folder {
 
     fn write(
         &self,
-        _: &Request,
+        request: &Request,
         _: INodeNo,
         fh: FileHandle,
         offset: u64,
@@ -457,17 +465,18 @@ impl Filesystem for Folder {
         _: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let result = self.shared.write(fh.0, offset, data);
+        let result = self.shared.write(fh.0, offset, data, request.pid());
         match result {
             Ok(()) => reply.written(data.len() as u32),
             Err(e) => reply.error(e),
         }
     }
 
-    fn flush(&self, _: &Request, _: INodeNo, fh: FileHandle, _: LockOwner, reply: ReplyEmpty) {
+    fn flush(&self, request: &Request, _: INodeNo, fh: FileHandle, _: LockOwner, reply: ReplyEmpty) {
         let shared = self.shared.clone();
+        let thread = request.pid();
         elsewhere(move || {
-            answer(reply, shared.save_written(fh.0));
+            answer(reply, shared.close(fh.0, thread));
         });
     }
 

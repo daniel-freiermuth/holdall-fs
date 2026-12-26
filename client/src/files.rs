@@ -61,6 +61,23 @@ pub struct OpenFile {
 struct Use {
     inode: u64,
     writes: bool,
+    /// Who opened it or wrote last, if known.
+    writer: Option<Writer>,
+}
+
+#[derive(Clone, Copy)]
+struct Writer {
+    thread: u32,
+    process: u32,
+}
+
+impl Writer {
+    /// Only works while this thread waits for an answer.
+    fn of(thread: u32) -> Option<Self> {
+        let status = fs::read_to_string(format!("/proc/{thread}/status")).ok()?;
+        let process = status.lines().find_map(|l| l.strip_prefix("Tgid:"))?.trim().parse().ok()?;
+        Some(Self { thread, process })
+    }
 }
 
 pub struct State {
@@ -230,7 +247,7 @@ impl State {
         f.users += 1;
         f.writers += usize::from(writes);
         self.next_use += 1;
-        self.uses.insert(self.next_use, Use { inode, writes });
+        self.uses.insert(self.next_use, Use { inode, writes, writer: None });
         self.next_use
     }
 
@@ -336,6 +353,15 @@ impl State {
             f.download = None;
         }
         Ok(f)
+    }
+
+    /// This thread opened the file for writing, or writes to it.
+    pub fn written_by(&mut self, fh: u64, thread: u32) {
+        if let Some(used) = self.uses.get_mut(&fh)
+            && used.writer.is_none_or(|w| w.thread != thread)
+        {
+            used.writer = Writer::of(thread);
+        }
     }
 
     pub fn write(&mut self, fh: u64, offset: u64, data: &[u8]) -> Result<(), Errno> {
@@ -595,10 +621,12 @@ impl Shared {
         }
     }
 
-    pub fn write(&self, fh: u64, offset: u64, data: &[u8]) -> Result<(), Errno> {
+    pub fn write(&self, fh: u64, offset: u64, data: &[u8], thread: u32) -> Result<(), Errno> {
         let write = || {
             self.check_space(data.len() as u64, LEFT_BY_PROGRAMS).map_err(errno)?;
-            self.lock().write(fh, offset, data)
+            let mut state = self.lock();
+            state.written_by(fh, thread);
+            state.write(fh, offset, data)
         };
         match write() {
             Err(e) if i32::from(e) == libc::ENOSPC && self.make_room(data.len() as u64) => write(),
@@ -606,11 +634,22 @@ impl Shared {
         }
     }
 
-    /// A program closes the file or wants it to be durable. Someone who only
-    /// reads must not finish what others are still writing.
+    /// A program wants the file to be durable. Someone who only reads must not
+    /// finish what others are still writing.
     pub fn save_written(&self, fh: u64) -> Result<(), Errno> {
-        let Use { inode, writes } = *self.lock().uses.get(&fh).ok_or(Errno::EBADF)?;
+        let Use { inode, writes, .. } = *self.lock().uses.get(&fh).ok_or(Errno::EBADF)?;
         if writes { self.save(inode) } else { Ok(()) }
+    }
+
+    /// A program closes the file. Every program that is started inherits all
+    /// open files and closes them again, while the one that writes goes on. If
+    /// it was really the last, `release` follows and saves the file.
+    pub fn close(&self, fh: u64, thread: u32) -> Result<(), Errno> {
+        let writer = self.lock().uses.get(&fh).ok_or(Errno::EBADF)?.writer;
+        match writer {
+            Some(w) if w.thread != thread && Writer::of(thread).is_some_and(|c| c.process != w.process) => Ok(()),
+            _ => self.save_written(fh),
+        }
     }
 
     /// Makes what was written so far the new content of the file.
@@ -654,7 +693,7 @@ impl Shared {
     pub fn release(&self, fh: u64) -> Result<(), Errno> {
         let (inode, last_writer) = {
             let state = self.lock();
-            let Use { inode, writes } = *state.uses.get(&fh).ok_or(Errno::EBADF)?;
+            let Use { inode, writes, .. } = *state.uses.get(&fh).ok_or(Errno::EBADF)?;
             (inode, writes && state.files.get(&inode).is_some_and(|f| f.writers == 1))
         };
         // This comes some time after closing. By now, someone else may have
