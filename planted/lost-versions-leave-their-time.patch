@@ -1,0 +1,15 @@
+Test: simulator --test client a_lost_version
+
+A power cut takes the newest version of a file, but its time stays.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -424,7 +424,7 @@
+                     if let Some(Action::Create { attributes, .. } | Action::SetContent { attributes, .. }) =
+                         record.inflight.as_ref().map(|c| &c.action)
+                     {
+-                        record.attributes = *attributes;
++                        let _ = attributes;
+                     }
+                     record.content = sending.or(record.content);
+                     record.edited = false;

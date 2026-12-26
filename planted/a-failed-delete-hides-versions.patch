@@ -1,0 +1,19 @@
+Test: simulator --test client a_failed_delete
+
+The server refuses a delete because someone has saved a new version. What an open
+program saves afterwards replaces it.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -1455,7 +1455,10 @@
+                     Action::Move { .. } => record.base_place = node.place_version,
+                     // If it stays, someone has changed it. A program that saves
+                     // it now hasn't seen that, so the base stays the same.
+-                    Action::Delete { .. } => record.deleted = false,
++                    Action::Delete { .. } => {
++                        record.deleted = false;
++                        record.base_content = node.content_version;
++                    }
+                 }
+             }
+             Outcome::Conflict { original, copy } => {

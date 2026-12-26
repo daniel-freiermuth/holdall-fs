@@ -367,6 +367,11 @@ impl<D: ClientDisk> Client<D> {
                     continue;
                 }
                 None => {
+                    if let Some(Action::Create { attributes, .. } | Action::SetContent { attributes, .. }) =
+                        record.inflight.as_ref().map(|c| &c.action)
+                    {
+                        record.attributes = *attributes;
+                    }
                     record.content = sending.or(record.content);
                     record.edited = false;
                     record.unsynced = false;
@@ -1353,12 +1358,9 @@ impl<D: ClientDisk> Client<D> {
                     Action::SetContent { .. } => record.base_content = node.content_version,
                     Action::SetAttributes { .. } => {}
                     Action::Move { .. } => record.base_place = node.place_version,
-                    Action::Delete { .. } => {
-                        record.deleted = false;
-                        if record.edited {
-                            record.base_content = node.content_version;
-                        }
-                    }
+                    // If it stays, someone has changed it. A program that saves
+                    // it now hasn't seen that, so the base stays the same.
+                    Action::Delete { .. } => record.deleted = false,
                 }
             }
             Outcome::Conflict { original, copy } => {
