@@ -8,4 +8,5 @@
 - Use generated test data only, never real files.
 - **Quality comes before features.** `core`, `storage` and `server` must be flawless; the rules are under "Quality" in `design.md`. The server never trusts a client.
 - Run `just check` before every commit, `just simulate` after changes to `core`, and `just power` after changes to anything that writes to a disk.
+- Commits are small and self-contained, with [conventional](https://www.conventionalcommits.org) messages, e.g. `fix(client): keep pending files after a crash (52)`. Each one passes the checks on its own.
 - A bug gets a test that fails before the fix. Check that new tests can fail.
