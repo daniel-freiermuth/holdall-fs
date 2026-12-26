@@ -3,7 +3,11 @@ use fileserver_client::{Policy, Remote, Shared, ask_status, mount, parse_size};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::{fs, io};
+use std::time::Duration;
+use std::{fs, io, process};
+
+/// Less than what the system usually grants when the session ends.
+const TIME_TO_FINISH: Duration = Duration::from_secs(5);
 
 /// Shows the files on the server as a normal folder.
 #[derive(Parser)]
@@ -42,8 +46,22 @@ fn show(data: &Path, remote: Remote, policy: Policy, mountpoint: &Path) -> io::R
     let shared = Arc::new(Shared::open(data, remote, policy)?);
     shared.check_first_start()?;
     shared.run_in_background();
-    mount(shared.clone(), mountpoint, |unmount| {
-        ctrlc::set_handler(unmount).expect("set only once");
+    let ending = shared.clone();
+    mount(shared.clone(), mountpoint, |mut unmount| {
+        let end = move || {
+            // While someone uses the folder, this only hides it, and `mount`
+            // would return after the last one has left.
+            unmount();
+            ending.wait_for_writers(TIME_TO_FINISH);
+            process::exit(match ending.end() {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("not everything could be made durable: {e}");
+                    1
+                }
+            });
+        };
+        ctrlc::set_handler(end).expect("set only once");
     })?;
     shared.end()
 }

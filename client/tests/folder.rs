@@ -524,6 +524,57 @@ fn a_program_that_starts_another_while_writing_goes_on() {
 }
 
 #[test]
+fn the_client_ends_even_if_the_folder_is_in_use() {
+    if !isolated("the_client_ends_even_if_the_folder_is_in_use") {
+        return;
+    }
+    let mut world = World::new("busy");
+    let end = |world: &mut World| {
+        let mut client = world.clients.remove("one").unwrap();
+        assert!(Command::new("kill").arg(client.id().to_string()).status().unwrap().success());
+        let start = Instant::now();
+        while client.try_wait().unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(9), "the client does not end");
+            sleep(Duration::from_millis(10));
+        }
+        assert!(client.wait().unwrap().success());
+        wait("the unmount", || !is_mounted(&world.mountpoint("one")));
+        start.elapsed()
+    };
+    let visit = |folder: &Path| Command::new("sleep").arg("60").current_dir(folder).spawn().unwrap();
+
+    // A terminal in the folder is no reason to wait.
+    let one = world.start("one");
+    let mut visitor = visit(&one);
+    fs::write(one.join("saved"), "saved").unwrap();
+    assert!(end(&mut world) < Duration::from_secs(2));
+    visitor.kill().unwrap();
+    visitor.wait().unwrap();
+
+    // Who writes gets some time to finish, but not forever.
+    let one = world.start("one");
+    assert_eq!(fs::read(one.join("saved")).unwrap(), b"saved");
+    let mut visitor = visit(&one);
+    let mut finished = File::create(one.join("finished")).unwrap();
+    finished.write_all(b"complete").unwrap();
+    let mut unfinished = File::create(one.join("unfinished")).unwrap();
+    unfinished.write_all(b"half").unwrap();
+    let finisher = std::thread::spawn(move || {
+        sleep(Duration::from_secs(1));
+        drop(finished);
+    });
+    end(&mut world);
+    finisher.join().unwrap();
+    drop(unfinished);
+    visitor.kill().unwrap();
+    visitor.wait().unwrap();
+    let one = world.start("one");
+    assert_eq!(fs::read(one.join("finished")).unwrap(), b"complete");
+    let recovered = fs::read_dir(world.data("one").join("recovered")).unwrap().next().unwrap().unwrap();
+    assert_eq!(fs::read(recovered.path()).unwrap(), b"half");
+}
+
+#[test]
 fn a_kill_during_a_write_keeps_the_old_file_and_the_new_part() {
     if !isolated("a_kill_during_a_write_keeps_the_old_file_and_the_new_part") {
         return;

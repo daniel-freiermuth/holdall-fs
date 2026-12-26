@@ -221,6 +221,8 @@ The client checks its records when it starts:
 - **Content without a record** is moved to `recovered/` and shown in the status. It may be damaged, so it must not stand in for an intact file with the same content.
 - **If the database is damaged**, the client doesn't upload or delete anything automatically. It keeps the pending area and reports the problem.
 
+**When the client is asked to end**, for example at logout, the folder disappears at once, even if someone uses it. Programs that are still writing get up to 5 seconds. After that, everything is made durable; unfinished files are treated as after a crash.
+
 ### 3.9 If the server was restored from a backup
 
 The server may then have older data than the clients. Comparing the number of the last change is not enough: other clients soon get a restored server past it. Each start of the server therefore gets a random ID, and clients remember the last change they heard of together with the start that made it. The server knows both, or it is older. Clients that have lost nothing go on normally, the others stop. Numbers also cover a client whose data folder was deleted or restored: its numbers would start again, and the server would mistake new changes for old ones. Such a client needs a new device token.

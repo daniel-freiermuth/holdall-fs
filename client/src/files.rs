@@ -18,6 +18,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The system may write a file to the disk on its own after some time. If that
@@ -567,6 +568,14 @@ impl Shared {
                 eprintln!("a folder can't be loaded yet: {e}");
                 Errno::ENETUNREACH
             })?;
+        }
+    }
+
+    /// Gives programs that are still writing some time to finish.
+    pub fn wait_for_writers(&self, limit: Duration) {
+        let start = Instant::now();
+        while start.elapsed() < limit && self.lock().files.values().any(|f| f.dirty && !f.detached) {
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
