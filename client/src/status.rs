@@ -1,16 +1,32 @@
 //! Answers the most important question: can the laptop be put away?
+//!
+//! The running client is asked every time. A stored answer could be outdated,
+//! and would still be there after a crash.
 
 use crate::disk::Disk;
-use crate::files::State;
+use crate::files::{Shared, State};
 use fileserver_core::client::{Client, Record};
 use fileserver_core::protocol::{Halt, NodeId, ROOT, Refusal};
-use fileserver_storage::create_new;
 use std::fmt::Write;
-use std::fs;
-use std::io::Write as _;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::{self, Read, Write as _};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 const LISTED: usize = 50;
+const SOCKET: &str = "status.socket";
+/// Nobody may wait forever for a program that hangs.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+pub struct Status {
+    /// The server has everything.
+    pub safe: bool,
+    pub text: String,
+}
 
 fn path(client: &Client<Disk>, id: NodeId) -> String {
     let mut names = Vec::new();
@@ -49,7 +65,7 @@ fn describe(client: &Client<Disk>, record: &Record) -> String {
     }
 }
 
-pub(crate) fn text(state: &State) -> String {
+fn status(state: &State) -> Status {
     let client = &state.client;
     let (attention, pending): (Vec<&Record>, Vec<&Record>) =
         client.state().records.values().partition(|r| r.attention.is_some());
@@ -67,7 +83,7 @@ pub(crate) fn text(state: &State) -> String {
     }
     if pending.is_empty() && unclear == 0 && writing.is_empty() {
         out.push_str("All safe\n");
-        return out;
+        return Status { safe: true, text: out };
     }
     // Finding the paths takes time, so only those that are shown count.
     let mut section = |title: &str, count: usize, lines: &mut dyn Iterator<Item = String>| {
@@ -84,20 +100,55 @@ pub(crate) fn text(state: &State) -> String {
     section("open, not uploaded", writing.len(), &mut writing.iter().map(|id| path(client, *id)));
     section("need attention", attention.len(), &mut attention.iter().map(|r| describe(client, r)));
     section("recovered after a crash", recovered.len(), &mut recovered.iter().map(file));
-    out
+    Status { safe: false, text: out }
 }
 
-/// Writes the status where it can be read without the client's help.
-pub(crate) fn publish(state: &mut State) {
-    let text = text(state);
-    if text != state.published {
-        let new = state.folder.join("status.new");
-        let write = || {
-            create_new(&new)?.write_all(text.as_bytes())?;
-            fs::rename(&new, state.folder.join("status"))
-        };
-        if write().is_ok() {
-            state.published = text;
-        }
+/// The path of a socket may only have about 100 bytes; this one is short.
+fn address(folder: &File) -> PathBuf {
+    format!("/proc/self/fd/{}/{SOCKET}", folder.as_raw_fd()).into()
+}
+
+fn answer(shared: &Shared, mut to: UnixStream) -> io::Result<()> {
+    to.set_write_timeout(Some(PATIENCE))?;
+    let status = status(&shared.lock());
+    to.write_all(&[u8::from(status.safe)])?;
+    to.write_all(status.text.as_bytes())
+}
+
+/// Answers everyone who asks for the status. Nobody else may use the data
+/// folder, so a socket that exists is left over from a crash.
+pub(crate) fn serve(shared: &Arc<Shared>) -> io::Result<()> {
+    let folder = File::open(&shared.folder)?;
+    let address = address(&folder);
+    match fs::remove_file(&address) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
     }
+    let listener = UnixListener::bind(&address)?;
+    let shared = shared.clone();
+    thread::spawn(move || {
+        loop {
+            let answered = listener.accept().and_then(|(to, _)| answer(&shared, to));
+            if let Err(e) = answered {
+                eprintln!("can't tell the status: {e}");
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Asks the client that uses this data folder. `None` if there isn't one.
+pub fn ask(folder: &Path) -> io::Result<Option<Status>> {
+    let folder = File::open(folder)?;
+    let mut client = match UnixStream::connect(address(&folder)) {
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => return Ok(None),
+        client => client?,
+    };
+    client.set_read_timeout(Some(PATIENCE))?;
+    let mut answer = Vec::new();
+    client.read_to_end(&mut answer)?;
+    // Without an answer, it has just ended.
+    let Some((safe, text)) = answer.split_first() else { return Ok(None) };
+    Ok(Some(Status { safe: *safe == 1, text: String::from_utf8_lossy(text).into_owned() }))
 }

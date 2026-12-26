@@ -13,3 +13,4 @@ pub use cache::{Policy, parse_size};
 pub use files::Shared;
 pub use folder::mount;
 pub use remote::Remote;
+pub use status::{Status, ask as ask_status};

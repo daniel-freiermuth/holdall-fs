@@ -175,7 +175,7 @@ impl World {
 
     fn fail(&self, what: &str) -> ! {
         println!("{}: {}", self.name, self.summary());
-        let status = fs::read_to_string(self.laptop.folder.join("data/status")).unwrap_or_default();
+        let status = self.status();
         let log = self.log[self.log.len().saturating_sub(60)..].join("\n");
         println!("--- status\n{status}--- log\n{log}");
         for (name, machine) in [("client", &self.laptop), ("server", &self.server)] {
@@ -185,6 +185,12 @@ impl World {
             println!("--- the client's database can't be read: {e}");
         }
         panic!("{}: {what}", self.name);
+    }
+
+    fn status(&self) -> String {
+        let mut command = Command::new(CLIENT);
+        let output = command.arg("--data").arg(self.laptop.folder.join("data")).arg("status").output().unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
     fn print_records(&self) -> io::Result<()> {
@@ -234,9 +240,9 @@ impl World {
     fn try_start_client(&mut self, device: &str) -> bool {
         let _ = run("umount", &["-l", self.files.to_str().unwrap()]);
         let mut command = Command::new(CLIENT);
+        command.arg("--data").arg(self.laptop.folder.join("data")).arg("mount");
         command.args(["--server", "http://127.0.0.1:7070", "--keep-free", "0"]);
-        command.arg("--token-file").arg(format!("/tmp/{device}.token"));
-        command.arg("--data").arg(self.laptop.folder.join("data")).arg(&self.files);
+        command.arg("--token-file").arg(format!("/tmp/{device}.token")).arg(&self.files);
         let mut child = command.spawn().unwrap();
         if wait(10, || is_mounted(&self.files) || child_ended(&child)) && is_mounted(&self.files) {
             self.laptop.program = Some(child);
@@ -525,15 +531,12 @@ impl World {
     }
 
     fn wait_until_safe(&mut self) {
-        sleep(Duration::from_millis(1500));
-        let path = self.laptop.folder.join("data/status");
-        let safe = || {
-            let status = fs::read_to_string(&path).unwrap_or_default();
-            status.starts_with("Connected\n")
-                && !["pending\n", "attention\n", "not uploaded\n"].iter().any(|w| status.contains(w))
+        let safe = |status: String| {
+            let unfinished = ["Still loading", "pending\n", "attention\n", "not uploaded\n"];
+            status.starts_with("Connected\n") && !unfinished.iter().any(|w| status.contains(w))
         };
         let end = Instant::now() + Duration::from_secs(60);
-        while !wait(1, safe) {
+        while !wait(1, || safe(self.status())) {
             // A failing server may end itself; something has to start it again.
             if child_ended(self.server.program.as_ref().unwrap()) {
                 self.note("== the server has ended itself");

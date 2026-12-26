@@ -91,7 +91,6 @@ pub struct State {
     not_loaded: Option<Unknown>,
     /// Why there is no connection.
     pub problem: Option<String>,
-    pub published: String,
     pub downloads: HashMap<Content, Arc<Download>>,
     files: HashMap<u64, OpenFile>,
     uses: HashMap<u64, Use>,
@@ -514,7 +513,6 @@ impl Shared {
             broken: false,
             not_loaded: None,
             problem: None,
-            published: String::new(),
             downloads: HashMap::new(),
             files: HashMap::new(),
             uses: HashMap::new(),
@@ -562,19 +560,13 @@ impl Shared {
         }
     }
 
-    pub fn status(&self) -> String {
-        crate::status::text(&self.lock())
-    }
-
     /// Makes everything durable and stops the background work.
     pub fn end(&self) -> io::Result<()> {
         self.ended.store(true, Ordering::Relaxed);
         self.changed.notify_all();
         self.save_downloads();
         let mut state = self.lock();
-        let result = state.flush();
-        crate::status::publish(&mut state);
-        result.map_err(|e| io::Error::from_raw_os_error(e.into()))
+        state.flush().map_err(|e| io::Error::from_raw_os_error(e.into()))
     }
 
     /// Like `State::flush`, but programs don't have to wait for the disk.

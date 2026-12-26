@@ -36,17 +36,17 @@ Then the client, in another terminal:
 
 ```sh
 mkdir -p /tmp/fileserver/files
-target/release/fileserver-client --server http://127.0.0.1:7070 --token-file /tmp/fileserver-token --data /tmp/fileserver/laptop /tmp/fileserver/files
+target/release/fileserver-client --data /tmp/fileserver/laptop mount --server http://127.0.0.1:7070 --token-file /tmp/fileserver-token /tmp/fileserver/files
 ```
 
 `/tmp/fileserver/files` is the folder to work with. In a third terminal:
 
 ```sh
 echo hello > /tmp/fileserver/files/hello.txt
-cat /tmp/fileserver/laptop/status
+target/release/fileserver-client --data /tmp/fileserver/laptop status
 ```
 
-The status says whether everything is safely on the server. **It can be a second old**, so wait a moment after saving (number 64 in `backlog.md`). Ctrl+C ends client and server; pending changes are kept and continue with the next start.
+The status says whether everything is safely on the server. If so, its exit code is 0, for use in scripts. Ctrl+C ends client and server; pending changes are kept and continue with the next start.
 
 - **For a second device**, add it with another name, and give the client its own token, `--data` and folder.
 - **The folder given with `--data` is not a cache.** The client keeps pending changes there, so don't delete it before the status says that everything is safe.

@@ -1,7 +1,7 @@
 //! Exchanges changes with the server in the background.
 
 use crate::files::Shared;
-use crate::status::{halted, publish};
+use crate::status::{self, halted};
 use fileserver_core::client::Unknown;
 use fileserver_core::protocol::{Envelope, Reply, Request};
 use std::io;
@@ -109,6 +109,10 @@ impl Shared {
     }
 
     pub fn run_in_background(self: &Arc<Self>) {
+        if let Err(e) = status::serve(self) {
+            // Uploading matters more. Whoever asks is told that nothing runs.
+            eprintln!("can't tell the status: {e}");
+        }
         let shared = self.clone();
         thread::spawn(move || {
             let mut pause = PAUSE;
@@ -116,7 +120,6 @@ impl Shared {
                 let result = shared.exchange();
                 let mut state = shared.lock();
                 state.problem = result.as_ref().err().cloned();
-                publish(&mut state);
                 pause = match result {
                     Ok(true) => continue,
                     Ok(false) => PAUSE,
@@ -143,7 +146,6 @@ impl Shared {
                     eprintln!("can't clean up the cache: {e}");
                 }
                 cleaned = result;
-                publish(&mut shared.lock());
             }
         });
     }

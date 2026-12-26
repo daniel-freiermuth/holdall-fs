@@ -96,9 +96,9 @@ impl World {
             fs::write(&token, fileserver_server::devices::add(&self.root.join("server"), client).unwrap()).unwrap();
         }
         let mut command = Command::new(env!("CARGO_BIN_EXE_fileserver-client"));
+        command.arg("--data").arg(self.data(client)).arg("mount");
         command.arg("--server").arg(format!("http://127.0.0.1:{}", self.port)).arg("--token-file").arg(token);
-        command.args(["--cache-size", self.cache_size, "--keep-free", "0"]);
-        command.arg("--data").arg(self.data(client)).arg(self.mountpoint(client));
+        command.args(["--cache-size", self.cache_size, "--keep-free", "0"]).arg(self.mountpoint(client));
         command
     }
 
@@ -132,13 +132,15 @@ impl World {
     }
 
     fn status(&self, client: &str) -> String {
-        fs::read_to_string(self.data(client).join("status")).unwrap_or_default()
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fileserver-client"));
+        let output = command.arg("--data").arg(self.data(client)).arg("status").output().unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(output.status.success(), text.ends_with("All safe\n"), "{text}");
+        text
     }
 
     /// Waits until this client has nothing pending any more.
     fn wait_until_safe(&self, client: &str) {
-        // A status from before the last change may still be there.
-        sleep(Duration::from_millis(1500));
         wait_or("everything to be safe", || self.status(client) == "Connected\nAll safe\n", || self.status(client));
     }
 }
@@ -390,6 +392,32 @@ fn a_removed_device_keeps_its_changes() {
     assert_eq!(fs::read(one.join("mine")).unwrap(), b"important");
     fs::write(&devices, allowed).unwrap();
     world.wait_until_safe("one");
+}
+
+#[test]
+fn the_status_is_never_outdated() {
+    if !isolated("the_status_is_never_outdated") {
+        return;
+    }
+    let mut world = World::new("status");
+    let one = world.start("one");
+    world.wait_until_safe("one");
+    world.kill_server();
+    for n in 1..=20 {
+        fs::write(one.join(format!("file {n}")), "new").unwrap();
+        let status = world.status("one");
+        assert!(status.contains(&format!("{n} pending\n")), "after file {n}: {status}");
+    }
+    world.kill("one");
+    assert!(world.status("one").starts_with("Not running"), "{}", world.status("one"));
+
+    world.start_server();
+    let one = world.start("one");
+    world.wait_until_safe("one");
+    let mut file = File::create(one.join("open")).unwrap();
+    file.write_all(b"half").unwrap();
+    let status = world.status("one");
+    assert!(status.contains("1 open, not uploaded\n  open\n"), "{status}");
 }
 
 #[test]
