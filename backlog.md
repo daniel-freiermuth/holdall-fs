@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 69.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 70.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -30,15 +30,21 @@ Nothing in progress.
 
 ## Next
 
-### 9. Switch between local and remote connection
-
-- **Why:** at home the server is reachable directly and much faster than over the internet.
-- **Done when:** the client knows several addresses, uses the fastest that answers, and changes over without interrupting open files. It never sends its token to something that isn't our server, so this needs number 12 first or at the same time.
-
 ### 12. Encrypted connection
 
 - **Why:** required before the server is reachable from another machine, and for number 9.
 - **Done when:** client and server only talk encrypted, and the client recognizes its server without a public certificate. HTTP/1.1 and HTTP/2 are compared at 1 MB/s with some packet loss, and the faster one is kept. HTTP/3 only once phones matter.
+
+### 18. Faster copying of many small files
+
+- **Why:** on Daniel's desktop, 10,000 tiny files take between 21 and 86 s, a plain disk needs 0.7 s in the test environment. Copying 2,000 files of one byte writes 180 to 420 MB to the disk.
+- **Known so far:** programs wait while the client syncs its database, because both need the same lock. It syncs about 1,500 times for 2,000 files, which took 31 to 48% of the time in fast runs. Slow runs with the same program happen when it is 3 to 5 times slower; the likely reason is that syncing takes longer then, but that isn't measured yet.
+- **Done when:** no program waits for a sync it hasn't asked for, a copy causes a few syncs per second instead of hundreds, and 10,000 tiny files reliably take less than 10 s on the desktop. All power cut tests still pass.
+
+### 9. Switch between local and remote connection
+
+- **Why:** at home the server is reachable directly and much faster than over the internet.
+- **Done when:** the client knows several addresses, uses the fastest that answers, and changes over without interrupting open files. It never sends its token to something that isn't our server, so this needs number 12 first or at the same time.
 
 ## Later
 
@@ -49,7 +55,6 @@ Nothing in progress.
 - **15. Server restored from a backup.** Clients that know more than the backup stop, but can't send the missing changes again yet.
 - **16. Upload files that stay open for a long time.** Currently they wait until they are closed.
 - **17. Copy in millions of files at once.** Pending changes are kept in memory, so this may need too much. All changes also go into one message, which the server refuses above 32 MB: with several hundred thousand at once, nothing would be uploaded any more. Nothing is lost, but it doesn't recover by itself.
-- **18. Faster copying of many small files.** 10,000 files take about 19 s, a plain disk needs 0.7 s. On Daniel's desktop, 10,000 tiny files even took 86 s; find out why first. That disk is 96% full, and server and client share it.
 - **19. Instant moving and copying inside the folder.** Moving already is, except between shared folders later. Copies could reuse the content instead of reading and storing it again.
 - **20. Bad connections with real processes:** delay, lost packets, 1 MB/s. So far mostly simulated.
 - **60. Full speed on a gigabit connection:** at least 80 MB/s for large files in both directions, as in the requirements. So far only measured on one machine, without a real network. Many small files are number 18.
@@ -95,6 +100,7 @@ Nothing in progress.
 - **55. Run the checks automatically** once the project is hosted somewhere, and the long simulation every night.
 - **56. Check stored content regularly** against its checksums, so silent damage is noticed while there still is a backup. Belongs to 42.
 - **36. Profiling and multithreading.** Measure first where time is spent, e.g. for 18.
+- **69. Limit connections per device.** Each client keeps one open to wait for news. A compromised device could open thousands, and nothing stops it yet.
 - **42. Damaged content on the server** is noticed when it is read, but only written to the log. It should be reported, and restored from the backup or a client that has it.
 - **43. Reading on a full disk.** If pending changes fill the disk, uploaded files larger than about 4 MB can't be opened until there is space. They could be read without storing them.
 - **37. Review how we use SQLite** against current recommendations: settings, indexes, queries.
