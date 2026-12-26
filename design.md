@@ -241,9 +241,10 @@ One line answers the most important question: **can I put the laptop away?**
 | 3 pending, 2.1 GB, about 35 min, oldest 12 min | Still uploading |
 | Offline, 3 pending | Waiting for a connection |
 | 1 needs attention | The user must decide |
+| Not certain that the server still has everything | The server or this device was restored from a backup |
 | Not running | Nothing is being uploaded |
 
-**The running client answers this itself**, through a socket in its data folder. A stored answer could be outdated, and after a crash it would stay that way. If nobody answers, the status is "Not running", never "All safe".
+**The running client answers this itself**, through a socket in its data folder. A stored answer could be outdated, and after a crash it would stay that way. If nobody answers, the status is "Not running", never "All safe". Files that are open or could not be saved count as not safe.
 
 It is available as a command, later also as a desktop icon, with details for each file. A notification appears if nothing has been uploaded for 24 hours although changes are pending.
 

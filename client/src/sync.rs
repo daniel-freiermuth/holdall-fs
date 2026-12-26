@@ -51,9 +51,13 @@ impl Shared {
         };
         let (server, position, responses) = match self.remote.exchange(&envelope)? {
             Reply::Ok { server, position, responses } => (server, position, responses),
-            Reply::Halt(halt) => return Err(halted(halt).into()),
+            Reply::Halt(halt) => {
+                self.lock().halted = true;
+                return Err(halted(halt).into());
+            }
         };
         let mut state = self.lock();
+        state.halted = false;
         if state.server.is_none() {
             state.client.disk.db().set("server", &server).map_err(|e| e.to_string())?;
             state.server = Some(server);

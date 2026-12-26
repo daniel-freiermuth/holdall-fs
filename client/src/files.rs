@@ -91,6 +91,9 @@ pub struct State {
     not_loaded: Option<Unknown>,
     /// Why there is no connection.
     pub problem: Option<String>,
+    /// The server or this data folder was reset or restored, so the server may
+    /// have lost what it once confirmed.
+    pub halted: bool,
     pub downloads: HashMap<Content, Arc<Download>>,
     files: HashMap<u64, OpenFile>,
     uses: HashMap<u64, Use>,
@@ -168,6 +171,12 @@ impl State {
 
     pub fn being_written(&self) -> Vec<NodeId> {
         let files = self.files.values().filter(|f| f.writers > 0 && !f.detached);
+        files.map(|f| self.client.resolve(f.node)).collect()
+    }
+
+    /// Written, but not saved: programs have them open, or saving has failed.
+    pub fn unsaved(&self) -> Vec<NodeId> {
+        let files = self.files.values().filter(|f| (f.writers > 0 || f.dirty) && !f.detached);
         files.map(|f| self.client.resolve(f.node)).collect()
     }
 
@@ -512,7 +521,8 @@ impl Shared {
             folder: folder.to_owned(),
             broken: false,
             not_loaded: None,
-            problem: None,
+            problem: Some("the server hasn't answered yet".into()),
+            halted: false,
             downloads: HashMap::new(),
             files: HashMap::new(),
             uses: HashMap::new(),

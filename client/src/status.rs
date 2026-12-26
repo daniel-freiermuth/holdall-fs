@@ -36,7 +36,16 @@ fn path(client: &Client<Disk>, id: NodeId) -> String {
         at = (view.parent != ROOT).then(|| client.get(view.parent)).flatten();
     }
     names.reverse();
-    names.join("/")
+    one_line(&names.join("/"))
+}
+
+/// A name may contain line breaks, and could otherwise pretend to be a status.
+fn one_line(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_control() { out.extend(c.escape_default()) } else { out.push(c) }
+    }
+    out
 }
 
 fn reason(refusal: Refusal) -> &'static str {
@@ -65,12 +74,16 @@ fn describe(client: &Client<Disk>, record: &Record) -> String {
     }
 }
 
-fn status(state: &State) -> Status {
+fn status(state: &mut State) -> Status {
+    if state.repair().is_err() {
+        // What is in memory may differ from what is on the disk.
+        return Status { safe: false, text: "The local storage can't be used\n".into() };
+    }
     let client = &state.client;
     let (attention, pending): (Vec<&Record>, Vec<&Record>) =
         client.state().records.values().partition(|r| r.attention.is_some());
     let recovered = state.client.disk.recovered().unwrap_or_default();
-    let writing = state.being_written();
+    let writing = state.unsaved();
     let unclear = attention.len() + recovered.len();
 
     let mut out = String::new();
@@ -81,7 +94,9 @@ fn status(state: &State) -> Status {
     if !client.state().listed {
         out.push_str("Still loading the file list; opened folders come first\n");
     }
-    if pending.is_empty() && unclear == 0 && writing.is_empty() {
+    if state.halted {
+        out.push_str("It is not certain that the server still has everything\n");
+    } else if pending.is_empty() && unclear == 0 && writing.is_empty() {
         out.push_str("All safe\n");
         return Status { safe: true, text: out };
     }
@@ -95,7 +110,7 @@ fn status(state: &State) -> Status {
             }
         }
     };
-    let file = |p: &PathBuf| p.display().to_string();
+    let file = |p: &PathBuf| one_line(&p.display().to_string());
     section("pending", pending.len(), &mut pending.iter().map(|r| describe(client, r)));
     section("open, not uploaded", writing.len(), &mut writing.iter().map(|id| path(client, *id)));
     section("need attention", attention.len(), &mut attention.iter().map(|r| describe(client, r)));
@@ -110,7 +125,7 @@ fn address(folder: &File) -> PathBuf {
 
 fn answer(shared: &Shared, mut to: UnixStream) -> io::Result<()> {
     to.set_write_timeout(Some(PATIENCE))?;
-    let status = status(&shared.lock());
+    let status = status(&mut shared.lock());
     to.write_all(&[u8::from(status.safe)])?;
     to.write_all(status.text.as_bytes())
 }

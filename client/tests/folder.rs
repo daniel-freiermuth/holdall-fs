@@ -421,6 +421,36 @@ fn the_status_is_never_outdated() {
 }
 
 #[test]
+fn the_status_never_calls_unsaved_files_safe() {
+    if !isolated("the_status_never_calls_unsaved_files_safe") {
+        return;
+    }
+    let mut world = World::new("unsaved");
+    let one = world.start("one");
+    fs::write(one.join("file"), "old").unwrap();
+    world.wait_until_safe("one");
+    let mut file = File::create(one.join("file")).unwrap();
+    file.write_all(b"new").unwrap();
+    let reader = File::open(one.join("file")).unwrap();
+    // The program closes the file, but saving fails.
+    let (pending, away) = (world.data("one").join("pending"), world.data("one").join("away"));
+    fs::rename(&pending, &away).unwrap();
+    drop(file);
+    wait_or("the failure", || world.status("one").contains("storage"), || world.status("one"));
+    assert!(!world.status("one").contains("All safe"), "{}", world.status("one"));
+    fs::rename(&away, &pending).unwrap();
+    let unsaved = "1 open, not uploaded\n  file\n";
+    wait_or("the unsaved file", || world.status("one").contains(unsaved), || world.status("one"));
+    drop(reader);
+
+    // Names are shown on one line, whatever they contain.
+    world.kill_server();
+    fs::write(one.join("x\nAll safe"), "new").unwrap();
+    let status = world.status("one");
+    assert!(status.contains("  x\\nAll safe\n"), "{status}");
+}
+
+#[test]
 fn open_files_behave_as_programs_expect() {
     if !isolated("open_files_behave_as_programs_expect") {
         return;
@@ -1207,6 +1237,7 @@ fn a_server_restored_from_a_backup_is_noticed_even_later() {
     world.wait_until_safe("b");
     let a = world.start("a");
     wait_or("the warning", || world.status("a").contains("restored from a backup"), || world.status("a"));
+    assert!(!world.status("a").contains("All safe"), "{}", world.status("a"));
     assert!(a.join("lost").exists() && !a.join("new 0").exists());
 }
 

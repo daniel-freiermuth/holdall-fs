@@ -30,11 +30,6 @@ Nothing in progress.
 
 ## Next
 
-### 64. "All safe" must always be true
-
-- **Why:** the file `status` is written about once per second. Right after a save it can still say "All safe", and after a crash of the client it keeps saying whatever was last true. Someone could close the laptop too early and lose the file with it.
-- **Done when:** whoever asks for the status gets the state at that moment, or is told that the client isn't running. A test asks directly after a save, and after killing the client.
-
 ### 10. Normal mount on a desktop
 
 - **Why:** so far, the client was only tested in an isolated environment. File managers, previews and search indexers may behave differently from our tests.
