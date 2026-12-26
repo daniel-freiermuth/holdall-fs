@@ -302,4 +302,16 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn only_news_are_saved() {
+        let mut parts = Parts::new(3 * PART, None);
+        assert_eq!(parts.begin_save(), None);
+        parts.add(1);
+        let known = parts.begin_save().unwrap();
+        parts.saved(known);
+        assert_eq!(parts.begin_save(), None, "nothing has changed");
+        parts.save_failed();
+        assert!(parts.begin_save().is_some(), "a failure was forgotten");
+    }
 }

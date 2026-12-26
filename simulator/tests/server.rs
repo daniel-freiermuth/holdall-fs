@@ -313,3 +313,18 @@ fn many_offers_have_a_small_answer() {
     assert!(counts.iter().all(|n| *n > 0), "incomplete content was called complete");
     assert!(counts.iter().sum::<usize>() < 20_100);
 }
+
+#[test]
+fn a_name_is_free_after_two_moves_at_once() {
+    let mut world = World::new();
+    let node = world.folder(1, ROOT, "a");
+    let to = |base, name: &str| Action::Move { base, parent: ROOT, name: name.into() };
+    let new =
+        Action::Create { parent: ROOT, name: "b".into(), kind: Kind::Folder, content: None, attributes: ATTRIBUTES };
+    let actions = [(id(1), to(node.place_version, "b")), (id(1), to(node.place_version + 1, "c")), (id(2), new)];
+    let change = |(number, (node, action))| Change { id: ChangeId { device: 1, number }, node, action };
+    let changes = (100..).zip(actions).map(change).collect();
+    world.handle(Request::Commit { changes });
+    assert_eq!(world.node(id(1)).name, "c");
+    assert_eq!(world.node(id(2)).name, "b", "the name in between still counts as taken");
+}

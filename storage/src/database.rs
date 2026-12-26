@@ -428,12 +428,16 @@ mod tests {
 
         let failure = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_FSYNC);
         assert!(db.checked(Err(rusqlite::Error::SqliteFailure(failure, None))).is_err());
+        db.sync().unwrap();
+        let replaced = inode(&path);
+        assert_ne!(replaced, first, "still the same file");
+        assert!(db.checked(Err(rusqlite::Error::SqliteFailure(failure, None))).is_err());
         // The next start knows of it as well.
         drop(db);
         let mut db = Db::<Old>::open(&path).unwrap();
         db.commit(&[Old(9)]).unwrap();
         db.sync().unwrap();
-        assert_ne!(inode(&path), first, "still the same file");
+        assert_ne!(inode(&path), replaced, "still the same file after a restart");
         assert_eq!(db.load().unwrap(), 9);
         let second = inode(&path);
         db.commit(&[Old(10)]).unwrap();

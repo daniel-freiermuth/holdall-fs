@@ -58,3 +58,12 @@ fn deleted_files_do_not_slow_down_a_new_folder_with_the_same_name() {
     // take many seconds.
     assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
 }
+
+/// After a failure the client starts again while the answer is still coming.
+#[test]
+fn late_answers_do_not_complete_a_folder() {
+    let (mut client, _) = Client::start(SimDisk::default(), 1, Limits::default()).unwrap();
+    let after = "File 7".to_owned();
+    client.handle(Response::Folder { folder: ROOT, after, complete: true, nodes: Vec::new() }).unwrap();
+    assert!(client.children(ROOT).is_err(), "only the end of the folder was received");
+}

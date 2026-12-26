@@ -487,11 +487,25 @@ fn open_files_behave_as_programs_expect() {
     // Who still writes to a replaced file doesn't touch its replacement.
     let mut replaced = File::options().append(true).open(&path).unwrap();
     fs::write(one.join("temporary"), "replacement").unwrap();
-    let new = File::open(one.join("temporary")).unwrap();
     fs::rename(one.join("temporary"), &path).unwrap();
     replaced.write_all(b" too late").unwrap();
     drop(replaced);
     assert_eq!(fs::read(&path).unwrap(), b"replacement");
+    let names = || fs::read_dir(&one).unwrap().map(|f| f.unwrap().file_name()).collect::<Vec<_>>();
+    assert_eq!(names(), ["file"], "the replaced file came back");
+    // The same if the server knows both files already.
+    fs::write(one.join("uploaded"), "second replacement").unwrap();
+    let mut replaced = File::options().append(true).open(&path).unwrap();
+    world.wait_until_safe("two");
+    wait("the upload", || two.join("uploaded").exists());
+    fs::rename(one.join("uploaded"), &path).unwrap();
+    replaced.write_all(b" too late").unwrap();
+    drop(replaced);
+    assert_eq!(fs::read(&path).unwrap(), b"second replacement");
+    assert_eq!(names(), ["file"], "the replaced file came back");
+    fs::write(one.join("temporary"), "replacement").unwrap();
+    let new = File::open(one.join("temporary")).unwrap();
+    fs::rename(one.join("temporary"), &path).unwrap();
     // Editors compare these to notice changes made by others.
     assert_eq!(new.metadata().unwrap().ino(), fs::metadata(&path).unwrap().ino());
 
