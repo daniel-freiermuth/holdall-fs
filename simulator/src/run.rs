@@ -464,6 +464,10 @@ impl World {
             let intact = m.client.disk.peek(hash).is_some_and(|b| Content::of(b) == hash);
             assert!(intact, "pending content {hash:?} is damaged after a restart");
         }
+        for hash in m.client.state().synced_contents() {
+            let damaged = m.client.disk.peek(hash).is_some_and(|b| Content::of(b) != hash);
+            assert!(!damaged, "content {hash:?} is damaged, but trusted");
+        }
 
         // Which of the unconfirmed operations are still there?
         // Pending files count even while their folder is only half received.

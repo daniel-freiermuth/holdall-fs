@@ -464,6 +464,114 @@ fn a_kill_during_a_write_keeps_the_old_file_and_the_new_part() {
     assert_eq!(fs::read(one.join("report.txt")).unwrap(), b"new, complete");
 }
 
+/// After a power cut, Btrfs sometimes gives the name of one file to another.
+#[test]
+fn files_mixed_up_by_the_file_system_are_noticed() {
+    if !isolated("files_mixed_up_by_the_file_system_are_noticed") {
+        return;
+    }
+    let mut world = World::new("mixed");
+    let one = world.start("one");
+    fs::write(one.join("a"), "right").unwrap();
+    fs::write(one.join("b"), "wrong").unwrap();
+    world.wait_until_safe("one");
+    world.kill_server();
+    fs::write(one.join("c"), "still pending").unwrap();
+    File::open(one.join("c")).unwrap().sync_all().unwrap();
+    world.kill("one");
+    let place = |folder: &str, bytes: &[u8]| {
+        let name = format!("{}.{}", blake3_name(bytes), bytes.len());
+        world.data("one").join(folder).join(&name[..2]).join(name)
+    };
+    let (a, b, c) = (place("cache", b"right"), place("cache", b"wrong"), place("pending", b"still pending"));
+    fs::remove_file(&a).unwrap();
+    fs::hard_link(&b, &a).unwrap();
+    fs::hard_link(&c, world.data("one").join("other name")).unwrap();
+
+    world.start_server();
+    let one = world.start("one");
+    assert_eq!(fs::read_to_string(one.join("a")).unwrap(), "right");
+    assert_eq!(fs::read_to_string(one.join("b")).unwrap(), "wrong");
+    assert_eq!(fs::read_to_string(one.join("c")).unwrap(), "still pending");
+    world.wait_until_safe("one");
+    let two = world.start("two");
+    wait("the file", || fs::read(two.join("c")).is_ok_and(|c| c == b"still pending"));
+}
+
+/// Closing a file finishes a new version, but only for who has written it. A
+/// program that only looks at the file must not finish what another is writing.
+#[test]
+fn readers_do_not_save_unfinished_files() {
+    if !isolated("readers_do_not_save_unfinished_files") {
+        return;
+    }
+    let mut world = World::new("readers");
+    let one = world.start("one");
+    let path = one.join("report.txt");
+    fs::write(&path, "old").unwrap();
+    let earlier = File::open(&path).unwrap();
+    let mut file = File::create(&path).unwrap();
+    drop(earlier);
+    file.write_all(b"new, unfinished").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"new, unfinished");
+    File::open(&path).unwrap().sync_all().unwrap();
+    // The kernel tells the client about a closed file a bit later.
+    sleep(Duration::from_millis(500));
+    world.kill("one");
+    drop(file);
+    let one = world.start("one");
+    assert_eq!(fs::read_to_string(one.join("report.txt")).unwrap(), "old");
+
+    // What was deleted while it was written does not come back.
+    let folder = world.data("one").join("recovered");
+    let recovered = || fs::read_dir(&folder).unwrap().count();
+    let before = recovered();
+    let mut file = File::create(one.join("temporary")).unwrap();
+    file.write_all(b"not needed").unwrap();
+    fs::remove_file(one.join("temporary")).unwrap();
+    file.write_all(b" any more").unwrap();
+    assert_eq!(file.metadata().unwrap().len(), 19);
+    world.kill("one");
+    drop(file);
+    let one = world.start("one");
+    assert_eq!(recovered(), before, "a deleted file came back");
+
+    // Of two that write, the last one finishes it, whoever that is.
+    let path = one.join("both.txt");
+    let mut first = File::create(&path).unwrap();
+    let mut second = File::options().append(true).open(&path).unwrap();
+    first.write_all(b"first ").unwrap();
+    second.write_all(b"second").unwrap();
+    drop(second);
+    drop(first);
+    let two = world.start("two");
+    wait("the file", || fs::read(two.join("both.txt")).is_ok_and(|b| b == b"first second"));
+}
+
+/// A power cut while a file is saved may leave a damaged file under the name of
+/// its content. Another file with this content must not suffer from it.
+#[test]
+fn leftovers_do_not_hide_intact_files() {
+    if !isolated("leftovers_do_not_hide_intact_files") {
+        return;
+    }
+    let mut world = World::new("leftovers");
+    let one = world.start("one");
+    fs::write(one.join("a"), "the same").unwrap();
+    fs::write(one.join("b"), "").unwrap();
+    world.wait_until_safe("one");
+    world.kill("one");
+    let name = format!("{}.8", blake3_name(b"the same"));
+    let pending = world.data("one").join("pending").join(&name[..2]).join(&name);
+    fs::write(&pending, "the").unwrap();
+
+    let one = world.start("one");
+    assert_eq!(fs::read_to_string(one.join("a")).unwrap(), "the same");
+    assert!(!pending.exists());
+    let recovered = fs::read_dir(world.data("one").join("recovered")).unwrap().next().unwrap().unwrap();
+    assert_eq!(fs::read(recovered.path()).unwrap(), b"the");
+}
+
 /// Fills the server's database without the detour through a client. The last
 /// folder is the one the client hears of last.
 fn seed_server(world: &mut World, folders: u32, files: u32) {

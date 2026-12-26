@@ -4,9 +4,9 @@
 
 use fileserver_core::parts::{Hash, PART, is_part, part_len, proof};
 use fileserver_core::protocol::{Content, Part};
-use fileserver_storage::hash_tree;
+use fileserver_storage::{create_new, hash_tree};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -29,7 +29,7 @@ impl Trees {
 
     pub(crate) fn write(&self, content: Content, tree: &[Hash]) {
         if !tree.is_empty()
-            && let Err(e) = fs::write(self.path(content), tree.as_flattened())
+            && let Err(e) = create_new(&self.path(content)).and_then(|mut f| f.write_all(tree.as_flattened()))
         {
             eprintln!("can't save the hashes of {content:?}: {e}");
         }

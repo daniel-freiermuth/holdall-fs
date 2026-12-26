@@ -467,8 +467,7 @@ impl Filesystem for Folder {
     fn flush(&self, _: &Request, _: INodeNo, fh: FileHandle, _: LockOwner, reply: ReplyEmpty) {
         let shared = self.shared.clone();
         elsewhere(move || {
-            let inode = shared.lock().inode_of(fh.0);
-            answer(reply, inode.and_then(|i| shared.save(i)));
+            answer(reply, shared.save_written(fh.0));
         });
     }
 
@@ -488,8 +487,7 @@ impl Filesystem for Folder {
     fn fsync(&self, _: &Request, _: INodeNo, fh: FileHandle, _: bool, reply: ReplyEmpty) {
         let shared = self.shared.clone();
         elsewhere(move || {
-            let inode = shared.lock().inode_of(fh.0);
-            answer(reply, inode.and_then(|i| shared.save(i)).and_then(|()| shared.flush()));
+            answer(reply, shared.save_written(fh.0).and_then(|()| shared.flush()));
         });
     }
 

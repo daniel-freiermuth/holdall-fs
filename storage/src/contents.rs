@@ -2,8 +2,10 @@ use fileserver_core::parts::{Hash, PART, TreeBuilder};
 use fileserver_core::protocol::Content;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek};
+use std::io::{self, Read, Seek, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 /// With more files than this, syncing the whole file system is faster.
@@ -14,6 +16,12 @@ pub struct Contents {
     root: PathBuf,
     /// Kept open, because it hears of failed writes only while it is.
     opened: File,
+    /// May look synced but isn't. A failed write is reported only once; after
+    /// that, syncing succeeds without writing anything.
+    doubtful: Mutex<BTreeSet<Content>>,
+    /// Held while syncing, so nobody else takes the report of a failure and
+    /// drops it.
+    syncing: Mutex<()>,
 }
 
 impl Contents {
@@ -26,7 +34,17 @@ impl Contents {
         if let Some(parent) = root.parent() {
             sync_folder(parent)?;
         }
-        Ok(Self { root, opened })
+        Ok(Self { root, opened, doubtful: Mutex::default(), syncing: Mutex::default() })
+    }
+
+    fn doubtful(&self) -> MutexGuard<'_, BTreeSet<Content>> {
+        self.doubtful.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The next sync writes this content again. For content found at the start,
+    /// since nobody knows whether syncing it has failed before.
+    pub fn distrust(&self, content: Content) {
+        self.doubtful().insert(content);
     }
 
     pub fn path(&self, content: Content) -> PathBuf {
@@ -40,16 +58,94 @@ impl Contents {
     pub fn adopt(&self, file: &Path, content: Content) -> io::Result<()> {
         // Others may rely on an intact copy, which may be synced already while
         // the new one is not. A power cut may have damaged it, though.
-        if self.is_intact(content)? { fs::remove_file(file) } else { self.replace(file, content) }
+        let trusted = !self.doubtful().contains(&content);
+        if trusted && self.is_intact(content)? { fs::remove_file(file) } else { self.replace(file, content) }
     }
 
     /// Like `adopt`, for content nobody relies on yet. A copy left behind by a
     /// failed attempt looks intact but may never have reached the disk.
     pub fn replace(&self, file: &Path, content: Content) -> io::Result<()> {
-        fs::rename(file, self.path(content))
+        fs::rename(file, self.path(content))?;
+        self.doubtful().remove(&content);
+        Ok(())
     }
 
+    /// Everything survives a power cut from now on. After a failure, the next
+    /// attempt writes it all again.
     pub fn sync(&self, contents: &[Content]) -> io::Result<()> {
+        let _one = self.syncing.lock().unwrap_or_else(PoisonError::into_inner);
+        self.noting_failure(contents, || self.sync_now(contents))
+    }
+
+    /// Like `sync`, but the file itself may still vanish.
+    pub fn sync_bytes(&self, content: Content) -> io::Result<()> {
+        let _one = self.syncing.lock().unwrap_or_else(PoisonError::into_inner);
+        self.noting_failure(&[content], || {
+            if self.doubtful().contains(&content) {
+                return self.write_again(content);
+            }
+            File::open(self.path(content))?.sync_all()
+        })
+    }
+
+    fn noting_failure(&self, contents: &[Content], sync: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let result = sync();
+        let mut doubtful = self.doubtful();
+        for content in contents {
+            if result.is_ok() {
+                doubtful.remove(content);
+            } else {
+                doubtful.insert(*content);
+            }
+        }
+        result
+    }
+
+    /// Whether the content is intact. If its file has a second name, it gets one
+    /// of its own.
+    pub fn separate(&self, content: Content) -> io::Result<bool> {
+        if has_one_name(&File::open(self.path(content))?)? {
+            return Ok(true);
+        }
+        let intact = self.is_intact(content)?;
+        if intact {
+            self.write_again(content)?;
+        }
+        Ok(intact)
+    }
+
+    /// As a new file, because the old one won't be written any more.
+    fn write_again(&self, content: Content) -> io::Result<()> {
+        let path = self.path(content);
+        let mut old = File::open(&path)?;
+        // Not a content's name, so `list` skips it if it is left behind.
+        let new = self.root.join("00").join("again");
+        let mut file = create_new(&new)?;
+        file.set_permissions(old.metadata()?.permissions())?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0; 256 * 1024];
+        loop {
+            // Not `io::copy`: it may let both files share the damaged blocks.
+            let bytes = match old.read(&mut buffer)? {
+                0 => break,
+                n => buffer.get(..n).expect("at most a buffer was read"),
+            };
+            hasher.update(bytes);
+            file.write_all(bytes)?;
+        }
+        if (Content { hash: *hasher.finalize().as_bytes(), size: hasher.count() }) != content {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "stored content is damaged"));
+        }
+        file.sync_all()?;
+        fs::rename(new, path)
+    }
+
+    fn sync_now(&self, contents: &[Content]) -> io::Result<()> {
+        let again: Vec<Content> = {
+            let doubtful = self.doubtful();
+            contents.iter().filter(|c| doubtful.contains(c)).copied().collect()
+        };
+        again.into_iter().try_for_each(|c| self.write_again(c))?;
         if contents.len() > SYNC_ONE_BY_ONE {
             rustix::fs::syncfs(&self.opened)?;
             return Ok(());
@@ -100,6 +196,21 @@ pub fn parse_name(name: &str) -> Option<Content> {
     Some(Content { hash: *blake3::Hash::from_hex(hash).ok()?.as_bytes(), size: size.parse().ok()? })
 }
 
+/// We never give a file a second name. But after a power cut, Btrfs sometimes
+/// gives the name of one file to another one, so one of the names is wrong.
+pub fn has_one_name(file: &File) -> io::Result<bool> {
+    Ok(file.metadata()?.nlink() == 1)
+}
+
+/// Never writes into a file that is already there: due to such a wrong name, it
+/// could be a different one.
+pub fn create_new(path: &Path) -> io::Result<File> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => File::options().read(true).write(true).create_new(true).open(path),
+    }
+}
+
 fn sync_folder(folder: &Path) -> io::Result<()> {
     File::open(folder)?.sync_all()
 }
@@ -128,5 +239,47 @@ pub fn hash_tree(mut file: &File) -> io::Result<(Content, Vec<Hash>)> {
             return Ok(tree.finish());
         }
         tree.add(&part);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doubtful_content_gets_a_new_file() {
+        let folder = std::env::temp_dir().join(format!("fileserver-contents-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        let contents = Contents::open(folder.join("contents")).unwrap();
+        let content = Content::of(b"important");
+        let path = contents.path(content);
+        let put = || {
+            fs::write(folder.join("new"), b"important").unwrap();
+            contents.adopt(&folder.join("new"), content).unwrap();
+            fs::metadata(&path).unwrap().ino()
+        };
+        let first = put();
+        contents.sync(&[content]).unwrap();
+        assert_eq!(put(), first, "an intact file was replaced");
+
+        contents.distrust(content);
+        contents.sync(&[content]).unwrap();
+        let second = fs::metadata(&path).unwrap().ino();
+        assert_ne!(second, first, "synced the same file again");
+        contents.sync_bytes(content).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), second, "written again without need");
+
+        // One failure in a group makes all of it doubtful.
+        assert!(contents.sync(&[content, Content::of(b"missing")]).is_err());
+        assert_ne!(put(), second, "a doubtful file was kept");
+        contents.sync(&[content]).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"important");
+
+        // What is damaged can't be saved by writing it again.
+        contents.distrust(content);
+        fs::write(&path, b"zeros").unwrap();
+        assert!(contents.sync(&[content]).is_err());
+        assert_eq!(contents.list().unwrap(), [content]);
+        fs::remove_dir_all(&folder).unwrap();
     }
 }

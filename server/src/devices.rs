@@ -2,6 +2,7 @@
 //! request, so removing a line takes effect at once.
 
 use crate::disk::create_folder;
+use fileserver_storage::create_new;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -28,7 +29,7 @@ fn entries(folder: &Path) -> io::Result<Vec<(u32, blake3::Hash)>> {
 /// Completely or not at all, even in a power cut.
 fn replace(path: &Path, text: &str) -> io::Result<()> {
     let unfinished = path.with_added_extension("new");
-    let mut file = File::create(&unfinished)?;
+    let mut file = create_new(&unfinished)?;
     file.write_all(text.as_bytes())?;
     file.sync_all()?;
     fs::rename(&unfinished, path)?;
@@ -39,7 +40,7 @@ fn replace(path: &Path, text: &str) -> io::Result<()> {
 pub fn add(folder: &Path, name: &str) -> io::Result<String> {
     create_folder(folder)?;
     // Two at once would get the same number.
-    let lock = File::create(folder.join("devices.lock"))?;
+    let lock = File::options().create(true).truncate(false).write(true).open(folder.join("devices.lock"))?;
     lock.lock()?;
     // Numbers are never reused, even if lines were removed.
     let counter = folder.join("devices.next");

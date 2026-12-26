@@ -1,3 +1,4 @@
+use crate::contents::create_new;
 use crate::nodes;
 use fileserver_core::protocol::Id;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -5,12 +6,14 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::fs::{self, File};
 use std::io;
 use std::marker::PhantomData;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The oldest format that can still be upgraded.
 const OLDEST: i64 = 2;
 /// In KB. Enough for the inner pages of all indexes with millions of files.
 const CACHE: i64 = 32 * 1024;
+/// How large the journal gets before it is moved into the database.
+const JOURNAL: u64 = 4 * 1024 * 1024;
 
 const SCHEMA: &str = "
     CREATE TABLE settings (name TEXT PRIMARY KEY, value BLOB NOT NULL) STRICT, WITHOUT ROWID;
@@ -57,13 +60,78 @@ pub(crate) fn must<T, E: std::fmt::Display>(read: Result<T, E>) -> T {
     })
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Doubt {
+    Nothing,
+    /// Nobody knows what happened before this start.
+    Journal,
+    /// Writing has failed. The system reports that only once; after that, a sync
+    /// succeeds without writing. Writing to the same place again may not help
+    /// either (on ext4), so only a new file can be trusted.
+    Everything,
+}
+
 /// A SQLite database that no other process can open at the same time.
+///
+/// ```text
+/// x.db         the database, with its journal in x.db-wal
+/// x.db.failed  writing has failed, so x.db must be replaced
+/// x.db.copy    unfinished, may be deleted
+/// x.db.new     complete and synced; takes the place of x.db and its journal
+/// ```
 pub struct Db<W> {
     connection: Connection,
-    /// Something may look synced but isn't: a sync failed, or we don't know what
-    /// happened before this start.
-    doubtful: bool,
+    path: PathBuf,
+    doubt: Doubt,
     writes: PhantomData<fn(W)>,
+}
+
+fn beside(path: &Path, name: &str) -> PathBuf {
+    path.with_added_extension(name)
+}
+
+fn journal(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push("-wal");
+    name.into()
+}
+
+fn remove_file(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+fn sync_folder_of(path: &Path) -> io::Result<()> {
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    File::open(folder)?.sync_all()
+}
+
+/// Writes everything to a new, synced file with this name.
+fn copy_to(connection: &Connection, path: &Path, to: &Path) -> io::Result<()> {
+    let unfinished = beside(path, "copy");
+    remove_file(&unfinished)?;
+    let name = unfinished.to_str().ok_or_else(|| io::Error::other("the path of the data folder is not valid text"))?;
+    connection.execute("VACUUM INTO ?1", [name]).map_err(error)?;
+    File::open(&unfinished)?.sync_all()?;
+    fs::rename(&unfinished, to)?;
+    sync_folder_of(path)
+}
+
+/// Can be interrupted and repeated at any point: as long as the new database is
+/// there, only that one counts.
+fn finish_replacing(path: &Path) -> io::Result<()> {
+    let new = beside(path, "new");
+    if new.exists() {
+        // This journal belongs to the old database and would damage the new one.
+        remove_file(&journal(path))?;
+        sync_folder_of(path)?;
+        fs::rename(new, path)?;
+        sync_folder_of(path)?;
+        remove_file(&beside(path, "failed"))?;
+    }
+    Ok(())
 }
 
 fn format(connection: &Connection) -> io::Result<i64> {
@@ -73,20 +141,7 @@ fn format(connection: &Connection) -> io::Result<i64> {
 /// Goes through all steps at once or not at all, and keeps a copy of the old
 /// database beside it.
 fn upgrade<W: Write>(connection: &Connection, path: &Path, from: i64) -> io::Result<()> {
-    let copy = path.with_added_extension(format!("format-{from}"));
-    let unfinished = path.with_added_extension("copy");
-    match fs::remove_file(&unfinished) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    let name = unfinished.to_str().ok_or_else(|| io::Error::other("the path of the data folder is not valid text"))?;
-    connection.execute("VACUUM INTO ?1", [name]).map_err(error)?;
-    File::open(&unfinished)?.sync_all()?;
-    fs::rename(&unfinished, &copy)?;
-    if let Some(folder) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        File::open(folder)?.sync_all()?;
-    }
-
+    copy_to(connection, path, &beside(path, &format!("format-{from}")))?;
     let run = || -> rusqlite::Result<()> {
         connection.pragma_update(None, "synchronous", "FULL")?;
         let transaction = connection.unchecked_transaction()?;
@@ -104,6 +159,7 @@ impl<W: Write> Db<W> {
     }
 
     pub fn open(path: &Path) -> io::Result<Self> {
+        finish_replacing(path)?;
         let connection = Connection::open(path).map_err(error)?;
         connection.set_prepared_statement_cache_capacity(64);
         connection.pragma_update(None, "locking_mode", "EXCLUSIVE").map_err(error)?;
@@ -117,6 +173,8 @@ impl<W: Write> Db<W> {
         let prepare = || -> rusqlite::Result<()> {
             connection.pragma_update(None, "journal_mode", "WAL")?;
             connection.pragma_update(None, "cache_size", -CACHE)?;
+            // SQLite would ignore errors on this occasion, see `commit`.
+            connection.pragma_update(None, "wal_autocheckpoint", 0)?;
             if found == 0 {
                 let (nodes, own) = (nodes::SCHEMA, W::SCHEMA);
                 connection
@@ -126,10 +184,11 @@ impl<W: Write> Db<W> {
         };
         prepare().map_err(error)?;
         if found != 0 && found < newest {
-            upgrade::<W>(&connection, path, found)?;
+            upgrade::<W>(&connection, path, found).inspect_err(|_| note_failure(path))?;
         }
         connection.pragma_update(None, "synchronous", "NORMAL").map_err(error)?;
-        Ok(Self { connection, doubtful: true, writes: PhantomData })
+        let doubt = if beside(path, "failed").exists() { Doubt::Everything } else { Doubt::Journal };
+        Ok(Self { connection, path: path.to_owned(), doubt, writes: PhantomData })
     }
 
     pub fn connection(&self) -> &Connection {
@@ -154,7 +213,8 @@ impl<W: Write> Db<W> {
 
     pub fn set(&mut self, name: &str, value: &[u8]) -> io::Result<()> {
         let sql = "INSERT OR REPLACE INTO settings VALUES (?1, ?2)";
-        self.connection.execute(sql, params![name, value]).map_err(error)?;
+        let result = self.connection.execute(sql, params![name, value]);
+        self.checked(result.map(|_| ()))?;
         self.sync()
     }
 
@@ -169,17 +229,44 @@ impl<W: Write> Db<W> {
         Ok(state)
     }
 
+    fn checked(&mut self, result: rusqlite::Result<()>) -> io::Result<()> {
+        if let Err(e) = &result {
+            // A full disk is noticed before anything is written.
+            if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+                self.doubt = if self.doubt == Doubt::Nothing { Doubt::Journal } else { self.doubt };
+            } else {
+                self.doubt = Doubt::Everything;
+                note_failure(&self.path);
+            }
+        }
+        result.map_err(error)
+    }
+
     pub fn commit(&mut self, writes: &[W]) -> io::Result<()> {
-        let transaction = self.connection.transaction().map_err(error)?;
-        writes.iter().try_for_each(|w| w.store(&transaction)).map_err(error)?;
-        transaction.commit().map_err(error)
+        let mut run = || {
+            let transaction = self.connection.transaction()?;
+            writes.iter().try_for_each(|w| w.store(&transaction))?;
+            transaction.commit()
+        };
+        let result = run();
+        self.checked(result)?;
+        if fs::metadata(journal(&self.path)).is_ok_and(|m| m.len() > JOURNAL) {
+            // The commit itself has worked. The next sync deals with a failure.
+            if let Err(e) = self.empty_journal() {
+                eprintln!("the journal of the database can't be emptied: {e}");
+            }
+        }
+        Ok(())
     }
 
     /// In this journal mode SQLite writes in order but syncs only when asked
     /// to: one synced transaction takes all earlier ones along.
     pub fn sync(&mut self) -> io::Result<()> {
-        if std::mem::replace(&mut self.doubtful, true) {
-            self.write_again()?;
+        match self.doubt {
+            Doubt::Nothing => {}
+            // Writes a second time what may only be in the system's memory.
+            Doubt::Journal => self.empty_journal()?,
+            Doubt::Everything => self.replace()?,
         }
         let run = || -> rusqlite::Result<()> {
             self.connection.pragma_update(None, "synchronous", "FULL")?;
@@ -188,18 +275,43 @@ impl<W: Write> Db<W> {
             self.connection.pragma_update(None, "synchronous", "NORMAL")?;
             written.map(|_| ())
         };
-        run().map_err(error)?;
-        self.doubtful = false;
+        let result = run();
+        self.checked(result)?;
+        self.doubt = Doubt::Nothing;
         Ok(())
     }
 
-    /// A failed sync is reported only once, and the next one succeeds without
-    /// writing anything. Moving everything from the journal into the database
-    /// file writes it a second time.
-    fn write_again(&self) -> io::Result<()> {
+    /// Moves everything from the journal into the database file.
+    fn empty_journal(&mut self) -> io::Result<()> {
         let sql = "PRAGMA wal_checkpoint(TRUNCATE)";
-        let blocked: bool = self.connection.query_row(sql, [], |r| r.get(0)).map_err(error)?;
+        let result = self.connection.query_row(sql, [], |r| r.get(0));
+        let blocked = matches!(result, Ok(true));
+        self.checked(result.map(|_: bool| ()))?;
         if blocked { Err(io::Error::other("the journal of the database is in use")) } else { Ok(()) }
+    }
+
+    /// Goes on with a complete copy in a new file.
+    fn replace(&mut self) -> io::Result<()> {
+        eprintln!("writing to {} has failed; replacing it with a copy", self.path.display());
+        copy_to(&self.connection, &self.path, &beside(&self.path, "new"))?;
+        // From here on only the copy counts. If something fails, the empty
+        // database makes the next access end the process, and the next start
+        // goes on from here.
+        let empty = Connection::open_in_memory().map_err(error)?;
+        drop(std::mem::replace(&mut self.connection, empty));
+        *self = Self::open(&self.path)?;
+        Ok(())
+    }
+}
+
+/// So that the next start knows of it, too. If not even this can be written,
+/// only a restart of the system helps, which reads everything from the disk.
+fn note_failure(path: &Path) {
+    let note = beside(path, "failed");
+    if !note.exists()
+        && let Err(e) = create_new(&note)
+    {
+        eprintln!("the failure can't be noted: {e}");
     }
 }
 
@@ -215,7 +327,6 @@ fn error(e: rusqlite::Error) -> io::Error {
 mod tests {
     use super::*;
     use serde::Deserialize;
-    use std::path::PathBuf;
 
     #[derive(Serialize, Deserialize)]
     struct Old(u8);
@@ -255,6 +366,70 @@ mod tests {
         let path = folder.join("test.db");
         Db::<Old>::open(&path).unwrap().commit(&[Old(7)]).unwrap();
         path
+    }
+
+    #[test]
+    fn a_failure_leads_to_a_new_file() {
+        let path = old("failed");
+        let mut db = Db::<Old>::open(&path).unwrap();
+        db.sync().unwrap();
+        let inode = |path: &Path| std::os::unix::fs::MetadataExt::ino(&fs::metadata(path).unwrap());
+        let first = inode(&path);
+        db.commit(&[Old(8)]).unwrap();
+        db.sync().unwrap();
+        assert_eq!(inode(&path), first, "replaced without need");
+
+        let failure = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_FSYNC);
+        assert!(db.checked(Err(rusqlite::Error::SqliteFailure(failure, None))).is_err());
+        // The next start knows of it as well.
+        drop(db);
+        let mut db = Db::<Old>::open(&path).unwrap();
+        db.commit(&[Old(9)]).unwrap();
+        db.sync().unwrap();
+        assert_ne!(inode(&path), first, "still the same file");
+        assert_eq!(db.load().unwrap(), 9);
+        let second = inode(&path);
+        db.commit(&[Old(10)]).unwrap();
+        db.sync().unwrap();
+        drop(db);
+        assert_eq!(Db::<Old>::open(&path).unwrap().load().unwrap(), 10);
+        assert_eq!(inode(&path), second, "replaced again");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn replacing_can_be_interrupted() {
+        for step in 0..3 {
+            let path = old(&format!("interrupted-{step}"));
+            let mut db = Db::<Old>::open(&path).unwrap();
+            db.commit(&[Old(8)]).unwrap();
+            let new = beside(&path, "new");
+            copy_to(&db.connection, &path, &new).unwrap();
+            // Nothing written after the copy counts, nor does the old journal.
+            db.commit(&[Old(9)]).unwrap();
+            let left = fs::read(journal(&path)).unwrap();
+            drop(db);
+            match step {
+                0 => fs::write(journal(&path), left).unwrap(),
+                1 => {}
+                _ => fs::rename(&new, &path).unwrap(),
+            }
+            assert_eq!(Db::<Old>::open(&path).unwrap().load().unwrap(), 8, "step {step}");
+            assert!(!new.exists());
+            fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_journal_stays_small() {
+        let path = old("journal");
+        let mut db = Db::<Old>::open(&path).unwrap();
+        for n in 0..3000 {
+            db.commit(&[Old(n as u8)]).unwrap();
+        }
+        assert!(fs::metadata(journal(&path)).unwrap().len() < JOURNAL * 11 / 10);
+        drop(db);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     fn files(path: &Path) -> Vec<(String, Vec<u8>)> {

@@ -23,6 +23,12 @@ simulate seeds="100000" real="50":
     SEEDS={{ seeds }} cargo nextest run --profile long -p fileserver-simulator
     SEEDS={{ real }} cargo nextest run --profile long -p fileserver-client behaves
 
+# Before every milestone and after changes to storage: real power cuts and
+# failing disks in a virtual machine. Needs QEMU (package `qemu-system-x86`) or
+# its path in the variable QEMU.
+power seeds="20":
+    SEEDS={{ seeds }} cargo nextest run --profile long --run-ignored only -p fileserver-client --test power --no-capture
+
 # Changes the code in many small ways and shows which changes no test notices.
 # Try those again with more seeds before writing a test for them.
 mutants file seeds="500":

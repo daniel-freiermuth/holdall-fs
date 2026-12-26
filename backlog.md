@@ -16,22 +16,19 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 60.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 64.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
 ## Inbox
+
+Empty.
 
 ## Now
 
 Nothing in progress.
 
 ## Next
-
-### 52. Real power cuts and failing disks
-
-- **Why:** power cuts are only simulated so far. Whether SQLite, our `fsync` calls and the file system really keep what they promise is an assumption. A failed `fsync` is worse: the system reports it only once, and the next one succeeds without writing anything. The server and both databases write such data again, but no test covers that. The client's pending content is not written again yet.
-- **Done when:** client and server survive cuts at random moments on a virtual disk that drops unsynced writes, for example `dm-flakey` or `dm-log-writes`, on Btrfs and ext4. The same with writes that fail, including pending content on the client.
 
 ### 7. Documentation, starting with the simulator
 
@@ -58,6 +55,7 @@ Nothing in progress.
 - **18. Faster copying of many small files.** 10,000 files take about 16 s, a plain disk needs 0.7 s.
 - **19. Instant moving and copying inside the folder.** Moving already is, except between shared folders later. Copies could reuse the content instead of reading and storing it again.
 - **20. Bad connections with real processes:** delay, lost packets, 1 MB/s. So far mostly simulated.
+- **60. Full speed on a gigabit connection:** at least 80 MB/s for large files in both directions, as in the requirements. So far only measured on one machine, without a real network. Many small files are number 18.
 - **21. Config file and proper command line**, e.g. with `clap`.
 - **22. Symbolic links, hard links, extended attributes, permissions.** Decide what to support; at least symbolic links are common.
 
@@ -90,6 +88,9 @@ Nothing in progress.
 - **57. Large uploads block everyone at the end.** The server checks the checksum of the complete file while nobody else is served. For 10 GB from a slow disk, that could be a minute.
 - **58. A full disk on the server** makes it forget which parts of all unfinished uploads it has, so they start again. Nothing is lost.
 - **59. Old answers are never removed.** The server keeps its answer to every change, to recognize repeated ones. Clients could say which they no longer need.
+- **61. Btrfs makes mistakes after a power cut**, both rarely. In about 1 of 300 test runs with many cuts each, it could not be mounted (`failed to recover log trees`, `Object already exists`). In others, it gave the name of one file to another. The client notices wrong names in its cache and fetches those files again. Find out whether these are known bugs, report them with a small example otherwise, and decide which file system to recommend for laptops.
+- **62. Two power cuts in a row**, the second one while client or server still recover from the first. `just power` always lets them finish.
+- **63. Files shared between programs while they are written.** If a program passes its open file to another one, and that one ends first, the half-written state becomes a version on this device. It isn't uploaded before the file is closed, but a crash at that moment would leave it in place of the old one.
 - **35. Mutation testing for `storage`, `server` and `core/src/client.rs`.** Done for the rest of `core`. In `core/src/server.rs` it found 42 changes that no test noticed.
 - **54. Fuzzing guided by coverage** (`cargo-fuzz`) for everything that reads foreign bytes. Our random tests don't know which inputs reach new code.
 - **55. Run the checks automatically** once the project is hosted somewhere, and the long simulation every night.

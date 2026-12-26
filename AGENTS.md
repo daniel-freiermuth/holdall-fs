@@ -7,5 +7,5 @@
 - Never lose saved data: the rules in `design.md`, section 2, come before everything else.
 - Use generated test data only, never real files.
 - **Quality comes before features.** `core`, `storage` and `server` must be flawless; the rules are under "Quality" in `design.md`. The server never trusts a client.
-- Run `just check` before every commit, and `just simulate` after changes to `core`.
+- Run `just check` before every commit, `just simulate` after changes to `core`, and `just power` after changes to anything that writes to a disk.
 - A bug gets a test that fails before the fix. Check that new tests can fail.

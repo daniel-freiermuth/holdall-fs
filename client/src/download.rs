@@ -4,6 +4,7 @@ use crate::cache::LEFT_BY_DOWNLOADS;
 use crate::files::{Shared, State, errno};
 use fileserver_core::parts::{PART, Parts, PartsDisk, count, is_part, save, save_and_free};
 use fileserver_core::protocol::{Content, NodeId, ReadRequest};
+use fileserver_storage::create_new;
 use fuser::Errno;
 use rustix::fs::FallocateFlags;
 use std::collections::BTreeSet;
@@ -38,6 +39,10 @@ pub struct Download {
 struct Progress {
     parts: Parts,
     loading: BTreeSet<u64>,
+    /// Missing parts whose space may be in use after a failed write. ext4 never
+    /// makes such space readable, even if writing it again succeeds.
+    spoiled: BTreeSet<u64>,
+    failed_syncs: u64,
     /// The last part a program has read.
     last: Option<u64>,
     /// Grows while a program reads without skipping.
@@ -75,13 +80,24 @@ impl Progress {
 impl PartsDisk for Download {
     type Error = io::Error;
 
+    /// Only called while `saving` is held.
     fn sync_parts(&self) -> io::Result<()> {
-        self.file.sync_data()
+        let syncing = self.progress().parts.unsynced();
+        let result = self.file.sync_data();
+        let mut progress = self.progress();
+        if result.is_ok() {
+            progress.parts.synced(&syncing);
+        } else {
+            let lost = progress.parts.sync_failed();
+            progress.spoiled.extend(lost);
+            progress.failed_syncs += 1;
+        }
+        result
     }
 
     fn save_known(&self, known: &[u8]) -> io::Result<()> {
         let new = self.known.with_extension("new");
-        let mut file = File::create(&new)?;
+        let mut file = create_new(&new)?;
         file.write_all(known)?;
         file.sync_all()?;
         fs::rename(new, &self.known)?;
@@ -106,8 +122,27 @@ impl Download {
     fn save(&self) -> io::Result<()> {
         let _one = self.saving.lock().expect("never held while failing");
         let known = self.progress().parts.begin_save();
-        let saved = known.map_or(Ok(()), |known| save(self, &known));
-        saved.inspect_err(|_| self.progress().parts.save_failed())
+        let Some(known) = known else { return Ok(()) };
+        let saved = save(self, &known);
+        let mut progress = self.progress();
+        match saved {
+            Ok(()) => progress.parts.saved(known),
+            Err(_) => progress.parts.save_failed(),
+        }
+        saved
+    }
+
+    /// Frees the space of a missing part.
+    fn free_spoiled(&self, part: u64) -> io::Result<()> {
+        let _one = self.saving.lock().expect("never held while failing");
+        let known = self.progress().parts.begin_forget(part);
+        if let Some(known) = known {
+            self.save_known(&known)?;
+            self.progress().parts.saved(known);
+        }
+        // Programs that saw it before may still be reading it.
+        drop(self.reading.write().expect("never held while failing"));
+        self.free(&[part])
     }
 
     /// Frees about this much, first what the program has read already.
@@ -128,13 +163,19 @@ impl Download {
         };
         // Programs that saw these parts before may still be reading them.
         drop(self.reading.write().expect("never held while failing"));
-        let freed = known.map_or(Ok(()), |known| save_and_free(self, &known, &parts));
+        let freed = known.as_ref().map_or(Ok(()), |known| save_and_free(self, known, &parts));
         let mut progress = self.progress();
         parts.iter().for_each(|p| {
             progress.loading.remove(p);
         });
-        if freed.is_err() {
-            progress.parts.save_failed();
+        match (&freed, known) {
+            (Ok(()), Some(known)) => progress.parts.saved(known),
+            (Ok(()), None) => {}
+            (Err(_), _) => {
+                progress.parts.save_failed();
+                // Some may never have been synced, and now never will be.
+                progress.spoiled.extend(&parts);
+            }
         }
         drop(progress);
         self.arrived.notify_all();
@@ -149,8 +190,12 @@ impl State {
             return Ok(download.clone());
         }
         let (file, known, saved) = self.client.disk.store.open_download(content)?;
+        // Writing may have failed shortly before the last end of the client.
+        let resumed = saved.is_some();
         let parts = Parts::new(content.size, saved);
-        let progress = Progress { parts, loading: BTreeSet::new(), last: None, ahead: 0, whole: 0 };
+        let spoiled = (0..parts.count()).filter(|p| resumed && !parts.has(*p)).collect();
+        let progress =
+            Progress { parts, loading: BTreeSet::new(), spoiled, failed_syncs: 0, last: None, ahead: 0, whole: 0 };
         let download = Download {
             content,
             node,
@@ -197,11 +242,23 @@ impl Shared {
                 progress = download.arrived.wait(progress).expect("never held while failing");
                 continue;
             }
+            let (spoiled, before) = (progress.spoiled.contains(&part), progress.failed_syncs);
             drop(progress);
-            let fetched = self.fetch(download, part);
+            let freed = if spoiled { download.free_spoiled(part) } else { Ok(()) };
+            let fetched = freed.and_then(|()| self.fetch(download, part));
             progress = download.progress();
             progress.loading.remove(&part);
+            // A sync that failed meanwhile may have been about this part.
+            if progress.failed_syncs != before {
+                progress.spoiled.insert(part);
+                drop(progress);
+                download.arrived.notify_all();
+                fetched?;
+                progress = download.progress();
+                continue;
+            }
             if fetched.is_ok() {
+                progress.spoiled.remove(&part);
                 progress.parts.add(part);
             }
             let complete = progress.parts.is_complete();
@@ -239,7 +296,11 @@ impl Shared {
 
     /// Moves a complete download to the cache.
     fn finish(&self, download: &Download) -> io::Result<()> {
-        download.file.sync_all()?;
+        let _one = download.saving.lock().expect("never held while failing");
+        download.sync_parts()?;
+        if !download.progress().parts.is_complete() {
+            return Ok(()); // Some parts could not be saved, so they are fetched again.
+        }
         let mut state = self.lock();
         if !state.downloads.get(&download.content).is_some_and(|d| std::ptr::eq(&raw const **d, download)) {
             return Ok(()); // Someone else was faster.
@@ -311,7 +372,15 @@ mod tests {
             file.write_all_at(&vec![7; PART as usize], part * PART).unwrap();
             parts.add(part);
         }
-        let progress = Progress { parts, loading: BTreeSet::new(), last: Some(15), ahead: 0, whole: 0 };
+        let progress = Progress {
+            parts,
+            loading: BTreeSet::new(),
+            spoiled: BTreeSet::new(),
+            failed_syncs: 0,
+            last: Some(15),
+            ahead: 0,
+            whole: 0,
+        };
         Download {
             content: Content { hash: [0; 32], size: COUNT * PART },
             node: NodeId { device: 1, number: 1 },

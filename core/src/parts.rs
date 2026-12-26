@@ -7,6 +7,7 @@
 use crate::protocol::Content;
 use blake3::Hasher;
 use blake3::hazmat::{HasherExt, Mode, merge_subtrees_non_root, merge_subtrees_root};
+use std::collections::BTreeSet;
 
 pub const PART: u64 = 256 * 1024;
 
@@ -117,6 +118,10 @@ pub fn is_part(content: Content, part: u64, bytes: &[u8], proof: &[Hash]) -> boo
     }
 }
 
+fn has(bits: &[u8], part: u64) -> bool {
+    bits.get((part / 8) as usize).is_some_and(|b| b & (1 << (part % 8)) != 0)
+}
+
 /// Which parts of a content have arrived.
 #[derive(Debug, Clone)]
 pub struct Parts {
@@ -124,6 +129,10 @@ pub struct Parts {
     missing: u64,
     bits: Vec<u8>,
     unsaved: bool,
+    /// Added since the last sync.
+    unsynced: BTreeSet<u64>,
+    /// What a crash may bring back. More than one set after a failed save.
+    remembered: Vec<Vec<u8>>,
 }
 
 impl Parts {
@@ -132,7 +141,8 @@ impl Parts {
         let count = count(size);
         let len = count.div_ceil(8) as usize;
         let bits = known.filter(|k| k.len() == len).unwrap_or_else(|| vec![0; len]);
-        let mut parts = Self { count, missing: 0, bits, unsaved: false };
+        let remembered = vec![bits.clone()];
+        let mut parts = Self { count, missing: 0, bits, unsaved: false, unsynced: BTreeSet::new(), remembered };
         parts.missing = (0..count).filter(|p| !parts.has(*p)).count() as u64;
         parts
     }
@@ -142,7 +152,7 @@ impl Parts {
     }
 
     pub fn has(&self, part: u64) -> bool {
-        self.bits.get((part / 8) as usize).is_some_and(|b| b & (1 << (part % 8)) != 0)
+        has(&self.bits, part)
     }
 
     fn flip(&mut self, part: u64) {
@@ -160,6 +170,7 @@ impl Parts {
         if self.has(part) {
             self.flip(part);
             self.missing += 1;
+            self.unsynced.remove(&part);
         }
     }
 
@@ -168,6 +179,7 @@ impl Parts {
         if part < self.count && !self.has(part) {
             self.flip(part);
             self.missing -= 1;
+            self.unsynced.insert(part);
         }
     }
 
@@ -177,11 +189,54 @@ impl Parts {
 
     /// What to pass to [`save`], if there is anything new.
     pub fn begin_save(&mut self) -> Option<Vec<u8>> {
-        std::mem::take(&mut self.unsaved).then(|| self.bits.clone())
+        std::mem::take(&mut self.unsaved).then(|| {
+            self.remembered.push(self.bits.clone());
+            self.bits.clone()
+        })
+    }
+
+    /// Nothing older can come back any more.
+    pub fn saved(&mut self, known: Vec<u8>) {
+        self.remembered = vec![known];
+    }
+
+    /// What to save before the space of a missing part may be freed, if a crash
+    /// could bring back that it is there. Doesn't need a sync before.
+    pub fn begin_forget(&mut self, part: u64) -> Option<Vec<u8>> {
+        if !self.remembered.iter().any(|bits| has(bits, part)) {
+            return None;
+        }
+        let mut synced = self.bits.clone();
+        for part in &self.unsynced {
+            let bits = synced.get_mut((part / 8) as usize).expect("only parts that exist are added");
+            *bits &= !(1 << (part % 8));
+        }
+        self.remembered.push(synced.clone());
+        Some(synced)
     }
 
     pub fn save_failed(&mut self) {
         self.unsaved = true;
+    }
+
+    /// What the next sync covers.
+    pub fn unsynced(&self) -> Vec<u64> {
+        self.unsynced.iter().copied().collect()
+    }
+
+    pub fn synced(&mut self, parts: &[u64]) {
+        parts.iter().for_each(|p| {
+            self.unsynced.remove(p);
+        });
+    }
+
+    /// A failed write is reported only once and for the whole file. Since nobody
+    /// knows which part it was, all that weren't synced count as missing.
+    /// Returns them; their space must be freed before they are written again.
+    pub fn sync_failed(&mut self) -> Vec<u64> {
+        let lost = self.unsynced();
+        lost.iter().for_each(|part| self.remove(*part));
+        lost
     }
 }
 

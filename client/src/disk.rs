@@ -2,7 +2,7 @@ use crate::cache::{Cache, Item, Place};
 use fileserver_core::client::{ClientState, ClientWrite};
 use fileserver_core::disk::{ClientDisk, Database, Result, Stopped};
 use fileserver_core::protocol::{Content, Id};
-use fileserver_storage::{Contents, Db, parse_name};
+use fileserver_storage::{Contents, Db, has_one_name, parse_name};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -28,11 +28,28 @@ impl Store {
         self.partial.join(path.file_name().expect("contents have names"))
     }
 
+    /// `None` if it isn't here, or if the file can't be the right one.
+    fn open_whole(&self, content: Content) -> Option<File> {
+        let path = self.whole.path(content);
+        let file = File::open(&path).ok()?;
+        let right = file.metadata().is_ok_and(|m| m.len() == content.size) && has_one_name(&file).is_ok_and(|one| one);
+        if !right {
+            eprintln!("{} is not the right file; it will be fetched again", path.display());
+            let _ = fs::remove_file(path);
+            return None;
+        }
+        touch(&file);
+        Some(file)
+    }
+
     /// The file that collects the parts, where to remember which are there,
     /// and which were there last time.
     pub fn open_download(&self, content: Content) -> io::Result<(File, PathBuf, Option<Vec<u8>>)> {
         let path = self.partial_path(content);
         let known = path.with_added_extension("known");
+        if File::open(&path).and_then(|f| has_one_name(&f)).is_ok_and(|one| !one) {
+            fs::remove_file(&path)?; // Writing to it would damage another file.
+        }
         let file = File::options().read(true).write(true).create(true).truncate(false).open(&path)?;
         touch(&file);
         if content.size > 0 && file.metadata()?.len() == content.size {
@@ -143,6 +160,11 @@ impl Disk {
             failure: None,
         };
         disk.recover()?;
+        for content in disk.pending.list()? {
+            if !disk.pending.separate(content)? {
+                disk.set_aside(&disk.pending.path(content))?;
+            }
+        }
         Ok(disk)
     }
 
@@ -154,6 +176,21 @@ impl Disk {
                 fs::remove_file(file.path())?;
             } else {
                 self.set_aside(&file.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Pending content that no record uses, because the power went off while it
+    /// was saved. It may be damaged, so it must not stand in for a file with the
+    /// same content.
+    pub fn set_unused_aside(&mut self, contents: Vec<Content>) -> io::Result<()> {
+        for content in contents {
+            let path = self.pending.path(content);
+            if fs::metadata(&path)?.len() == 0 {
+                fs::remove_file(path)?;
+            } else {
+                self.set_aside(&path)?;
             }
         }
         Ok(())
@@ -193,31 +230,26 @@ impl Disk {
     }
 
     pub fn open_content(&self, content: Content) -> Option<File> {
-        File::open(self.pending.path(content)).ok().or_else(|| {
-            let file = File::open(self.store.whole.path(content)).ok()?;
-            touch(&file);
-            Some(file)
-        })
+        File::open(self.pending.path(content)).ok().or_else(|| self.store.open_whole(content))
     }
 
     pub fn pending(&self) -> Arc<Contents> {
         self.pending.clone()
     }
 
-    pub fn pending_path(&self, content: Content) -> PathBuf {
-        self.pending.path(content)
-    }
-
     fn move_to_cache(&self, content: Content) -> io::Result<()> {
         let path = self.pending.path(content);
-        match File::open(&path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            file => {
-                // Without this a power cut could leave a damaged cached file.
-                file?.sync_all()?;
+        // Without this a power cut could leave a damaged cached file.
+        match self.pending.sync_bytes(content) {
+            Ok(()) => {
                 self.store.whole.adopt(&path, content)?;
                 self.cache.added(content.size);
                 Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => {
+                eprintln!("can't keep an uploaded file: {e}");
+                fs::remove_file(&path)
             }
         }
     }
@@ -238,7 +270,13 @@ impl Database for Disk {
     type Lists = Db<ClientWrite>;
 
     fn load(&mut self) -> Result<ClientState> {
-        self.db.load().map_err(|e| self.stop(e))
+        let state = self.db.load().map_err(|e| self.stop(e))?;
+        // Syncing anything else may have failed before, which the system reports
+        // only once, perhaps to a process that has ended.
+        let synced = state.synced_contents();
+        let found = self.pending.list().map_err(|e| self.stop(e))?;
+        found.into_iter().filter(|c| !synced.contains(c)).for_each(|c| self.pending.distrust(c));
+        Ok(state)
     }
 
     fn commit(&mut self, writes: &[ClientWrite]) -> Result<()> {

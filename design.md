@@ -121,7 +121,7 @@ stateDiagram-v2
 ### 3.3 Saving
 
 1. Opening a file for writing creates a separate working copy. The cached original stays unchanged.
-2. The program reads and writes the working copy.
+2. The program reads and writes the working copy. Only a program that writes can finish a new version by closing it, never one that only reads the file at that moment, such as a search indexer.
 3. On close, the client records the change and returns immediately, without waiting for the network.
 4. The content is safely on disk **before** its record counts as pending and before anything is sent. Until then the previous content is kept, and a restart checks the checksum and returns to it if the newer content is damaged.
 
@@ -133,6 +133,15 @@ stateDiagram-v2
 | Only closes the file | On disk within about one second, similar to a normal local disk |
 
 "Durable" here means on the client. The status still shows the file as pending until the server confirms it.
+
+**When the disk refuses a write**, nothing can be taken for granted any more. Linux reports the failure only once; the next `fsync` succeeds without writing anything. On ext4, even writing the same data to the same place again doesn't help: after a power cut the file contains zeros. Therefore:
+
+- **What could not be synced is written again to a new file**, never to the same place. This applies to content and to both databases. Downloaded parts are freed and fetched again.
+- **SQLite doesn't empty its journal on its own.** It ignores errors when it does, so we do it ourselves.
+- **After a start, only what the database calls synced is trusted.** Another process may have seen the failure before.
+- **Damaged content never becomes a new version.** Before a program's changes are added to a file whose last version isn't synced yet, that version is checked. A file that was written over a longer time is synced before its checksum is calculated.
+
+**Not even names are certain.** After a power cut, Btrfs sometimes gives the name of one file to another. Our files never have two names, so the client recognizes this and fetches the file again. It also never writes into a file that is already there, which could be a different one.
 
 **Many programs save through a temporary file** and then rename it over the original. The client recognizes this as a new version of the original, so its history and conflict checks keep working.
 
@@ -209,7 +218,7 @@ The client checks its records when it starts:
 
 - **Pending changes** continue uploading automatically.
 - **Files that were open during the crash** may be incomplete. If an older version exists, it stays unchanged and the recovered content is saved beside it as `(recovered)`. New files keep their name.
-- **Content without a record** is kept and shown under "Needs attention".
+- **Content without a record** is moved to `recovered/` and shown in the status. It may be damaged, so it must not stand in for an intact file with the same content.
 - **If the database is damaged**, the client doesn't upload or delete anything automatically. It keeps the pending area and reports the problem.
 
 ### 3.9 If the server was restored from a backup
@@ -421,7 +430,7 @@ Tests are written together with the code. They use generated data only.
 
 1. **Random operations:** many random operations run on our folder and a normal local folder. Both must end up identical.
 2. **Interruptions at every step:** client and server are stopped at each step of saving and uploading, then restarted.
-3. **Simulated power cuts:** only data confirmed as durable may be assumed to exist.
+3. **Power cuts and failing disks:** simulated ones in every test run, and real ones in a virtual machine. There, client and server work on real file systems (ext4 and Btrfs) whose disk loses any selection of unflushed blocks or refuses writes. Only data confirmed as durable may be assumed to exist, and no cached file may be damaged.
 4. **Bad connections:** 3–50 ms latency, 1 MB/s, lost packets, dropped connections, lost confirmations.
 5. **Several clients:** simultaneous edits, moves and deletes. Every version ever saved must still exist somewhere.
 6. **Cleaning up:** runs constantly during the other tests. No content still in use may ever disappear.
@@ -467,6 +476,7 @@ Still missing for this: permissions per user or device, storage limits and resto
 |---|---|
 | Before every commit | `just check`: format, strict lints, dependencies, all tests. About 2 minutes |
 | After changes to `core`, before every milestone | `just simulate`: many more random sequences |
+| After changes to anything that writes to a disk, before every milestone | `just power`: power cuts and failing disks in a virtual machine. Needs QEMU |
 | After changes to level 1 | `just mutants <file>` |
 | Now and then | `just coverage`: lines no test reaches |
 
@@ -560,6 +570,7 @@ Only after milestone 5 may the system hold the main copy of real data. The separ
 - **`fuser` changes quickly**, and a bug there could affect everything above it.
 - **A lost laptop loses its pending changes.** Software cannot prevent this.
 - **Some small edits still send a lot of data.** If data is inserted near the beginning of a large file, almost everything is uploaded again.
+- **The file system can fail, too.** In our tests, Btrfs rarely could not be mounted after a power cut (`failed to recover log trees`), without any fault of ours. `btrfs rescue zero-log` is meant for this, but gives up the last seconds before the cut.
 - **The database is essential.** Without it, names and versions are lost. Snapshots, the backup and the readable folder tree reduce this risk.
 - **Existing programs may behave unexpectedly**, especially databases and virtual machines. They should not run directly from this folder.
 

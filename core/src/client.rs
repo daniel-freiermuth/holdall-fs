@@ -157,6 +157,18 @@ pub enum ClientWrite {
 }
 
 impl ClientState {
+    /// Pending content that must be on the disk. Anything else that is found
+    /// there may be damaged, even if a record still mentions it.
+    pub fn synced_contents(&self) -> BTreeSet<Content> {
+        let mut synced = BTreeSet::new();
+        for record in self.records.values() {
+            synced.extend(record.content.filter(|_| record.own_content() && !record.unsynced));
+            // Nothing is sent before it is synced.
+            synced.extend(record.inflight.as_ref().and_then(|c| c.action.content()));
+        }
+        synced
+    }
+
     pub fn apply(&mut self, write: &ClientWrite) {
         match write {
             ClientWrite::Counters { next_node, next_change } => {

@@ -18,8 +18,11 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// The system may write a file to the disk on its own after some time. If that
+/// fails, reading the file may return zeros without an error.
+const MAY_BE_WRITTEN: Duration = Duration::from_secs(1);
 /// Inode numbers from here on don't follow from a node ID.
 const FREE_INODES: u64 = 1 << 63;
 
@@ -30,6 +33,16 @@ pub struct OpenFile {
     pub download: Option<Arc<Download>>,
     /// Path of the working copy, until it is saved.
     copy: Option<PathBuf>,
+    /// When the working copy was made.
+    since: Instant,
+    /// The disk has lost some of what was written. This must never be saved.
+    damaged: bool,
+    /// The disk had this very file safely when it was opened. Later, the content
+    /// may have been written again to another file, because this one failed.
+    proven: bool,
+    /// Saving this content has failed. Whatever the file contains later must
+    /// still be this, or the disk has lost it.
+    failed: Option<Content>,
     handle: Handle,
     content: Option<Content>,
     dirty: bool,
@@ -61,8 +74,6 @@ pub struct State {
     not_loaded: Option<Unknown>,
     /// Why there is no connection.
     pub problem: Option<String>,
-    /// Pending content without a record, found at the start.
-    pub lost: Vec<PathBuf>,
     pub published: String,
     pub downloads: HashMap<Content, Arc<Download>>,
     files: HashMap<u64, OpenFile>,
@@ -109,7 +120,8 @@ impl State {
     /// After a failure, only what is on the disk counts.
     pub fn repair(&mut self) -> Result<(), Errno> {
         if self.broken {
-            self.client.restart().map_err(|_| Errno::EIO)?;
+            let unused = self.client.restart().map_err(|_| Errno::EIO)?;
+            self.client.disk.set_unused_aside(unused).map_err(errno)?;
             self.broken = false;
         }
         Ok(())
@@ -197,6 +209,11 @@ impl State {
     fn detach(&mut self, inode: Option<u64>) {
         if let Some(f) = inode.and_then(|i| self.files.get_mut(&i)) {
             f.detached = true;
+            // Who has it open can go on without the name. Otherwise a crash
+            // would bring back what was deleted on purpose.
+            if let Some(copy) = &f.copy {
+                let _ = fs::remove_file(copy);
+            }
         }
     }
 
@@ -224,6 +241,7 @@ impl State {
             let view = self.view(inode)?;
             let content = view.content.ok_or(Errno::EISDIR)?;
             let handle = self.client.open(view.id).map_err(|e| self.failed(e))?;
+            let proven = !self.client.state().records.get(&view.id).is_some_and(|r| r.unsynced);
             let (copy, file, download) = if empty {
                 let (path, file) = self.client.disk.working_copy(&view.name).map_err(errno)?;
                 (Some(path), Arc::new(file), None)
@@ -241,6 +259,10 @@ impl State {
                 file,
                 download,
                 copy,
+                since: Instant::now(),
+                damaged: false,
+                proven,
+                failed: None,
                 handle,
                 content: Some(content),
                 dirty: empty,
@@ -271,21 +293,45 @@ impl State {
         }
     }
 
+    /// Before a file is used whose saving has failed.
+    fn check_failed(&mut self, inode: u64) -> Result<(), Errno> {
+        let f = self.files.get_mut(&inode).ok_or(Errno::EBADF)?;
+        if let Some(content) = f.failed {
+            f.damaged |= hash_file(&f.file).map_or(true, |found| found != content);
+        }
+        if f.damaged { Err(Errno::EIO) } else { Ok(()) }
+    }
+
     fn own_copy(&mut self, inode: u64, keep: bool) -> Result<&mut OpenFile, Errno> {
+        if keep {
+            self.check_failed(inode)?;
+        }
         let f = self.files.get_mut(&inode).ok_or(Errno::EBADF)?;
         if f.copy.is_none() {
-            let name = self.client.get(self.client.resolve(f.node)).map_or(String::new(), |v| v.name);
+            let node = self.client.resolve(f.node);
+            let view = self.client.get(node);
+            let trusted = f.failed.is_none() && !f.dirty && f.proven;
+            let expected = f.failed.or(f.content);
+            let name = view.map_or(String::new(), |v| v.name);
             let (path, file) = self.client.disk.working_copy(&name).map_err(errno)?;
             if keep {
                 assert!(f.download.is_none(), "files are complete before anyone writes");
                 // Uses an instant copy if the file system supports it.
                 let copied = (&*f.file).rewind().and_then(|()| io::copy(&mut &*f.file, &mut &file));
-                if let Err(e) = copied {
+                let checked = copied.and_then(|_| match expected {
+                    Some(content) if !trusted && hash_file(&file)? != content => {
+                        Err(io::Error::from_raw_os_error(libc::EIO))
+                    }
+                    _ => Ok(()),
+                });
+                if let Err(e) = checked {
                     let _ = fs::remove_file(&path);
                     return Err(errno(e));
                 }
             }
             f.copy = Some(path);
+            f.since = Instant::now();
+            f.damaged = false;
             f.file = Arc::new(file);
             f.download = None;
         }
@@ -295,6 +341,7 @@ impl State {
     pub fn write(&mut self, fh: u64, offset: u64, data: &[u8]) -> Result<(), Errno> {
         let inode = self.uses.get(&fh).ok_or(Errno::EBADF)?.inode;
         let f = self.own_copy(inode, true)?;
+        f.failed = None;
         f.dirty = true;
         f.writes += 1;
         f.written = now();
@@ -304,6 +351,7 @@ impl State {
 
     pub fn truncate(&mut self, inode: u64, size: u64) -> Result<(), Errno> {
         let f = self.own_copy(inode, size > 0)?;
+        f.failed = None;
         f.dirty = true;
         f.writes += 1;
         f.written = now();
@@ -334,9 +382,11 @@ impl State {
                 return Err(Errno::EIO);
             }
             Err(e) => {
+                let f = self.files.get_mut(&inode).expect("still open");
+                f.failed = Some(content);
                 // The next attempt makes a new copy if this one was moved.
                 if !path.exists() {
-                    self.files.get_mut(&inode).expect("still open").copy = None;
+                    f.copy = None;
                 }
                 return Err(self.failed(e));
             }
@@ -348,6 +398,8 @@ impl State {
         f.handle = handle;
         f.content = Some(content);
         f.copy = None;
+        f.proven = false;
+        f.failed = None;
         f.dirty = false;
         Ok(())
     }
@@ -425,12 +477,12 @@ impl Shared {
     pub fn open(folder: &Path, remote: Remote, policy: Policy) -> io::Result<Self> {
         let cache = Arc::new(Cache::new(policy));
         let started = Client::start(Disk::open(folder, cache.clone())?, remote.device(), Limits::default());
-        let (mut client, lost) = started.map_err(|_| io::Error::other("the local database can't be read"))?;
+        let (mut client, unused) = started.map_err(|_| io::Error::other("the local database can't be read"))?;
+        client.disk.set_unused_aside(unused)?;
         let store = client.disk.store.clone();
         let state = State {
             installation: client.disk.identity()?,
             server: client.disk.db().setting("server")?.and_then(|id| id.try_into().ok()),
-            lost: lost.into_iter().map(|c| client.disk.pending_path(c)).collect(),
             client,
             folder: folder.to_owned(),
             broken: false,
@@ -506,6 +558,7 @@ impl Shared {
             (state.client.disk.pending(), state.client.unsynced_contents())
         };
         // Only a head start: whatever is missing or fails here comes again below.
+        // `Contents` remembers a failure, which the system reports only once.
         let _ = pending.sync(&contents);
         self.lock().flush()
     }
@@ -553,6 +606,13 @@ impl Shared {
         }
     }
 
+    /// A program closes the file or wants it to be durable. Someone who only
+    /// reads must not finish what others are still writing.
+    pub fn save_written(&self, fh: u64) -> Result<(), Errno> {
+        let Use { inode, writes } = *self.lock().uses.get(&fh).ok_or(Errno::EBADF)?;
+        if writes { self.save(inode) } else { Ok(()) }
+    }
+
     /// Makes what was written so far the new content of the file.
     pub fn save(&self, inode: u64) -> Result<(), Errno> {
         for attempt in 0.. {
@@ -560,13 +620,27 @@ impl Shared {
             let Some(f) = state.files.get(&inode).filter(|f| f.dirty && !f.detached) else {
                 return Ok(());
             };
-            let (file, writes) = (f.file.clone(), f.writes);
+            if f.damaged {
+                return Err(Errno::EIO);
+            }
+            let (file, writes, since) = (f.file.clone(), f.writes, f.since);
+            state.check_failed(inode)?;
             if attempt == 2 {
                 // Someone keeps writing. Hold them up this time.
                 let content = hash_file(&file).map_err(errno)?;
                 return state.store(inode, content);
             }
             drop(state);
+            if since.elapsed() > MAY_BE_WRITTEN
+                && let Err(e) = file.sync_all()
+            {
+                eprintln!("an open file can't be written: {e}");
+                let mut state = self.lock();
+                if let Some(f) = state.files.get_mut(&inode).filter(|f| Arc::ptr_eq(&f.file, &file)) {
+                    f.damaged = true;
+                }
+                return Err(errno(e));
+            }
             let content = hash_file(&file).map_err(errno)?;
             let mut state = self.lock();
             match state.files.get(&inode) {
@@ -578,8 +652,14 @@ impl Shared {
     }
 
     pub fn release(&self, fh: u64) -> Result<(), Errno> {
-        let inode = self.lock().inode_of(fh)?;
-        let saved = self.save(inode);
+        let (inode, last_writer) = {
+            let state = self.lock();
+            let Use { inode, writes } = *state.uses.get(&fh).ok_or(Errno::EBADF)?;
+            (inode, writes && state.files.get(&inode).is_some_and(|f| f.writers == 1))
+        };
+        // This comes some time after closing. By now, someone else may have
+        // begun to write; then the file is theirs to finish.
+        let saved = if last_writer { self.save(inode) } else { Ok(()) };
         let mut state = self.lock();
         let used = state.uses.remove(&fh).ok_or(Errno::EBADF)?;
         let f = state.files.get_mut(&inode).ok_or(Errno::EBADF)?;

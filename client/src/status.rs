@@ -4,8 +4,10 @@ use crate::disk::Disk;
 use crate::files::State;
 use fileserver_core::client::{Client, Record};
 use fileserver_core::protocol::{Halt, NodeId, ROOT, Refusal};
+use fileserver_storage::create_new;
 use std::fmt::Write;
 use std::fs;
+use std::io::Write as _;
 use std::path::PathBuf;
 
 const LISTED: usize = 50;
@@ -53,7 +55,7 @@ pub(crate) fn text(state: &State) -> String {
         client.state().records.values().partition(|r| r.attention.is_some());
     let recovered = state.client.disk.recovered().unwrap_or_default();
     let writing = state.being_written();
-    let unclear = attention.len() + recovered.len() + state.lost.len();
+    let unclear = attention.len() + recovered.len();
 
     let mut out = String::new();
     let _ = match &state.problem {
@@ -82,7 +84,6 @@ pub(crate) fn text(state: &State) -> String {
     section("open, not uploaded", writing.len(), &mut writing.iter().map(|id| path(client, *id)));
     section("need attention", attention.len(), &mut attention.iter().map(|r| describe(client, r)));
     section("recovered after a crash", recovered.len(), &mut recovered.iter().map(file));
-    section("without a name", state.lost.len(), &mut state.lost.iter().map(file));
     out
 }
 
@@ -91,7 +92,11 @@ pub(crate) fn publish(state: &mut State) {
     let text = text(state);
     if text != state.published {
         let new = state.folder.join("status.new");
-        if fs::write(&new, &text).and_then(|()| fs::rename(&new, state.folder.join("status"))).is_ok() {
+        let write = || {
+            create_new(&new)?.write_all(text.as_bytes())?;
+            fs::rename(&new, state.folder.join("status"))
+        };
+        if write().is_ok() {
             state.published = text;
         }
     }
