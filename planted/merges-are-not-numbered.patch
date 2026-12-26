@@ -1,0 +1,15 @@
+Test: simulator --test server only_the_same
+
+A restored server has forgotten a merge, and nobody notices.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -556,8 +556,6 @@
+             && existing.content == content
+         {
+             self.merged.insert(id, existing.id);
+-            // Only then, clients notice if a restored server has forgotten it.
+-            self.next_seq();
+             return Outcome::Merged(existing);
+         }
+         let name = self.free_name(parent, &name, id);

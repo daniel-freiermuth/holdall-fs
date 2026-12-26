@@ -253,7 +253,9 @@ fn only_the_same_things_are_merged() {
     let folder = world.folder(1, ROOT, "x");
     let create =
         |kind, content| Action::Create { parent: ROOT, name: "x".into(), kind, content, attributes: ATTRIBUTES };
+    let before = world.server.state().seq;
     assert_eq!(world.change(id(2), create(Kind::Folder, None)), Outcome::Merged(folder));
+    assert!(world.server.state().seq > before, "a restore that forgets this couldn't be noticed");
     // The merged ID stays used.
     assert_eq!(world.change(id(2), create(Kind::Folder, None)), Outcome::Refused(Refusal::UnknownNode));
     let content = world.upload("x");

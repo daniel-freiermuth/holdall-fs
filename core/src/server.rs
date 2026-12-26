@@ -555,6 +555,8 @@ impl<'a, L: ServerLists> Tx<'a, L> {
             && existing.content == content
         {
             self.merged.insert(id, existing.id);
+            // Only then, clients notice if a restored server has forgotten it.
+            self.next_seq();
             return Outcome::Merged(existing);
         }
         let name = self.free_name(parent, &name, id);
