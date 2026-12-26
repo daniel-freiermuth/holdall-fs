@@ -1,0 +1,14 @@
+Test: simulator
+
+The server learns of content that a power cut could still damage here.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -1022,7 +1022,6 @@
+         for r in self.state.records.values().filter(|r| r.attention.is_none()) {
+             let action = match &r.inflight {
+                 Some(change) => change.action.clone(),
+-                None if r.unsynced => continue,
+                 None => match Self::next_action(r) {
+                     Some(action) if action.content().is_none() || !self.held.contains(&r.id) => action,
+                     _ => continue,

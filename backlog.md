@@ -34,6 +34,9 @@ Nothing in progress.
 
 - **Why:** planted bugs show that the tests still notice what they were written for. So far they were applied by hand and thrown away, as were the scripts that compared HTTP versions and timed listing and small files on the desktop.
 - **Done when:** each important planted bug is a small patch in the repository that names the test which must fail. `just planted` applies them one by one to a copy, and reports bugs nobody notices and patches that no longer fit. The desktop timings and the comparison of HTTP versions can be repeated with one command each.
+- **Why:** planted bugs show that the tests still notice what they were written for. The first time `just planted` ran, 4 of 11 bugs went unnoticed.
+- **Known so far:** `just planted` works. `planted/recovered.json` has 94 older bugs from the session history; 70 fit the code of 2026-12-26 without changes.
+- **Done when:** each important one is a patch with a name and a reason, the others are deleted together with `recovered.json`, and all are noticed. The comparison of HTTP versions can be repeated with one command.
 
 ### 9. Notice a new network at once
 

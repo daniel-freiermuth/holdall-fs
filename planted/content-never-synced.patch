@@ -1,0 +1,15 @@
+Test: simulator
+
+The database points to content that isn't on the disk. This is the example in design.md.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -916,7 +916,7 @@
+             return Ok(());
+         }
+         let unsynced = self.unsynced();
+-        self.disk.sync_contents(&unsynced)?;
++        let _ = &unsynced;
+         self.contents_synced(&unsynced)?;
+         self.sync_db()
+     }

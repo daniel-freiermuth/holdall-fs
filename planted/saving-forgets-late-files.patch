@@ -1,0 +1,15 @@
+Test: simulator
+
+A file saved while the disk was busy counts as durable, and is never uploaded.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -426,7 +426,7 @@
+     /// Everything done so far survives a power cut.
+     pub fn is_durable(&self) -> bool {
+         // A synced record may still point to content that isn't.
+-        self.synced >= self.needed && !self.state.records.values().any(|r| r.unsynced)
++        self.synced >= self.needed
+     }
+ 
+     fn commit(&mut self, writes: Vec<ClientWrite>) -> Result<()> {

@@ -1,0 +1,15 @@
+Test: storage
+
+The system reports a failed write only once. The next attempt seems to work.
+
+--- a/storage/src/database.rs
++++ b/storage/src/database.rs
+@@ -87,7 +87,7 @@
+         if *failed {
+             return Err(io::Error::other("the journal of the database couldn't be written before"));
+         }
+-        self.file.sync_data().inspect_err(|_| *failed = true)
++        self.file.sync_data()
+     }
+ 
+     fn has_failed(&self) -> bool {

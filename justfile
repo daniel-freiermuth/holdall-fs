@@ -34,6 +34,11 @@ power seeds="20":
 proxy:
     cargo nextest run --run-ignored only -p fileserver-client -E 'test(proxy)'
 
+# Puts in known bugs one by one and checks that the tests notice them. Names
+# select some, e.g. `just planted saving`. Those for `power` need QEMU.
+planted *names:
+    python3 planted/run.py {{ names }}
+
 # Changes the code in many small ways and shows which changes no test notices.
 # Try those again with more seeds before writing a test for them.
 mutants file seeds="500":

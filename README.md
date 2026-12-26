@@ -90,6 +90,7 @@ cargo install --locked cargo-nextest cargo-deny cargo-mutants cargo-llvm-cov
 | `just simulate` | Many random sequences with crashes and lost messages, after changes to `core` |
 | `just proxy` | The client with a real Caddy, wrong certificates and broken connections, after changes to the connection. Needs Caddy |
 | `just power` | Real power cuts and failing disks in a virtual machine, after changes to anything that writes to a disk. Needs KVM and QEMU (`qemu-system-x86`) |
+| `just planted` | Puts in known bugs one by one and checks that the tests notice them. Some need QEMU |
 | `just mutants <file>` | Changes the code in small ways and shows what no test notices |
 | `just coverage` | Shows how much of the code the tests reach |
 

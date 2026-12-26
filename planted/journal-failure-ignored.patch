@@ -1,0 +1,15 @@
+Test: storage
+
+The database goes on with a file that couldn't be written.
+
+--- a/storage/src/database.rs
++++ b/storage/src/database.rs
+@@ -324,7 +324,7 @@
+     /// Everything committed before `journal` was called is durable if this
+     /// succeeds.
+     pub fn finish_sync(&mut self, journal: Option<&Arc<Journal>>) -> io::Result<()> {
+-        let same = |now: Arc<Journal>| journal.is_some_and(|j| Arc::ptr_eq(&now, j) && !j.has_failed());
++        let same = |now: Arc<Journal>| journal.is_some_and(|j| Arc::ptr_eq(&now, j));
+         if self.journal().is_some_and(same) { Ok(()) } else { self.sync() }
+     }
+ 

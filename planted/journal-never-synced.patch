@@ -1,0 +1,15 @@
+Test: power
+
+The client takes the database for durable without syncing it.
+
+--- a/client/src/files.rs
++++ b/client/src/files.rs
+@@ -667,7 +667,7 @@
+         };
+         if let Some(journal) = &journal {
+             // `finish_sync` notices a failure and tries another way.
+-            let _ = journal.sync();
++            let _ = journal;
+         }
+         let mut state = self.lock();
+         let finished = state.client.disk.finish_sync(journal.as_ref());

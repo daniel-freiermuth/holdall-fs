@@ -1,0 +1,15 @@
+Test: simulator
+
+Old content is deleted before the change that replaced it is durable.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -935,7 +935,7 @@
+     /// deleted that is no longer needed.
+     pub fn db_synced(&mut self, commits: u64) -> Result<()> {
+         self.synced = self.synced.max(commits);
+-        let trash: Vec<Content> = self.trashed.iter().filter(|(_, at)| **at <= self.synced).map(|(c, _)| *c).collect();
++        let trash: Vec<Content> = self.trashed.iter().map(|(c, _)| *c).collect();
+         if trash.is_empty() {
+             return Ok(());
+         }

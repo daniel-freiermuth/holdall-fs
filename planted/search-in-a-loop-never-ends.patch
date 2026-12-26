@@ -1,0 +1,17 @@
+Test: simulator
+
+Deleted folders that contain each other are searched forever.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -537,9 +537,7 @@
+             if id == folder {
+                 return true;
+             }
+-            if !passed.insert(id) {
+-                continue;
+-            }
++            passed.insert(id);
+             let synced = self.synced(id);
+             next.extend(synced.as_ref().filter(|n| n.deleted && n.kind == Kind::Folder).map(|n| n.parent));
+             if self.state.records.contains_key(&id) {
