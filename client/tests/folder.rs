@@ -759,9 +759,10 @@ fn leftovers_do_not_hide_intact_files() {
     fs::write(one.join("a"), "the same").unwrap();
     fs::write(one.join("b"), "").unwrap();
     world.wait_until_safe("one");
-    world.kill("one");
     let name = format!("{}.8", blake3_name(b"the same"));
     let pending = world.data("one").join("pending").join(&name[..2]).join(&name);
+    wait("the move to the cache", || !pending.exists());
+    world.kill("one");
     fs::write(&pending, "the").unwrap();
 
     let one = world.start("one");
