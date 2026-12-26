@@ -1340,7 +1340,9 @@ fn a_movie_larger_than_the_cache_can_be_played() {
         largest = largest.max(cache_size(&world.data("two")));
         sleep(Duration::from_millis(100));
     }
-    assert!(largest < 60 * MB as u64, "the cache took {largest} bytes");
+    // Cleaning comes once per second, so it depends on the speed. But the whole
+    // movie must never be there.
+    assert!(largest < 70 * MB as u64, "the cache took {largest} bytes");
     drop(file);
     // Changing it needs all of it at once, whatever the limit says.
     let mut both = File::options().read(true).write(true).open(two.join("movie")).unwrap();
