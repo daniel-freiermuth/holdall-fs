@@ -263,7 +263,8 @@ It is available as a command, later also as a desktop icon, with details for eac
 - **A movie larger than the cache** can be played: parts that were already watched are dropped while it plays. The client first notes durably that a part is gone and only then frees its space, so it can never show zeros as content.
 - **Exceptions:** files that are open completely, or open for writing, stay until they are closed, even above the limit.
 - **Disk full:** the cache is emptied first. If that isn't enough, saving fails with the normal "disk full" error. Programs can't use the last 8 MB: the database needs them to confirm uploads, which is what frees space again.
-- **Thumbnails:** the server creates them and the client provides them to the file browser. Search tools are asked to skip the folder.
+- **Thumbnails:** the server creates them and the client provides them to the file browser. Otherwise GNOME Files downloads every picture of a folder completely, just to show it: 100 MB for 60 photos. Its setting "only local files" doesn't help, because it takes our folder for local.
+- **Search tools:** the one of GNOME (LocalSearch) doesn't look into the folder, even after a restart. Others are asked to skip it.
 
 ### Millions of files
 

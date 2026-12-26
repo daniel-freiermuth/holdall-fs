@@ -1,0 +1,13 @@
+[Unit]
+Description=Folder of the file server, test version
+After=fileserver-test-server.service
+# Keep trying: pending changes can only be uploaded while this runs.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/.local/share/fileserver-test/bin/fileserver-client --data %h/.local/share/fileserver-test/laptop mount --server http://127.0.0.1:7071 --token-file %h/.local/share/fileserver-test/token --cache-size 300M --keep-free 1G %h/Fileserver-Test
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

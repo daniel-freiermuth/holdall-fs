@@ -52,7 +52,17 @@ The status says whether everything is safely on the server. If so, its exit code
 - **The folder given with `--data` is not a cache.** The client keeps pending changes there, so don't delete it before the status says that everything is safe.
 - **The cache** holds up to 100 GB and leaves 5 GB of the disk free. Change that with `--cache-size` and `--keep-free`.
 
-So far, the client was tested in an isolated environment, not as a normal mount on a desktop (number 10 in `backlog.md`).
+### On a desktop, starting with the session
+
+After building:
+
+```sh
+desktop/trial.sh install   # shows the folder ~/Fileserver-Test
+desktop/trial.sh status
+desktop/trial.sh remove    # deletes it with everything in it
+```
+
+Server and client then run as systemd user services on this machine. Their messages are in `journalctl --user -u 'fileserver-test-*'`.
 
 ## Test
 
@@ -87,6 +97,7 @@ cargo test --release -p fileserver-client --test folder millions -- --ignored --
 | `server` | The server |
 | `client` | The Linux folder, downloads and uploads |
 | `simulator` | Runs `core` with a simulated disk, network and users |
+| `desktop` | Installs client and server on a desktop to try them out |
 
 | Document | Answers |
 |---|---|

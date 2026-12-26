@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 66.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 68.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -30,11 +30,6 @@ Nothing in progress.
 
 ## Next
 
-### 10. Normal mount on a desktop
-
-- **Why:** so far, the client was only tested in an isolated environment. File managers, previews and search indexers may behave differently from our tests.
-- **Done when:** the client runs as a normal user on Daniel's desktop with generated files, starts with the session, and ends cleanly on logout. What file managers and indexers do is written down, as a basis for number 11.
-
 ### 8. "Always keep here"
 
 - **Why:** some folders must be available without a connection, and must not be removed from the cache.
@@ -45,11 +40,12 @@ Nothing in progress.
 - **Why:** at home the server is reachable directly and much faster than over the internet.
 - **Done when:** the client knows several addresses, uses the fastest that answers, and changes over without interrupting open files. It never sends its token to something that isn't our server, so this needs number 12 first or at the same time.
 
+### 11. Opening a photo folder must not download it
+
+- **Why:** GNOME Files reads every picture completely to make thumbnails: 100 MB for 60 photos, which takes 100 s at 1 MB/s and slows down everything else. For movies it reads a part, 14 MB for one of a minute.
+- **Done when:** opening a folder with 60 photos that aren't cached downloads less than 5 MB, and thumbnails still appear. Photos usually contain a small preview at the beginning; find out whether file managers can be given that, or whether the client has to put finished thumbnails into `~/.cache/thumbnails`.
+
 ## Later
-
-### Milestone 1: read-only folder
-
-- **11. Prevent accidental mass downloads** by search indexers and thumbnails.
 
 ### Milestone 2: pending changes
 
@@ -64,12 +60,14 @@ Nothing in progress.
 - **20. Bad connections with real processes:** delay, lost packets, 1 MB/s. So far mostly simulated.
 - **60. Full speed on a gigabit connection:** at least 80 MB/s for large files in both directions, as in the requirements. So far only measured on one machine, without a real network. Many small files are number 18.
 - **21. Config file and proper command line**, e.g. with `clap`.
-- **22. Symbolic links, hard links, extended attributes, permissions.** Decide what to support; at least symbolic links are common.
+- **22. Symbolic links, hard links, extended attributes, permissions.** Decide what to support; at least symbolic links are common. Until then, `chmod 600` seems to succeed but has no effect.
+- **67. Date of the top folder.** It is always 1970.
 
 ### Milestone 3: users, sharing, old versions
 
 - **23. Users and permissions.** Currently every device sees and may change everything. Knowing a checksum must neither reveal that some content exists nor give access to it, also not through `Offer`, `Create` and `SetContent`.
 - **24. Share folders** with chosen users, without an admin.
+- **66. Trash.** Deleting in GNOME Files moves files into a folder `.Trash-1000` at the top, which is uploaded like any other. Others must not see it, and moving something there out of a shared folder must delete it for everyone.
 - **25. List and restore old versions and deleted files.**
 - **26. Clean up unused content on the server.** Dangerous, see `design.md`, section 6. Until then, nothing is deleted.
 - **27. Storage limits per user.** Also for unfinished uploads: a client can fill the server's disk today.
