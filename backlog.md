@@ -30,11 +30,8 @@ Nothing in progress.
 
 ## Next
 
-### 8. "Always keep here"
-
 - **Why:** some folders must be available without a connection, and must not be removed from the cache.
 - **Done when:** a folder can be marked and unmarked, also with everything added to it later. It is downloaded ahead, is never cleaned up, and the status tells whether it is complete. If it doesn't fit on the disk, the status says so.
-
 ### 9. Switch between local and remote connection
 
 - **Why:** at home the server is reachable directly and much faster than over the internet.
@@ -107,6 +104,10 @@ Nothing in progress.
 - **50. Server tells clients about changes** instead of being asked every second. Saves traffic and phone batteries, and changes appear at once.
 - **49. Use waiting times during the first list.** At 1 MB/s it takes 165 s, of which only 128 s are the transfer. The client could ask for the next block while it stores the last one.
 - **38. A folder with 250,000 entries takes 0.65 s to list.** Probably rare.
+
+### Polishing
+
+- **8. "Always keep here"** for folders: downloaded ahead, also what is added later, and never removed from the cache. The status tells whether they are complete or don't fit on the disk.
 
 ## Ideas
 
