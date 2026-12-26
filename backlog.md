@@ -30,21 +30,16 @@ Nothing in progress.
 
 ## Next
 
-### 12. Encrypted connection
-
-- **Why:** required before the server is reachable from another machine, and for number 9.
-- **Done when:** client and server only talk encrypted, and the client recognizes its server without a public certificate. HTTP/1.1 and HTTP/2 are compared at 1 MB/s with some packet loss, and the faster one is kept. HTTP/3 only once phones matter.
-
 ### 18. Faster copying of many small files
 
 - **Why:** on Daniel's desktop, 10,000 tiny files take between 21 and 86 s, a plain disk needs 0.7 s in the test environment. Copying 2,000 files of one byte writes 180 to 420 MB to the disk.
 - **Known so far:** programs wait while the client syncs its database, because both need the same lock. It syncs about 1,500 times for 2,000 files, which took 31 to 48% of the time in fast runs. Slow runs with the same program happen when it is 3 to 5 times slower; the likely reason is that syncing takes longer then, but that isn't measured yet.
 - **Done when:** no program waits for a sync it hasn't asked for, a copy causes a few syncs per second instead of hundreds, and 10,000 tiny files reliably take less than 10 s on the desktop. All power cut tests still pass.
 
-### 9. Switch between local and remote connection
+### 9. Notice a new network at once
 
-- **Why:** at home the server is reachable directly and much faster than over the internet.
-- **Done when:** the client knows several addresses, uses the fastest that answers, and changes over without interrupting open files. It never sends its token to something that isn't our server, so this needs number 12 first or at the same time.
+- **Why:** a router that sends requests straight back makes one address enough at home and elsewhere. But when the laptop changes networks, a movie stops for about 7 seconds, and changes from others need up to 16 seconds. Without any connection for longer than about 10 seconds, reading fails with an error.
+- **Done when:** the client hears from Linux that the network has changed and connects again within a second. Reading waits a sensible time for a connection before it fails. Both are tested through Caddy.
 
 ## Later
 
@@ -100,7 +95,7 @@ Nothing in progress.
 - **55. Run the checks automatically** once the project is hosted somewhere, and the long simulation every night.
 - **56. Check stored content regularly** against its checksums, so silent damage is noticed while there still is a backup. Belongs to 42.
 - **36. Profiling and multithreading.** Measure first where time is spent, e.g. for 18.
-- **69. Limit connections per device.** Each client keeps one open to wait for news. A compromised device could open thousands, and nothing stops it yet.
+- **69. Limit connections per device.** Each client keeps one open to wait for news. A compromised device could open thousands, and nothing stops it yet. Limits per address would need the header `X-Forwarded-For`, believed only from the reverse proxy.
 - **42. Damaged content on the server** is noticed when it is read, but only written to the log. It should be reported, and restored from the backup or a client that has it.
 - **43. Reading on a full disk.** If pending changes fill the disk, uploaded files larger than about 4 MB can't be opened until there is space. They could be read without storing them.
 - **37. Review how we use SQLite** against current recommendations: settings, indexes, queries.

@@ -54,8 +54,11 @@ fn server_process() {
 struct World {
     root: PathBuf,
     server: Option<Child>,
+    proxy: Option<Child>,
     /// Where new clients connect to.
-    port: u16,
+    url: String,
+    /// The only one that clients trust, instead of those of the system.
+    certificate: Option<PathBuf>,
     cache_size: &'static str,
     clients: BTreeMap<String, Child>,
 }
@@ -65,7 +68,15 @@ impl World {
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let mut world = Self { root, server: None, port: 7070, cache_size: "100G", clients: BTreeMap::new() };
+        let mut world = Self {
+            root,
+            server: None,
+            proxy: None,
+            url: "http://127.0.0.1:7070".into(),
+            certificate: None,
+            cache_size: "100G",
+            clients: BTreeMap::new(),
+        };
         world.start_server();
         world
     }
@@ -96,8 +107,11 @@ impl World {
             fs::write(&token, fileserver_server::devices::add(&self.root.join("server"), client).unwrap()).unwrap();
         }
         let mut command = Command::new(env!("CARGO_BIN_EXE_fileserver-client"));
+        if let Some(certificate) = &self.certificate {
+            command.env("SSL_CERT_FILE", certificate);
+        }
         command.arg("--data").arg(self.data(client)).arg("mount");
-        command.arg("--server").arg(format!("http://127.0.0.1:{}", self.port)).arg("--token-file").arg(token);
+        command.arg("--server").arg(&self.url).arg("--token-file").arg(token);
         command.args(["--cache-size", self.cache_size, "--keep-free", "0"]).arg(self.mountpoint(client));
         command
     }
@@ -147,7 +161,7 @@ impl World {
 
 impl Drop for World {
     fn drop(&mut self) {
-        for child in self.clients.values_mut().chain(&mut self.server) {
+        for child in self.clients.values_mut().chain(&mut self.server).chain(&mut self.proxy) {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -862,7 +876,7 @@ fn changes_from_other_devices_appear_at_once() {
     let mut world = World::new("at-once");
     let writer = world.start("writer");
     let bytes = slow_proxy(7171, 1_000_000, Duration::from_millis(50));
-    world.port = 7171;
+    world.url = "http://127.0.0.1:7171".into();
     let reader = world.start("reader");
     let mut times = Vec::new();
     for n in 0..20 {
@@ -904,13 +918,22 @@ fn a_connection_that_breaks_silently_is_replaced() {
     let mut world = World::new("silent");
     let writer = world.start("writer");
     slow_proxy(7171, 100_000_000, Duration::ZERO);
-    world.port = 7171;
+    world.url = "http://127.0.0.1:7171".into();
     let reader = world.start("reader");
     wait("both to be connected", || ["reader", "writer"].iter().all(|c| world.status(c) == "Connected\nAll safe\n"));
     sleep(Duration::from_secs(1));
-    // Only what has been connected so far.
+    break_connections(7171);
+    fs::write(writer.join("file"), "new").unwrap();
+    world.wait_until_safe("writer");
+    let broken = Instant::now();
+    wait("the change over a new connection", || reader.join("file").exists());
+    println!("noticed after {:.1} s", broken.elapsed().as_secs_f64());
+}
+
+/// From now on, all packets of the present connections to this port vanish.
+fn break_connections(port: u16) {
     let connections = fs::read_to_string("/proc/net/tcp").unwrap();
-    let proxy = format!("0100007F:{:04X}", 7171);
+    let proxy = format!("0100007F:{port:04X}");
     let old: Vec<u16> = connections
         .lines()
         .filter_map(|line| {
@@ -920,18 +943,13 @@ fn a_connection_that_breaks_silently_is_replaced() {
         })
         .collect();
     assert!(!old.is_empty(), "{connections}");
-    for port in old {
+    for client in old {
         for direction in ["--sport", "--dport"] {
             let mut command = Command::new("iptables");
-            command.args(["-A", "INPUT", "-p", "tcp", direction, &port.to_string(), "-j", "DROP"]);
+            command.args(["-A", "INPUT", "-p", "tcp", direction, &client.to_string(), "-j", "DROP"]);
             assert!(command.status().unwrap().success());
         }
     }
-    fs::write(writer.join("file"), "new").unwrap();
-    world.wait_until_safe("writer");
-    let broken = Instant::now();
-    wait("the change over a new connection", || reader.join("file").exists());
-    println!("noticed after {:.1} s", broken.elapsed().as_secs_f64());
 }
 
 /// Forwards connections to the server like an internet connection: answers
@@ -996,7 +1014,7 @@ fn millions_of_files_over_the_internet() {
     let mut world = World::new("internet");
     seed_server(&mut world, 250_000, 12);
     let bytes = slow_proxy(7171, 1_000_000, Duration::from_millis(50));
-    world.port = 7171;
+    world.url = "http://127.0.0.1:7171".into();
     let started = Instant::now();
     let one = world.start("one");
     println!("folder is there after {:.1} s", started.elapsed().as_secs_f64());
@@ -1365,7 +1383,7 @@ fn data_damaged_on_its_way_is_never_shown() {
     fs::write(one.join("small"), &small).unwrap();
     world.wait_until_safe("one");
     damaging_proxy(7171);
-    world.port = 7171;
+    world.url = "http://127.0.0.1:7171".into();
     let two = world.start("two");
     wait("the files", || two.join("large").exists() && two.join("small").exists());
     assert!(fs::read(two.join("small")).unwrap() == small);
@@ -1590,4 +1608,126 @@ fn listing() {
         let pid = world.clients["one"].id().to_string();
         Command::new("sh").arg("-c").arg(command).env("PID", pid).current_dir(&one).status().unwrap();
     }
+}
+
+impl World {
+    /// Starts a real Caddy in front of the server. `authority` is the folder
+    /// with the keys for its certificates.
+    fn start_proxy(&mut self, authority: &str) {
+        let caddyfile = self.root.join("Caddyfile");
+        let (authority, log) = (self.root.join(authority), self.root.join("proxy.log"));
+        let config = format!(
+            "{{
+                admin off
+                skip_install_trust
+                auto_https disable_redirects
+                storage file_system {}
+            }}
+            https://localhost:7443 {{
+                bind 127.0.0.1
+                tls internal
+                log {{
+                    output file {}
+                }}
+                reverse_proxy 127.0.0.1:7070
+            }}",
+            authority.display(),
+            log.display()
+        );
+        fs::write(&caddyfile, config).unwrap();
+        let mut command = Command::new(std::env::var_os("CADDY").unwrap_or("caddy".into()));
+        command.args(["run", "--adapter", "caddyfile", "--config"]).arg(caddyfile).stderr(Stdio::null());
+        self.proxy = Some(command.spawn().expect("Caddy is installed, or its path is in CADDY"));
+        self.url = "https://localhost:7443".into();
+        wait("Caddy", || TcpStream::connect("127.0.0.1:7443").is_ok());
+    }
+
+    fn kill_proxy(&mut self) {
+        let mut proxy = self.proxy.take().expect("the proxy runs");
+        proxy.kill().unwrap();
+        proxy.wait().unwrap();
+    }
+}
+
+#[test]
+fn the_token_is_never_sent_unencrypted() {
+    for url in ["http://192.0.2.1", "http://127.0.0.1.example.com", "http://localhost@example.com", "ftp://localhost"] {
+        let error = fileserver_client::Remote::new(url, "1:abc").err().expect(url);
+        assert!(error.to_string().contains("https://"), "{url}: {error}");
+    }
+    for url in ["https://example.com", "http://127.0.0.1:7070", "http://[::1]:7070", "http://localhost:7070"] {
+        assert!(fileserver_client::Remote::new(url, "1:abc").is_ok(), "{url}");
+    }
+}
+
+#[test]
+#[ignore = "needs Caddy, see `just proxy`"]
+fn works_behind_a_reverse_proxy() {
+    if !isolated("works_behind_a_reverse_proxy") {
+        return;
+    }
+    let mut world = World::new("proxy");
+    let writer = world.start("writer");
+    world.start_proxy("authority");
+
+    // Nothing vouches for this server, so the client must not talk to it.
+    let output = world.command("reader").output().unwrap();
+    assert!(!output.status.success());
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("no secure connection"), "{message}");
+    assert_eq!(fs::read_to_string(world.root.join("proxy.log")).unwrap(), "", "a request was sent");
+
+    world.certificate = Some(world.root.join("authority/pki/authorities/local/root.crt"));
+    let reader = world.start("reader");
+    let movie = noise(1, 60_000_000);
+    fs::write(writer.join("movie"), &movie).unwrap();
+    for n in 0..8 {
+        fs::write(writer.join(format!("small {n}")), noise(10 + n, 100_000)).unwrap();
+    }
+    wait("the files", || reader.join("movie").exists() && reader.join("small 7").exists());
+    let upload = noise(2, 60_000_000);
+    fs::write(reader.join("upload"), &upload).unwrap();
+    wait("the upload", || writer.join("upload").exists());
+    assert!(fs::read(writer.join("upload")).unwrap() == upload);
+
+    // The network changes while the movie is played.
+    let mut file = File::open(reader.join("movie")).unwrap();
+    let mut start = vec![0; 1_000_000];
+    file.read_exact(&mut start).unwrap();
+    // Leaves several unused connections behind.
+    std::thread::scope(|scope| {
+        for n in 0..8 {
+            let small = reader.join(format!("small {n}"));
+            scope.spawn(move || assert_eq!(fs::read(small).unwrap().len(), 100_000));
+        }
+    });
+    break_connections(7443);
+    let broken = Instant::now();
+    let mut rest = Vec::new();
+    file.read_to_end(&mut rest).unwrap();
+    let seconds = broken.elapsed().as_secs_f64();
+    println!("went on playing after {seconds:.1} s");
+    assert!(seconds > 5.0, "the connection wasn't interrupted");
+    assert!(seconds < 10.0, "too long for a film");
+    assert!(start == movie[..start.len()] && rest == movie[start.len()..]);
+
+    let mut pending = 0;
+    let mut save_while = |world: &World, message: &str| {
+        pending += 1;
+        fs::write(reader.join(format!("pending {pending}")), "new").unwrap();
+        wait_or(message, || world.status("reader").contains(message), || world.status("reader"));
+        assert!(world.status("reader").contains(&format!("{pending} pending")), "{}", world.status("reader"));
+    };
+    world.kill_server();
+    save_while(&world, "the reverse proxy doesn't reach the server");
+    world.kill_proxy();
+    save_while(&world, "offline");
+    // Somebody else answers at this address.
+    world.start_proxy("other-authority");
+    world.start_server();
+    save_while(&world, "no secure connection");
+    world.kill_proxy();
+    world.start_proxy("authority");
+    world.wait_until_safe("reader");
+    wait("all changes", || (1..=3).all(|n| writer.join(format!("pending {n}")).exists()));
 }

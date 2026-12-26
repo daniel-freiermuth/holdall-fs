@@ -18,9 +18,10 @@ fuser = "=0.23.0"
 getrandom = "0.4"
 libc = "0.2"
 postcard = { version = "1.1", features = ["use-std"] }
-reqwest = { version = "0.13", default-features = false, features = ["blocking"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustix = { version = "1.1", features = ["fs", "process"] }
+rustls = { version = "0.23", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 zstd = { version = "0.13", default-features = false }
 tokio = { version = "1.55", features = ["net", "macros", "rt-multi-thread", "sync", "time"] }

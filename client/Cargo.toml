@@ -17,6 +17,7 @@ libc = { workspace = true }
 postcard = { workspace = true }
 reqwest = { workspace = true }
 rustix = { workspace = true }
+rustls = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]

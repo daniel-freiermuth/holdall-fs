@@ -308,15 +308,16 @@ The server doesn't need a separate change log. Every file and folder, including 
 
 ## 5. Network
 
-- The client knows a local and an internet address and uses the faster one that responds.
-- The server proves its identity on both, and login and permissions are identical.
-- Changing networks only interrupts single requests, which are repeated on the new route.
+- **A reverse proxy (Caddy) encrypts the connection** and takes care of the certificates. The server itself only listens on its own machine, without encryption. It needs no headers from the proxy yet; once it needs the address of a client, it may only believe them from the proxy.
+- **The client only sends its token over HTTPS, or to its own machine.** It accepts the certificates the system accepts and never follows redirects.
+- **There is one address, at home and elsewhere.** At home the router sends the requests straight back, so nothing has to be switched, and login and permissions are the same.
+- Changing networks only interrupts single requests, which are repeated on a new connection. If one connection breaks, the client replaces all of them. A movie goes on after about 7 seconds.
 - **Priority:** opened files, then file list and small changes, then large uploads, then prefetching and public links.
 - Lower priorities may use unused bandwidth, but not block higher ones.
 
 ### Protocol
 
-Our own messages, sent over HTTP/1.1 as `POST`. HTTP only transports them; it needs no special proxies or firewalls, and encryption (TLS) can be added below it. The messages are Rust types from `core/src/protocol.rs`, encoded with postcard, a compact binary format.
+Our own messages, sent over HTTP/1.1 as `POST`. HTTP only transports them; it needs no special proxies or firewalls. The messages are Rust types from `core/src/protocol.rs`, encoded with postcard, a compact binary format.
 
 | Address | Purpose |
 |---|---|
@@ -326,7 +327,17 @@ Our own messages, sent over HTTP/1.1 as `POST`. HTTP only transports them; it ne
 
 **A connected client always has one `/wait` open.** When it is answered, the client fetches the changes with an exchange. So changes from other devices appear at once, and an idle client sends only two tiny requests per minute: the next `/wait`, and one exchange in case news ever got lost. The answer only says that there is news. If waiting fails, the client asks every second instead.
 
-An unused connection is tested every 10 seconds, because it can break without a sign, e.g. after changing networks. After 20 seconds without an answer it is replaced. The status can say "Connected" that long although the server is gone; "All safe" stays true.
+**HTTP/1.1 is enough.** Measured through Caddy with 1 MB/s and 50 ms delay, two runs each:
+
+| | HTTP/1.1 | HTTP/2 |
+|---|---|---|
+| Download of 15 MB | 16.4 s | 16.4 s |
+| The same with 1% of the packets lost | 19 s | 38 to 45 s |
+| Opening a small file meanwhile, median | 0.4 s | 1.1 s |
+
+HTTP/2 sends everything over one connection, where a lost packet stops all requests, and a request has to wait behind the others. HTTP/3 solves the first and may be worth it for phones.
+
+Connections can break without a sign, e.g. after changing networks. One in use is replaced if nothing sent arrives for 6 seconds. An unused one is tested after 10 seconds and replaced a few seconds later. The status can say "Connected" that long although the server is gone; "All safe" stays true.
 
 Every request carries the protocol number and the device's token. An exchange also names both databases and the last change the client has heard of, so that a reset or restored side is noticed (section 3.9).
 
@@ -595,6 +606,7 @@ Still missing for this: permissions per user or device, storage limits and resto
 |---|---|
 | Before every commit | `just check`: format, strict lints, dependencies, all tests. About 2 minutes |
 | After changes to `core`, before every milestone | `just simulate`: many more random sequences |
+| After changes to the connection, before every milestone | `just proxy`: a real Caddy, wrong certificates, broken connections. Needs Caddy |
 | After changes to anything that writes to a disk, before every milestone | `just power`: power cuts and failing disks in a virtual machine. Needs QEMU |
 | After changes to level 1 | `just mutants <file>` |
 | Now and then | `just coverage`: lines no test reaches |
@@ -616,7 +628,7 @@ Each milestone must pass before the next one starts.
 
 **Status: milestone 0 is reached.** The simulator, a minimal server and a usable test folder exist. Normal programs can work in the folder, pending changes survive kills of client and server, and opened folders can be used while the first list is still loading.
 
-**The test version is not ready for real files:** the connection is not encrypted, and every device sees and may change everything. The server therefore listens on this machine only unless told otherwise. All known limits and open work are in `backlog.md`.
+**The test version is not ready for real files:** every device sees and may change everything. All known limits and open work are in `backlog.md`.
 
 Measured on one machine without network delay: 10,000 files of 4 KB are copied into the folder in about 19 s and are safe on the server almost immediately after. A 1.5 GB file takes 2.7 s to copy and 7 s to upload.
 

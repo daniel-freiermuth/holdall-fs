@@ -16,7 +16,8 @@ struct Args {
 enum Command {
     /// Add a device and print its token.
     AddDevice { name: String },
-    /// Run the server. The connection is not encrypted yet.
+    /// Run the server. It doesn't encrypt; that's up to a reverse proxy on the
+    /// same machine.
     Serve {
         #[arg(long, default_value = "127.0.0.1:7070")]
         listen: SocketAddr,

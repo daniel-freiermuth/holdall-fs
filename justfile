@@ -29,6 +29,11 @@ simulate seeds="100000" real="50":
 power seeds="20":
     SEEDS={{ seeds }} cargo nextest run --profile long --run-ignored only -p fileserver-client --test power --no-capture
 
+# Before every milestone and after changes to the connection: behind a real
+# reverse proxy. Needs Caddy or its path in the variable CADDY.
+proxy:
+    cargo nextest run --run-ignored only -p fileserver-client -E 'test(proxy)'
+
 # Changes the code in many small ways and shows which changes no test notices.
 # Try those again with more seeds before writing a test for them.
 mutants file seeds="500":

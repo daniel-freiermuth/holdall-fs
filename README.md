@@ -4,7 +4,7 @@ A central file server for a small group of people. On Linux, its files appear as
 
 **The most important goal is to never lose data silently.** Speed and features come after that.
 
-> **Not ready for real files.** Connections are not encrypted, and every device can see and change everything. Use generated files only.
+> **Not ready for real files.** Every device can see and change everything. Use generated files only.
 
 ## What works today
 
@@ -13,7 +13,7 @@ A central file server for a small group of people. On Linux, its files appear as
 - Large files are read in parts, so a movie starts at once
 - A cache with a size limit, and lists with millions of files
 
-Still missing: encryption, users, sharing, public links, restoring old versions, access from a browser or phone. `backlog.md` has the complete list.
+Still missing: users, sharing, public links, restoring old versions, access from a browser or phone. `backlog.md` has the complete list.
 
 ## Build
 
@@ -52,6 +52,18 @@ The status says whether everything is safely on the server. If so, its exit code
 - **The folder given with `--data` is not a cache.** The client keeps pending changes there, so don't delete it before the status says that everything is safe.
 - **The cache** holds up to 100 GB and leaves 5 GB of the disk free. Change that with `--cache-size` and `--keep-free`.
 
+### From other machines
+
+The server doesn't encrypt by itself. Leave its address as it is, so that only its own machine reaches it, and put [Caddy](https://caddyserver.com) in front:
+
+```text
+files.example.com {
+    reverse_proxy 127.0.0.1:7070
+}
+```
+
+Then use `--server https://files.example.com`. The client refuses `http://` except on the same machine, because others could read its token on the way.
+
 ### On a desktop, starting with the session
 
 After building:
@@ -76,6 +88,7 @@ cargo install --locked cargo-nextest cargo-deny cargo-mutants cargo-llvm-cov
 |---|---|
 | `just check` | Everything needed before a commit: format, lints, dependencies, all tests |
 | `just simulate` | Many random sequences with crashes and lost messages, after changes to `core` |
+| `just proxy` | The client with a real Caddy, wrong certificates and broken connections, after changes to the connection. Needs Caddy |
 | `just power` | Real power cuts and failing disks in a virtual machine, after changes to anything that writes to a disk. Needs KVM and QEMU (`qemu-system-x86`) |
 | `just mutants <file>` | Changes the code in small ways and shows what no test notices |
 | `just coverage` | Shows how much of the code the tests reach |
