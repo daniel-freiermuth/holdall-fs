@@ -1,0 +1,15 @@
+Test: simulator --test simulation
+
+The last edit wins, instead of keeping both.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -594,7 +594,7 @@
+         if node.content == Some(content) && !node.deleted {
+             return self.set_attributes(id, base, attributes);
+         }
+-        if node.content_version != base && !node.deleted {
++        if false {
+             let copy = NodeId { device: 0, number: self.next_node };
+             self.next_node += 1;
+             let name = self.free_name(node.parent, &node.name, copy);

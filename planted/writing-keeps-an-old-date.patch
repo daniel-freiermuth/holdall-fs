@@ -1,0 +1,14 @@
+Test: folder
+
+A date set by a program stays although it writes again.
+
+--- a/client/src/files.rs
++++ b/client/src/files.rs
+@@ -398,7 +398,6 @@
+         f.dirty = true;
+         f.writes += 1;
+         f.written = now();
+-        f.modified = None;
+         f.file.write_all_at(data, offset).map_err(errno)
+     }
+ 

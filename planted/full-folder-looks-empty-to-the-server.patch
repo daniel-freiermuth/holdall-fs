@@ -1,0 +1,15 @@
+Test: simulator --test simulation
+
+Folders are kept although everything inside was deleted with them.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -444,7 +444,7 @@
+         // Whatever else is inside was moved away or deleted in this batch.
+         let enough = self.nodes.len() + 1;
+         self.places.inside(folder).next().is_some()
+-            || self.lists.inside(folder, "", enough).iter().any(|n| !self.nodes.contains_key(&n.id))
++            || self.lists.inside(folder, "", enough).iter().any(|_| true)
+     }
+ 
+     fn free_name(&self, parent: NodeId, name: &str, id: NodeId) -> String {

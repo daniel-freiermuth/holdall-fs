@@ -1,0 +1,16 @@
+Test: server version
+
+The same for the frame around all messages.
+
+--- a/core/src/protocol.rs
++++ b/core/src/protocol.rs
+@@ -250,8 +250,8 @@
+     pub server: Option<Id>,
+     /// The last position this client has heard of.
+     pub reached: Option<Position>,
++    pub requests: Vec<Request>,
+     pub next_change: u64,
+-    pub requests: Vec<Request>,
+ }
+ 
+ /// Compressed with zstd on its way.

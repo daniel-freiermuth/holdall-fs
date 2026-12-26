@@ -1,0 +1,15 @@
+Test: power
+
+Uploaded content is kept in the cache although it may not be on the disk.
+
+--- a/client/src/disk.rs
++++ b/client/src/disk.rs
+@@ -249,7 +249,7 @@
+     fn move_to_cache(&self, content: Content) -> io::Result<()> {
+         let path = self.pending.path(content);
+         // Without this a power cut could leave a damaged cached file.
+-        match self.pending.sync_bytes(content) {
++        match std::fs::metadata(&path).map(|_| ()) {
+             Ok(()) => {
+                 self.store.whole.adopt(&path, content)?;
+                 self.cache.added(content.size);

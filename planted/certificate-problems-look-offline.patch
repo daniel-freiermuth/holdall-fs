@@ -1,0 +1,15 @@
+Test: proxy proxy
+
+The status hides that the server can't prove who it is.
+
+--- a/client/src/remote.rs
++++ b/client/src/remote.rs
+@@ -32,7 +32,7 @@
+ fn explain(error: &reqwest::Error) -> String {
+     let mut cause: Option<&dyn Error> = Some(error);
+     while let Some(e) = cause {
+-        if let Some(e) = e.downcast_ref::<rustls::Error>() {
++        if let Some(e) = e.downcast_ref::<rustls::Error>().filter(|_| false) {
+             return format!("no secure connection to the server: {e}");
+         }
+         // An `io::Error` doesn't name what it contains as its source.

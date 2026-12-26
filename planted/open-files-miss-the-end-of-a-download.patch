@@ -1,0 +1,14 @@
+Test: folder
+
+A file that is open doesn't notice that it is complete.
+
+--- a/client/src/download.rs
++++ b/client/src/download.rs
+@@ -307,7 +307,6 @@
+         }
+         self.store.finish_download(download.content)?;
+         state.downloads.remove(&download.content);
+-        state.downloaded(download.content);
+         Ok(())
+     }
+ 

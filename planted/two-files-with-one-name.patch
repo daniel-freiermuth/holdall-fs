@@ -1,0 +1,15 @@
+Test: simulator --test simulation
+
+Of two files with the same name, the older one is found.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -595,7 +595,7 @@
+                 // Deleted and still visible means that it holds local changes.
+                 let local = self.state.records.contains_key(&id) || synced.as_ref().is_some_and(|n| n.deleted);
+                 let seq = synced.as_ref().map_or(0, |n| n.seq);
+-                Some((self.live(id, synced)?, (!local, Reverse(seq))))
++                Some((self.live(id, synced)?, (!local, Reverse(seq * 0))))
+             })
+             .filter(|(v, _)| v.parent == folder && v.name == name)
+             .min_by_key(|(_, rank)| *rank)

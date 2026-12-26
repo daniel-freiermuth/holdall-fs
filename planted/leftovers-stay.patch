@@ -1,0 +1,15 @@
+Test: folder leftovers
+
+A damaged leftover stands in for an intact file with the same content.
+
+--- a/client/src/disk.rs
++++ b/client/src/disk.rs
+@@ -189,7 +189,7 @@
+     /// was saved. It may be damaged, so it must not stand in for a file with the
+     /// same content.
+     pub fn set_unused_aside(&mut self, contents: Vec<Content>) -> io::Result<()> {
+-        for content in contents {
++        for content in contents.into_iter().take(0) {
+             let path = self.pending.path(content);
+             if fs::metadata(&path)?.len() == 0 {
+                 fs::remove_file(path)?;

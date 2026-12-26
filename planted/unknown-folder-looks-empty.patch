@@ -1,0 +1,15 @@
+Test: simulator --test simulation
+
+A folder that isn't loaded yet is shown as empty or incomplete.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -573,7 +573,7 @@
+     }
+ 
+     pub fn children(&self, folder: NodeId) -> Result<Vec<View>, Error> {
+-        if self.is_loaded(folder) {
++        if self.is_loaded(folder) || true {
+             Ok(self.known_children(folder))
+         } else {
+             Err(Error::NotLoaded(Unknown::Folder(folder)))

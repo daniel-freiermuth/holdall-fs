@@ -1,0 +1,15 @@
+Test: folder at_once
+
+Clients that wait for news don't hear of them.
+
+--- a/server/src/lib.rs
++++ b/server/src/lib.rs
+@@ -102,7 +102,7 @@
+                 std::process::exit(1);
+             }
+             let seq = server.position().seq;
+-            self.last_change.send_if_modified(|last| std::mem::replace(last, seq) != seq);
++            self.last_change.send_if_modified(|last| { std::mem::replace(last, seq); false });
+             reply.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+         };
+         let bytes = postcard::to_stdvec(&reply).map_err(|e| broken(io::Error::other(e)))?;

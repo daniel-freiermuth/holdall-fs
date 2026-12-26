@@ -1,0 +1,15 @@
+Test: simulator --test simulation
+
+The content that a new save replaced is not kept until the new one is synced.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -757,7 +757,7 @@
+             && let Some(old) = record.content
+             && old != hash
+         {
+-            record.fallback.push(old);
++
+         }
+         record.fallback.retain(|h| *h != hash);
+         record.content = Some(hash);

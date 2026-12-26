@@ -1,0 +1,15 @@
+Test: folder
+
+The first write to a file throws away everything else in it.
+
+--- a/client/src/files.rs
++++ b/client/src/files.rs
+@@ -358,7 +358,7 @@
+             let expected = f.failed.or(f.content);
+             let name = view.map_or(String::new(), |v| v.name);
+             let (path, file) = self.client.disk.working_copy(&name).map_err(errno)?;
+-            if keep && expected.is_none_or(|c| c.size > 0) {
++            if keep && expected.is_none() {
+                 assert!(f.download.is_none(), "files are complete before anyone writes");
+                 // Uses an instant copy if the file system supports it.
+                 let copied = (&*f.file).rewind().and_then(|()| io::copy(&mut &*f.file, &mut &file));

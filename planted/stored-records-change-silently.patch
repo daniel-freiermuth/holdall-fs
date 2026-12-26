@@ -1,0 +1,17 @@
+Test: storage --test formats
+
+The stored format changes without an upgrade. Two fields are swapped.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -46,9 +46,8 @@
+     pub attributes: Attributes,
+     /// The server does not know this node yet.
+     pub created: bool,
++    pub touched: bool,
+     pub edited: bool,
+-    /// Only the attributes differ. Never set together with `edited`.
+-    pub touched: bool,
+     pub moved: bool,
+     pub deleted: bool,
+     pub base_content: Seq,

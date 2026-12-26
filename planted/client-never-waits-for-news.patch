@@ -1,0 +1,15 @@
+Test: folder at_once
+
+The client only asks from time to time.
+
+--- a/client/src/sync.rs
++++ b/client/src/sync.rs
+@@ -167,7 +167,7 @@
+             eprintln!("can't tell the status: {e}");
+         }
+         let shared = self.clone();
+-        thread::spawn(move || shared.wait_for_news());
++        let _ = shared;
+         let shared = self.clone();
+         thread::spawn(move || {
+             let mut pause = PAUSE;

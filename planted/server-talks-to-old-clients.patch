@@ -1,0 +1,15 @@
+Test: folder other_versions
+
+The server reads messages of another version.
+
+--- a/server/src/lib.rs
++++ b/server/src/lib.rs
+@@ -157,7 +157,7 @@
+ async fn check_protocol(request: Request, next: Next) -> Response {
+     let version = request.headers().get(PROTOCOL_HEADER).and_then(|v| v.to_str().ok()?.parse().ok());
+     let mut response =
+-        if version == Some(PROTOCOL) { next.run(request).await } else { StatusCode::UPGRADE_REQUIRED.into_response() };
++        if version.is_none_or(|v: u32| v != PROTOCOL + 1) { next.run(request).await } else { StatusCode::UPGRADE_REQUIRED.into_response() };
+     response.headers_mut().insert(PROTOCOL_HEADER, HeaderValue::from(PROTOCOL));
+     response
+ }

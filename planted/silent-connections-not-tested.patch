@@ -1,0 +1,18 @@
+Test: folder silently
+
+A connection that broke without a sign is kept.
+
+--- a/client/src/remote.rs
++++ b/client/src/remote.rs
+@@ -60,10 +60,7 @@
+     }
+     http.redirect(Policy::none())
+         .connect_timeout(Duration::from_secs(5))
+-        .tcp_keepalive(SILENCE)
+-        .tcp_keepalive_interval(TEST_AGAIN)
+-        .tcp_keepalive_retries(2)
+-        .tcp_user_timeout(NO_ANSWER)
++        .tcp_keepalive(None)
+         .build()
+         .map_err(io::Error::other)
+ }

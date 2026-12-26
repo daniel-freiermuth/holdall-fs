@@ -1,0 +1,15 @@
+Test: power
+
+A program appends to a file whose last save has failed.
+
+--- a/client/src/files.rs
++++ b/client/src/files.rs
+@@ -363,7 +363,7 @@
+                 // Uses an instant copy if the file system supports it.
+                 let copied = (&*f.file).rewind().and_then(|()| io::copy(&mut &*f.file, &mut &file));
+                 let checked = copied.and_then(|_| match expected {
+-                    Some(content) if !trusted && hash_file(&file)? != content => {
++                    Some(content) if !trusted && content.size == 1 && hash_file(&file)? != content => {
+                         Err(io::Error::from_raw_os_error(libc::EIO))
+                     }
+                     _ => Ok(()),

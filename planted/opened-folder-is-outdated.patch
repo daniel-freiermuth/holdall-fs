@@ -1,0 +1,15 @@
+Test: simulator --test simulation
+
+The server doesn't say that the folder itself was moved or deleted.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -244,7 +244,7 @@
+         let (mut nodes, complete) = self.page(|limit| self.disk.lists().inside(folder, &after, limit));
+         if after.is_empty() {
+             // It may have been moved or deleted since the client heard of it.
+-            nodes.extend(self.disk.lists().node(folder));
++            let _ = folder;
+         }
+         Response::Folder { folder, after, complete, nodes }
+     }

@@ -1,0 +1,14 @@
+Test: folder open_files
+
+A program that has a replaced file open writes into the new one.
+
+--- a/client/src/files.rs
++++ b/client/src/files.rs
+@@ -503,7 +503,6 @@
+         let inode = self.inode(&view);
+         let replaced = target.as_ref().and_then(|t| self.known_inode(t.id));
+         self.client.rename(id, parent, name).map_err(|e| self.failed(e))?;
+-        self.detach(replaced);
+         if let Some(target) = target
+             && self.client.get(id).is_none()
+         {

@@ -1,0 +1,15 @@
+Test: server nonsense
+
+A small message makes the server send millions of files.
+
+--- a/server/src/lib.rs
++++ b/server/src/lib.rs
+@@ -91,7 +91,7 @@
+ 
+     fn exchange(&self, device: u32, body: &[u8]) -> Answer<Vec<u8>> {
+         let envelope: Envelope = postcard::from_bytes(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+-        if envelope.requests.iter().filter(|r| is_list(r)).count() > MAX_LISTS {
++        if envelope.requests.iter().filter(|r| is_list(r)).count() > MAX_LISTS + usize::MAX / 2 {
+             return Err(StatusCode::BAD_REQUEST);
+         }
+         let reply: Reply = {

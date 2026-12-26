@@ -1,0 +1,15 @@
+Test: simulator late_answers
+
+A late answer is taken for the next part of a folder.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -1264,7 +1264,7 @@
+                 self.commit(writes)
+             }
+             Response::Folder { folder, after, complete, nodes } => {
+-                if self.is_loaded(folder) || self.loading.get(&folder).map_or("", String::as_str) != after {
++                if self.is_loaded(folder) || false {
+                     return Ok(()); // An old answer.
+                 }
+                 // The folder itself may follow after what is inside.

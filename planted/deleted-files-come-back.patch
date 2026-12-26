@@ -1,0 +1,15 @@
+Test: folder readers_do_not
+
+A deleted file that was still open is recovered after a crash.
+
+--- a/client/src/files.rs
++++ b/client/src/files.rs
+@@ -254,7 +254,7 @@
+             // Who has it open can go on without the name. Otherwise a crash
+             // would bring back what was deleted on purpose.
+             if let Some(copy) = &f.copy {
+-                let _ = fs::remove_file(copy);
++                let _ = copy;
+             }
+         }
+     }

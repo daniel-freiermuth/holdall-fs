@@ -1,0 +1,15 @@
+Test: folder
+
+What can't be stored is deleted instead of being set aside.
+
+--- a/client/src/disk.rs
++++ b/client/src/disk.rs
+@@ -205,7 +205,7 @@
+         let name = file.file_name().expect("working copies have names").to_string_lossy();
+         let folder = self.folder.join("recovered");
+         let free = (0..u32::MAX).map(|n| folder.join(format!("{n}-{name}"))).find(|p| !p.exists());
+-        fs::rename(file, free.expect("there is always a free number"))
++        fs::remove_file(file)
+     }
+ 
+     pub fn recovered(&self) -> io::Result<Vec<PathBuf>> {

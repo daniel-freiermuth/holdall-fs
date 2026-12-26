@@ -1,0 +1,15 @@
+Test: power
+
+Downloaded parts that couldn't be written count as there.
+
+--- a/client/src/download.rs
++++ b/client/src/download.rs
+@@ -88,7 +88,7 @@
+         if result.is_ok() {
+             progress.parts.synced(&syncing);
+         } else {
+-            let lost = progress.parts.sync_failed();
++            let lost: Vec<u64> = Vec::new();
+             progress.spoiled.extend(lost);
+             progress.failed_syncs += 1;
+         }

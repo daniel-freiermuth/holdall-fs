@@ -1,0 +1,15 @@
+Test: folder
+
+Parts count as there after their space was freed.
+
+--- a/client/src/download.rs
++++ b/client/src/download.rs
+@@ -155,7 +155,7 @@
+             }
+             let unwanted = progress.unwanted(bytes.div_ceil(PART) as usize);
+             for part in &unwanted {
+-                progress.parts.remove(*part);
++
+                 // Nobody may fetch it again before its space is freed.
+                 progress.loading.insert(*part);
+             }

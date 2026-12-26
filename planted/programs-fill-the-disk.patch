@@ -1,0 +1,14 @@
+Test: folder disk
+
+Programs may use the last space, which the client itself needs.
+
+--- a/client/src/files.rs
++++ b/client/src/files.rs
+@@ -706,7 +706,6 @@
+ 
+     pub fn write(&self, fh: u64, offset: u64, data: &[u8], thread: u32) -> Result<(), Errno> {
+         let write = || {
+-            self.check_space(data.len() as u64, LEFT_BY_PROGRAMS).map_err(errno)?;
+             let mut state = self.lock();
+             state.written_by(fh, thread);
+             state.write(fh, offset, data)

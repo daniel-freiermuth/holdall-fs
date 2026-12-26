@@ -1,0 +1,15 @@
+Test: folder cache
+
+The size of the cache isn't corrected after counting.
+
+--- a/client/src/cache.rs
++++ b/client/src/cache.rs
+@@ -133,7 +133,7 @@
+         let items = self.store.items()?;
+         let size: u64 = items.iter().map(|i| i.bytes).sum();
+         // Whatever arrived meanwhile may be counted twice, until next time.
+-        self.cache.size.fetch_add(size as i64 - before, Ordering::Relaxed);
++        let _ = (size, before);
+         Ok(items)
+     }
+ 

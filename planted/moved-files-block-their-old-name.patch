@@ -1,0 +1,15 @@
+Test: simulator --test simulation
+
+The old name of a moved file isn't free in the same batch.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -436,7 +436,7 @@
+         let new = self.places.named(parent, name).filter_map(|id| self.nodes.get(&id).cloned()).find(stays);
+         new.or_else(|| {
+             let old = self.lists.named(parent, name).into_iter();
+-            old.filter(|n| !self.nodes.contains_key(&n.id)).find(stays)
++            { let mut old = old; old.find(stays) }
+         })
+     }
+ 

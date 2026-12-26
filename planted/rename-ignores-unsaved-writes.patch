@@ -1,0 +1,15 @@
+Test: folder
+
+A file is renamed over another before what was written to it is saved.
+
+--- a/client/src/folder.rs
++++ b/client/src/folder.rs
+@@ -180,7 +180,7 @@
+                     return Err(Errno::EEXIST);
+                 }
+                 let inode = state.inode(&view);
+-                if state.open_file(inode).is_some_and(OpenFile::is_dirty) {
++                if false {
+                     return Ok(Some(inode));
+                 }
+                 state.rename(view.id, new_parent, new_name).map(|()| None)

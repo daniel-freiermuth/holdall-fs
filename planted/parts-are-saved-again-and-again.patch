@@ -1,0 +1,15 @@
+Test: core
+
+Which parts are there is written although nothing has changed.
+
+--- a/core/src/parts.rs
++++ b/core/src/parts.rs
+@@ -189,7 +189,7 @@
+ 
+     /// What to pass to [`save`], if there is anything new.
+     pub fn begin_save(&mut self) -> Option<Vec<u8>> {
+-        std::mem::take(&mut self.unsaved).then(|| {
++        (self.unsaved).then(|| {
+             self.remembered.push(self.bits.clone());
+             self.bits.clone()
+         })

@@ -1,0 +1,15 @@
+Test: simulator --test simulation
+
+A change of attributes is lost if the new file is just being uploaded.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -747,7 +747,7 @@
+         }
+         record.attributes = attributes;
+         // Otherwise they go along with the content.
+-        record.touched = !(record.edited || (record.created && record.inflight.is_none()));
++        record.touched = !(record.edited || record.created);
+         Ok(self.save_record(record, Vec::new())?)
+     }
+ 

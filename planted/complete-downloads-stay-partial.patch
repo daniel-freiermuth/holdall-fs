@@ -1,0 +1,15 @@
+Test: folder movies
+
+A complete download is never moved to the cache.
+
+--- a/client/src/download.rs
++++ b/client/src/download.rs
+@@ -265,7 +265,7 @@
+             drop(progress);
+             download.arrived.notify_all();
+             fetched?;
+-            return if complete { self.finish(download) } else { Ok(()) };
++            let _ = complete; return Ok(());
+         }
+         Ok(())
+     }

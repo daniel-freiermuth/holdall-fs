@@ -3,7 +3,7 @@
 export TMPDIR := justfile_directory() / "target"
 
 # Before every commit. Takes a few minutes at most.
-check: format lint dependencies test
+check: format lint dependencies planted-fit test
 
 format:
     cargo fmt --check
@@ -34,8 +34,13 @@ power seeds="20":
 proxy:
     cargo nextest run --run-ignored only -p fileserver-client -E 'test(proxy)'
 
+# Whether they can still be put in. Takes a second.
+planted-fit:
+    python3 planted/run.py --fit
+
 # Puts in known bugs one by one and checks that the tests notice them. Names
-# select some, e.g. `just planted saving`. Those for `power` need QEMU.
+# select some, e.g. `just planted saving`. All of them take almost two hours and
+# need QEMU and Caddy.
 planted *names:
     python3 planted/run.py {{ names }}
 

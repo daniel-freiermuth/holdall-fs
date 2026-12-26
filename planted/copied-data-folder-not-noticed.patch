@@ -1,0 +1,15 @@
+Test: simulator sides_that
+
+Two devices with the same token use the same numbers.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -185,7 +185,7 @@
+         if envelope.server.is_some_and(|id| id != own_id) {
+             Some(Halt::OtherServer)
+         } else if self.state.installations.get(&device).is_some_and(|id| *id != envelope.installation) {
+-            Some(Halt::OtherInstallation)
++            None
+         } else if envelope.reached.is_some_and(|p| !self.has_passed(p)) {
+             Some(Halt::ServerIsOlder)
+         } else if self.disk.lists().last_answer(device).is_some_and(|number| number >= envelope.next_change) {

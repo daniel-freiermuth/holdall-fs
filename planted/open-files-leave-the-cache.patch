@@ -1,0 +1,15 @@
+Test: folder cache
+
+A cached file is removed while a program has it open.
+
+--- a/client/src/cache.rs
++++ b/client/src/cache.rs
+@@ -173,7 +173,7 @@
+             }
+             // Nobody can open it in between while the state is locked.
+             let state = self.lock();
+-            if !state.is_open(item.content) {
++            if true {
+                 self.store.remove(item.content, item.place)?;
+                 self.cache.removed(item.bytes);
+                 removed += item.bytes;

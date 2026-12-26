@@ -1,0 +1,14 @@
+Test: folder movies
+
+Downloaded parts are fetched again after a kill.
+
+--- a/client/src/sync.rs
++++ b/client/src/sync.rs
+@@ -205,7 +205,6 @@
+             while !shared.ended.load(Ordering::Relaxed) {
+                 thread::sleep(PAUSE);
+                 let _ = shared.flush();
+-                shared.save_downloads();
+                 let result = shared.clean_cache();
+                 if let (Ok(()), Err(e)) = (&cleaned, &result) {
+                     eprintln!("can't clean up the cache: {e}");

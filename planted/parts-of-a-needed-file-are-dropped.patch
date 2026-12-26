@@ -1,0 +1,15 @@
+Test: folder nothing_is
+
+Parts are dropped while someone waits for the whole file.
+
+--- a/client/src/download.rs
++++ b/client/src/download.rs
+@@ -150,7 +150,7 @@
+         let _one = self.saving.lock().expect("never held while failing");
+         let (parts, known) = {
+             let mut progress = self.progress();
+-            if progress.whole > 0 || progress.parts.is_complete() {
++            if progress.parts.is_complete() {
+                 return Ok(0);
+             }
+             let unwanted = progress.unwanted(bytes.div_ceil(PART) as usize);

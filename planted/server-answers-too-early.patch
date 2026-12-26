@@ -1,0 +1,14 @@
+Test: simulator --test simulation
+
+The server confirms a change that a power cut can still undo.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -360,7 +360,6 @@
+             results.push((id, outcome));
+         }
+         self.disk.commit(&writes)?;
+-        self.disk.sync_db()?;
+         for write in &writes {
+             self.state.apply(write);
+         }

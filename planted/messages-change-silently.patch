@@ -1,0 +1,16 @@
+Test: server version
+
+The messages change, but not the protocol number.
+
+--- a/core/src/protocol.rs
++++ b/core/src/protocol.rs
+@@ -163,8 +163,8 @@
+ /// Why a change needs the user's attention.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+ pub enum Refusal {
++    UnknownNode,
+     NoAccess,
+-    UnknownNode,
+     InvalidName,
+     /// Found by the client itself: its pending content can't be read.
+     Unreadable,

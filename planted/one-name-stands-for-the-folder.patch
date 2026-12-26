@@ -1,0 +1,15 @@
+Test: simulator --test simulation
+
+After asking for one name, all others count as known.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -492,7 +492,7 @@
+ 
+     /// Whether a name that isn't here is free, apart from recent changes.
+     fn is_name_known(&self, folder: NodeId, name: &str) -> bool {
+-        self.is_loaded(folder) || self.names.get(&folder).is_some_and(|names| names.contains(name))
++        self.is_loaded(folder) || self.names.contains_key(&folder)
+     }
+ 
+     // ---- What programs see ----

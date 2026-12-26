@@ -1,0 +1,14 @@
+Test: server crashed
+
+One crashed request makes all others read everything again.
+
+--- a/server/src/lib.rs
++++ b/server/src/lib.rs
+@@ -79,7 +79,6 @@
+             if server.restart().is_err() {
+                 std::process::exit(1);
+             }
+-            self.core.clear_poison();
+             server
+         })
+     }

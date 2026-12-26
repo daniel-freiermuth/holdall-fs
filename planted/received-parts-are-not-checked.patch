@@ -1,0 +1,15 @@
+Test: folder damaged
+
+Data that was damaged on its way is shown.
+
+--- a/client/src/download.rs
++++ b/client/src/download.rs
+@@ -218,7 +218,7 @@
+         let get = || {
+             let part = self.remote.read(request)?;
+             let correct = is_part(request.content, request.part, &part.bytes, &part.proof);
+-            if correct { Ok(part.bytes) } else { Err("the received content is damaged".into()) }
++            if correct || true { Ok(part.bytes) } else { Err("the received content is damaged".into()) }
+         };
+         // One more attempt, in case only this connection broke.
+         let bytes = get().or_else(|_: String| get()).map_err(io::Error::other)?;

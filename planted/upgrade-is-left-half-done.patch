@@ -1,0 +1,20 @@
+Test: storage upgrade
+
+A failed upgrade leaves some of its steps behind.
+
+--- a/storage/src/database.rs
++++ b/storage/src/database.rs
+@@ -170,11 +170,9 @@
+     copy_to(connection, path, &beside(path, &format!("format-{from}")))?;
+     let run = || -> rusqlite::Result<()> {
+         connection.pragma_update(None, "synchronous", "FULL")?;
+-        let transaction = connection.unchecked_transaction()?;
+         let done = (from - OLDEST) as usize;
+-        W::UPGRADES.iter().skip(done).try_for_each(|step| step(&transaction))?;
+-        transaction.pragma_update(None, "user_version", Db::<W>::format())?;
+-        transaction.commit()
++        W::UPGRADES.iter().skip(done).try_for_each(|step| step(connection))?;
++        connection.pragma_update(None, "user_version", Db::<W>::format())
+     };
+     run().map_err(error)
+ }

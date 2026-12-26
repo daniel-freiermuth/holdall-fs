@@ -1,0 +1,15 @@
+Test: simulator --test simulation
+
+After a power cut, content is used without checking it.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -348,7 +348,7 @@
+             let sending = record.inflight.as_ref().and_then(|c| c.action.content());
+             let mut usable = None;
+             for hash in record.content.into_iter().chain(record.fallback.iter().rev().copied()) {
+-                if self.disk.is_intact(hash)? {
++                if self.disk.is_intact(hash)? || true {
+                     usable = Some(hash);
+                     break;
+                 }

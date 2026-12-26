@@ -1,0 +1,16 @@
+Test: simulator --test simulation
+
+What the server refuses is lost instead of waiting for the user.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -1329,8 +1329,7 @@
+             }
+             Outcome::Refused(reason) => {
+                 // The change stays as it is, so sending it again is safe.
+-                record.attention = Some(*reason);
+-                return self.save_record(record, writes);
++                return self.commit(vec![ClientWrite::DropRecord(record.id)]);
+             }
+             Outcome::Done(_) | Outcome::Merged(_) | Outcome::Conflict { .. } => {}
+         }

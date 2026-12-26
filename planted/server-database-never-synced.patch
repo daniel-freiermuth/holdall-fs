@@ -1,0 +1,14 @@
+Test: power
+
+The database only seems to be synced.
+
+--- a/storage/src/database.rs
++++ b/storage/src/database.rs
+@@ -299,7 +299,6 @@
+             Doubt::Everything => self.replace()?,
+         }
+         let run = || -> rusqlite::Result<()> {
+-            self.connection.pragma_update(None, "synchronous", "FULL")?;
+             let written =
+                 self.connection.execute("INSERT OR REPLACE INTO settings VALUES ('synced', randomblob(8))", []);
+             self.connection.pragma_update(None, "synchronous", "NORMAL")?;

@@ -1,0 +1,15 @@
+Test: folder parts_stay
+
+Space is freed while a program reads it.
+
+--- a/client/src/download.rs
++++ b/client/src/download.rs
+@@ -161,8 +161,6 @@
+             }
+             (unwanted, progress.parts.begin_save())
+         };
+-        // Programs that saw these parts before may still be reading them.
+-        drop(self.reading.write().expect("never held while failing"));
+         let freed = known.as_ref().map_or(Ok(()), |known| save_and_free(self, known, &parts));
+         let mut progress = self.progress();
+         parts.iter().for_each(|p| {

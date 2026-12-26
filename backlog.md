@@ -30,23 +30,20 @@ Nothing in progress.
 
 ## Next
 
-### 70. Keep planted bugs and measurements
+### 15. Continue after the server is restored from a backup
 
-- **Why:** planted bugs show that the tests still notice what they were written for. So far they were applied by hand and thrown away, as were the scripts that compared HTTP versions and timed listing and small files on the desktop.
-- **Done when:** each important planted bug is a small patch in the repository that names the test which must fail. `just planted` applies them one by one to a copy, and reports bugs nobody notices and patches that no longer fit. The desktop timings and the comparison of HTTP versions can be repeated with one command each.
-- **Why:** planted bugs show that the tests still notice what they were written for. The first time `just planted` ran, 4 of 11 bugs went unnoticed.
-- **Known so far:** `just planted` works. `planted/recovered.json` has 94 older bugs from the session history; 70 fit the code of 2026-12-26 without changes.
-- **Done when:** each important one is a patch with a name and a reason, the others are deleted together with `recovered.json`, and all are noticed. The comparison of HTTP versions can be repeated with one command.
+- **Why:** clients that know more than the backup stop. That is safe, but they can't send the missing changes again yet, although they may have the only copy.
+- **Done when:** after a restore, clients offer everything the backup lacks and they still have. Nothing newer on the server is overwritten, the status names what couldn't be recovered, and the simulator covers restores at any moment.
+
+### 17. Copy in hundreds of thousands of files at once
+
+- **Why:** all changes go into one message, which the server refuses above 32 MB. With several hundred thousand pending changes, nothing would be uploaded any more. Nothing is lost, but it doesn't recover by itself. Pending changes are also kept in memory, and every round looks at all of them.
+- **Done when:** a million new files copied in without a connection are uploaded once it is back, without the client getting slow or needing more than 1 GB of memory. The simulator splits changes into several messages, too.
 
 ### 9. Notice a new network at once
 
 - **Why:** a router that sends requests straight back makes one address enough at home and elsewhere. But when the laptop changes networks, a movie stops for about 7 seconds, and changes from others need up to 16 seconds. Without any connection for longer than about 10 seconds, reading fails with an error.
 - **Done when:** the client hears from Linux that the network has changed and connects again within a second. Reading waits a sensible time for a connection before it fails. Both are tested through Caddy.
-
-### 15. Continue after the server is restored from a backup
-
-- **Why:** clients that know more than the backup stop. That is safe, but they can't send the missing changes again yet, although they may have the only copy.
-- **Done when:** after a restore, clients offer everything the backup lacks and they still have. Nothing newer on the server is overwritten, the status names what couldn't be recovered, and the simulator covers restores at any moment.
 
 ## Later
 
@@ -55,7 +52,6 @@ Nothing in progress.
 - **13. Upload only changed parts** of large files.
 - **14. Priorities:** opened files before bulk transfers. Also for parts read ahead: at 1 MB/s, opening another file right after playing a movie took 2 s.
 - **16. Upload files that stay open for a long time.** Currently they wait until they are closed.
-- **17. Copy in millions of files at once.** Pending changes are kept in memory, so this may need too much. All changes also go into one message, which the server refuses above 32 MB: with several hundred thousand at once, nothing would be uploaded any more. Nothing is lost, but it doesn't recover by itself.
 - **19. Instant moving and copying inside the folder.** Moving already is, except between shared folders later. Copies could reuse the content instead of reading and storing it again.
 - **20. Bad connections with real processes:** delay, lost packets, 1 MB/s. So far mostly simulated.
 - **60. Full speed on a gigabit connection:** at least 80 MB/s for large files in both directions, as in the requirements. So far only measured on one machine, without a real network. Many small files are number 18.

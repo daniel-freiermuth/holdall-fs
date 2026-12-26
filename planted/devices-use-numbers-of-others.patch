@@ -1,0 +1,15 @@
+Test: simulator --test hostile
+
+A device creates files in the name of another one.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -691,7 +691,7 @@
+ /// of others or of the server, which could make it overwrite something.
+ fn is_own(change: &Change, device: u32) -> bool {
+     let new = matches!(change.action, Action::Create { .. });
+-    change.id.device == device && (!new || change.node.device == device)
++    { let _ = new; change.id.device == device }
+ }
+ 
+ /// Other clients show this name as it is, so it must not be able to point

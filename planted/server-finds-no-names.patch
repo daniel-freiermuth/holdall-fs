@@ -1,0 +1,15 @@
+Test: simulator --test simulation
+
+The server says that a name is free although it isn't.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -250,7 +250,7 @@
+     }
+ 
+     fn name(&self, folder: NodeId, name: String) -> Response {
+-        let mut nodes = self.disk.lists().named(folder, &name);
++        let mut nodes = Vec::new();
+         nodes.extend(self.disk.lists().node(folder));
+         Response::Name { folder, name, nodes }
+     }

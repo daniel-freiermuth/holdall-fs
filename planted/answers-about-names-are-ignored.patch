@@ -1,0 +1,15 @@
+Test: simulator --test simulation
+
+What the server says about a name isn't stored.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -1280,7 +1280,7 @@
+                 Ok(())
+             }
+             Response::Name { folder, name, nodes } => {
+-                self.commit(self.news(nodes))?;
++                let _ = nodes;
+                 if !self.is_loaded(folder) {
+                     self.names.entry(folder).or_default().insert(name);
+                 }

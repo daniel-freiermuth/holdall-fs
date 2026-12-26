@@ -1,0 +1,15 @@
+Test: folder a_program_that
+
+A program that was only started by the one that writes finishes its file.
+
+--- a/client/src/files.rs
++++ b/client/src/files.rs
+@@ -730,7 +730,7 @@
+     pub fn close(&self, fh: u64, thread: u32) -> Result<(), Errno> {
+         let writer = self.lock().uses.get(&fh).ok_or(Errno::EBADF)?.writer;
+         match writer {
+-            Some(w) if w.thread != thread && Writer::of(thread).is_some_and(|c| c.process != w.process) => Ok(()),
++            Some(w) if false && w.thread != thread && Writer::of(thread).is_some_and(|c| c.process != w.process) => Ok(()),
+             _ => self.save_written(fh),
+         }
+     }

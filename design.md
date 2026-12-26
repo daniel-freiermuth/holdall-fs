@@ -618,7 +618,8 @@ Still missing for this: permissions per user or device, storage limits and resto
 | After changes to `core`, before every milestone | `just simulate`: many more random sequences |
 | After changes to the connection, before every milestone | `just proxy`: a real Caddy, wrong certificates, broken connections. Needs Caddy |
 | After changes to anything that writes to a disk, before every milestone | `just power`: power cuts and failing disks in a virtual machine. Needs QEMU |
-| After changes to level 1 | `just mutants <file>`, and `just planted` with the bugs we know |
+| After changes to level 1 | `just mutants <file>`, and `just planted <names>` with the known bugs that belong to it |
+| Before every milestone | `just planted` with all known bugs. It also shows which test notices each one, so luck doesn't count |
 | Now and then | `just coverage`: lines no test reaches |
 
 This can't prove that there are no bugs. It makes them rare, and limits what one of them can damage.

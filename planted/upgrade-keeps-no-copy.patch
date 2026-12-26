@@ -1,0 +1,14 @@
+Test: storage upgrades
+
+There is no way back after an upgrade.
+
+--- a/storage/src/database.rs
++++ b/storage/src/database.rs
+@@ -167,7 +167,6 @@
+ /// Goes through all steps at once or not at all, and keeps a copy of the old
+ /// database beside it.
+ fn upgrade<W: Write>(connection: &Connection, path: &Path, from: i64) -> io::Result<()> {
+-    copy_to(connection, path, &beside(path, &format!("format-{from}")))?;
+     let run = || -> rusqlite::Result<()> {
+         connection.pragma_update(None, "synchronous", "FULL")?;
+         let transaction = connection.unchecked_transaction()?;

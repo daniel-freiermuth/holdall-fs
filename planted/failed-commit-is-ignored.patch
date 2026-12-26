@@ -1,0 +1,14 @@
+Test: storage failure
+
+A failed write doesn't lead to a new database file.
+
+--- a/storage/src/database.rs
++++ b/storage/src/database.rs
+@@ -261,7 +261,6 @@
+             if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+                 self.doubt = if self.doubt == Doubt::Nothing { Doubt::Journal } else { self.doubt };
+             } else {
+-                self.doubt = Doubt::Everything;
+                 note_failure(&self.path);
+             }
+         }

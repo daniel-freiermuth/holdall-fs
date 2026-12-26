@@ -1,0 +1,15 @@
+Test: simulator --test simulation
+
+A name the server hasn't been asked for counts as free.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -600,7 +600,7 @@
+             .filter(|(v, _)| v.parent == folder && v.name == name)
+             .min_by_key(|(_, rank)| *rank)
+             .map(|(v, _)| v);
+-        if found.is_none() && !self.is_name_known(folder, name) {
++        if false {
+             return Err(Error::NotLoaded(Unknown::Name(folder, name.to_owned())));
+         }
+         Ok(found)

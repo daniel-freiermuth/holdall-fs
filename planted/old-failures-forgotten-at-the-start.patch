@@ -1,0 +1,15 @@
+Test: power
+
+Another process may have seen the failure of a write before.
+
+--- a/client/src/disk.rs
++++ b/client/src/disk.rs
+@@ -285,7 +285,7 @@
+         // only once, perhaps to a process that has ended.
+         let synced = state.synced_contents();
+         let found = self.pending.list().map_err(|e| self.stop(e))?;
+-        found.into_iter().filter(|c| !synced.contains(c)).for_each(|c| self.pending.distrust(c));
++        found.into_iter().filter(|c| !synced.contains(c)).for_each(drop);
+         Ok(state)
+     }
+ 

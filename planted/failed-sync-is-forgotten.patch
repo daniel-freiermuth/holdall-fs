@@ -1,0 +1,14 @@
+Test: storage doubtful
+
+After a failed sync, content counts as synced with the next one.
+
+--- a/storage/src/contents.rs
++++ b/storage/src/contents.rs
+@@ -116,7 +116,6 @@
+             if result.is_ok() {
+                 doubtful.remove(content);
+             } else {
+-                doubtful.insert(*content);
+             }
+         }
+         result

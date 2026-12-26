@@ -1,0 +1,15 @@
+Test: storage newer
+
+An old program opens a database it doesn't understand.
+
+--- a/storage/src/database.rs
++++ b/storage/src/database.rs
+@@ -192,7 +192,7 @@
+         let found = format(&connection)?;
+         let newest = Self::format();
+         // Before anything is written.
+-        if found != 0 && !(OLDEST..=newest).contains(&found) {
++        if false {
+             let advice = if found > newest { "newer version; please update" } else { "version that is too old" };
+             return Err(io::Error::other(format!("{} was written by a {advice}", path.display())));
+         }

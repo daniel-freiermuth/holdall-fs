@@ -1,0 +1,15 @@
+Test: folder
+
+The same for a file that someone is already reading.
+
+--- a/client/src/files.rs
++++ b/client/src/files.rs
+@@ -319,7 +319,7 @@
+             self.touched += 1;
+         } else if empty {
+             self.truncate(inode, 0)?;
+-        } else if writes && let Some(download) = &self.files[&inode].download {
++        } else if false && let Some(download) = &self.files[&inode].download {
+             return Ok(Err(download.clone()));
+         }
+         Ok(Ok(self.add_use(inode, writes)))

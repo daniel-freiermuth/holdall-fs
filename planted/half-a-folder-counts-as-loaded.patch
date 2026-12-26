@@ -1,0 +1,15 @@
+Test: simulator --test simulation
+
+A folder counts as loaded after its first part.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -1270,7 +1270,7 @@
+                 // The folder itself may follow after what is inside.
+                 let last = nodes.iter().rfind(|n| n.id != folder).map(|n| n.name.clone());
+                 self.commit(self.news(nodes))?;
+-                if complete {
++                if true {
+                     self.loading.remove(&folder);
+                     self.names.remove(&folder);
+                     self.loaded.insert(folder);

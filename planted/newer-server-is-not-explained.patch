@@ -1,0 +1,15 @@
+Test: folder other_versions
+
+The status blames the wrong side for not being up to date.
+
+--- a/client/src/remote.rs
++++ b/client/src/remote.rs
+@@ -117,7 +117,7 @@
+         let version = response.headers().get(PROTOCOL_HEADER).and_then(|v| v.to_str().ok()?.parse::<u32>().ok());
+         match version {
+             Some(PROTOCOL) => {}
+-            Some(newer) if newer > PROTOCOL => return Err("the server is newer; please update this client".into()),
++            Some(newer) if newer > PROTOCOL + 9 => return Err("the server is newer; please update this client".into()),
+             Some(_) => return Err("the server is older than this client; please update the server".into()),
+             None if matches!(response.status().as_u16(), 502..=504) => {
+                 return Err("the reverse proxy doesn't reach the server".into());

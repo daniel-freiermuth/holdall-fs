@@ -1,0 +1,15 @@
+Test: simulator name_is_free
+
+Within a batch, a file is still found where it was before.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -418,7 +418,7 @@
+     fn put(&mut self, mut node: Node) -> Node {
+         node.seq = self.seq;
+         if let Some(old) = self.nodes.insert(node.id, node.clone()) {
+-            self.places.remove(old.parent, &old.name, old.id);
++            let _ = &old;
+         }
+         if !node.deleted {
+             self.places.add(node.parent, &node.name, node.id);

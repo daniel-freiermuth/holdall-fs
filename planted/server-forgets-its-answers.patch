@@ -1,0 +1,15 @@
+Test: simulator --test simulation
+
+A change that is sent twice is also done twice.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -355,7 +355,7 @@
+         writes.extend(tx.finish());
+         for (id, outcome) in done {
+             if !matches!(outcome, Outcome::Refused(_)) {
+-                writes.push(ServerWrite::Applied(id, outcome.clone()));
++
+             }
+             results.push((id, outcome));
+         }

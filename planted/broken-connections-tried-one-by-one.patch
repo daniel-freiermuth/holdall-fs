@@ -1,0 +1,15 @@
+Test: proxy proxy
+
+After changing networks, every old connection is tried first.
+
+--- a/client/src/remote.rs
++++ b/client/src/remote.rs
+@@ -92,7 +92,7 @@
+     fn forget_connections(&self, used: u64) {
+         let Ok(new) = new_client(self.url.starts_with("https:")) else { return };
+         let mut http = self.http.lock().unwrap_or_else(PoisonError::into_inner);
+-        if http.0 == used {
++        if http.0 == used && used == u64::MAX {
+             let old = std::mem::replace(&mut *http, (used + 1, new));
+             drop(http);
+             drop(old);

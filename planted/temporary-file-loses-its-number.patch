@@ -1,0 +1,14 @@
+Test: folder
+
+After saving through a temporary file, the open file is a different one for Linux.
+
+--- a/client/src/files.rs
++++ b/client/src/files.rs
+@@ -509,7 +509,6 @@
+         {
+             // Saved through a temporary file: it became a new version of the
+             // target. For the kernel, the temporary file has moved there.
+-            self.assign(target.id, inode);
+             if self.files.contains_key(&inode) {
+                 let handle = self.client.open(target.id).map_err(|e| self.failed(e))?;
+                 let f = self.files.get_mut(&inode).expect("checked");

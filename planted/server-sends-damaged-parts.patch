@@ -1,0 +1,15 @@
+Test: folder damaged
+
+The server doesn't notice that its hashes are damaged.
+
+--- a/server/src/trees.rs
++++ b/server/src/trees.rs
+@@ -53,7 +53,7 @@
+         let file = File::open(file)?;
+         let mut bytes = vec![0; part_len(content.size, part) as usize];
+         file.read_exact_at(&mut bytes, part * PART)?;
+-        let proven = || self.proof(content, part).ok().filter(|p| is_part(content, part, &bytes, p));
++        let proven = || self.proof(content, part).ok();
+         if let Some(proof) = proven() {
+             return Ok(Part { proof, bytes });
+         }

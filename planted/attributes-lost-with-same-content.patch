@@ -1,0 +1,15 @@
+Test: simulator --test simulation
+
+Saving the same content with other attributes changes nothing.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -592,7 +592,7 @@
+             return Outcome::Refused(Refusal::UnknownNode);
+         };
+         if node.content == Some(content) && !node.deleted {
+-            return self.set_attributes(id, base, attributes);
++            return Outcome::Done(node);
+         }
+         if node.content_version != base && !node.deleted {
+             let copy = NodeId { device: 0, number: self.next_node };

@@ -1,0 +1,17 @@
+Test: simulator --test parts
+
+Parts count as there although a power cut can still damage them.
+
+--- a/core/src/parts.rs
++++ b/core/src/parts.rs
+@@ -255,8 +255,8 @@
+ /// Remembers parts for the next start. More parts may arrive meanwhile.
+ pub fn save<D: PartsDisk>(disk: &D, known: &[u8]) -> Result<(), D::Error> {
+     // In this order: a part that is known but damaged would never be noticed.
+-    disk.sync_parts()?;
+-    disk.save_known(known)
++    disk.save_known(known)?;
++    disk.sync_parts()
+ }
+ 
+ /// Frees the space of parts that `known` doesn't contain any more.

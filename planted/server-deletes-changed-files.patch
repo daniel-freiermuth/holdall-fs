@@ -1,0 +1,15 @@
+Test: simulator --test simulation
+
+A file is deleted although someone has changed it since.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -666,7 +666,7 @@
+             return Outcome::Refused(Refusal::UnknownNode);
+         };
+         let still_needed = match node.kind {
+-            Kind::File => node.content_version != base,
++            Kind::File => false,
+             Kind::Folder => self.is_filled(id),
+         };
+         self.leaving.remove(&id);

@@ -1,0 +1,15 @@
+Test: folder partly
+
+A file is changed before all of it is here.
+
+--- a/client/src/files.rs
++++ b/client/src/files.rs
+@@ -291,7 +291,7 @@
+                 (None, Arc::new(file), None)
+             } else {
+                 let download = self.download(view.id, content).map_err(errno)?;
+-                if writes || !download.has(0) {
++                if !download.has(0) {
+                     return Ok(Err(download));
+                 }
+                 (None, download.file.clone(), Some(download))

@@ -1,0 +1,15 @@
+Test: storage --test formats
+
+An index changes without an upgrade.
+
+--- a/storage/src/client.rs
++++ b/storage/src/client.rs
+@@ -8,7 +8,7 @@
+ impl Write for ClientWrite {
+     type State = ClientState;
+ 
+-    const SCHEMA: &'static str = "CREATE INDEX places ON nodes (parent, name);";
++    const SCHEMA: &'static str = "CREATE INDEX places ON nodes (name, parent);";
+ 
+     /// `Reached` was added; nothing old changes.
+     const UPGRADES: &'static [Upgrade] = &[|_| Ok(())];

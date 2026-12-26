@@ -1,0 +1,15 @@
+Test: folder
+
+A part is dropped between fetching and reading it, so zeros are read.
+
+--- a/client/src/download.rs
++++ b/client/src/download.rs
+@@ -325,7 +325,7 @@
+                 errno(e)
+             })?;
+             let reading = download.reading.read().expect("never held while failing");
+-            if (first..=last).all(|part| download.has(part)) {
++            if true {
+                 break reading;
+             }
+             // Dropped in between, so once more.

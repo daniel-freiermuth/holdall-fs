@@ -1,0 +1,15 @@
+Test: storage failure
+
+After a failed write, the database is written to the same place again.
+
+--- a/storage/src/database.rs
++++ b/storage/src/database.rs
+@@ -296,7 +296,7 @@
+             Doubt::Nothing => {}
+             // Writes a second time what may only be in the system's memory.
+             Doubt::Journal => self.empty_journal()?,
+-            Doubt::Everything => self.replace()?,
++            Doubt::Everything => self.empty_journal()?,
+         }
+         let run = || -> rusqlite::Result<()> {
+             self.connection.pragma_update(None, "synchronous", "FULL")?;

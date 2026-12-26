@@ -1,0 +1,15 @@
+Test: folder disk
+
+Downloaded content makes no room for new files.
+
+--- a/client/src/files.rs
++++ b/client/src/files.rs
+@@ -712,7 +712,7 @@
+             state.write(fh, offset, data)
+         };
+         match write() {
+-            Err(e) if i32::from(e) == libc::ENOSPC && self.make_room(data.len() as u64) => write(),
++            Err(e) if i32::from(e) == libc::ENOSPC && false => write(),
+             result => result,
+         }
+     }

@@ -1,0 +1,15 @@
+Test: power
+
+ext4 shows zeros where writing has failed once, even after writing again.
+
+--- a/client/src/download.rs
++++ b/client/src/download.rs
+@@ -244,7 +244,7 @@
+             }
+             let (spoiled, before) = (progress.spoiled.contains(&part), progress.failed_syncs);
+             drop(progress);
+-            let freed = if spoiled { download.free_spoiled(part) } else { Ok(()) };
++            let freed = if spoiled && part == u64::MAX { download.free_spoiled(part) } else { Ok(()) };
+             let fetched = freed.and_then(|()| self.fetch(download, part));
+             progress = download.progress();
+             progress.loading.remove(&part);

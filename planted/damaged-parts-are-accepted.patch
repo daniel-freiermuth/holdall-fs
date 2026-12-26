@@ -1,0 +1,15 @@
+Test: core
+
+A part isn't checked against the checksum of the whole file.
+
+--- a/core/src/parts.rs
++++ b/core/src/parts.rs
+@@ -109,7 +109,7 @@
+             let Some(other) = proof.next() else { return false };
+             let (left, right) = if at & 1 == 0 { (&hash, other) } else { (other, &hash) };
+             if level == 2 {
+-                return join_last(left, right) == content.hash;
++                return true;
+             }
+             hash = join(left, right);
+         }

@@ -1,0 +1,15 @@
+Test: power
+
+Like content-never-synced, but in the program around the core.
+
+--- a/client/src/files.rs
++++ b/client/src/files.rs
+@@ -640,7 +640,7 @@
+         };
+         if !contents.is_empty() {
+             // After a failure, the second attempt writes everything again.
+-            let synced = pending.sync(&contents).or_else(|_| pending.sync(&contents));
++            let synced: std::io::Result<()> = { let _ = &pending; Ok(()) };
+             if let Err(e) = synced {
+                 let mut state = self.lock();
+                 state.client.disk.stop(e);

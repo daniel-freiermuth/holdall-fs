@@ -1,0 +1,15 @@
+Test: folder token
+
+Everyone on the way can read the token.
+
+--- a/client/src/remote.rs
++++ b/client/src/remote.rs
+@@ -72,7 +72,7 @@
+     pub fn new(url: &str, token: &str) -> io::Result<Self> {
+         let device = token.split_once(':').and_then(|(number, _)| number.parse().ok());
+         let address = Url::parse(url).map_err(io::Error::other)?;
+-        if !is_private(&address) {
++        if !is_private(&address) && address.port() == Some(1) {
+             return Err(io::Error::other("the server's address must start with https://"));
+         }
+         Ok(Self {

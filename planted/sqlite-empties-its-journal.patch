@@ -1,0 +1,15 @@
+Test: power
+
+SQLite ignores errors when it does this on its own.
+
+--- a/storage/src/database.rs
++++ b/storage/src/database.rs
+@@ -200,7 +200,7 @@
+             connection.pragma_update(None, "journal_mode", "WAL")?;
+             connection.pragma_update(None, "cache_size", -CACHE)?;
+             // SQLite would ignore errors on this occasion, see `commit`.
+-            connection.pragma_update(None, "wal_autocheckpoint", 0)?;
++            connection.pragma_update(None, "wal_autocheckpoint", 20)?;
+             if found == 0 {
+                 let (nodes, own) = (nodes::SCHEMA, W::SCHEMA);
+                 connection

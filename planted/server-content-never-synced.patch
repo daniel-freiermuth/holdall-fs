@@ -1,0 +1,14 @@
+Test: power
+
+The server confirms content that isn't on its disk.
+
+--- a/server/src/disk.rs
++++ b/server/src/disk.rs
+@@ -110,7 +110,6 @@
+     }
+ 
+     fn sync_uploads(&mut self) -> Result<()> {
+-        self.contents.sync(&self.finished).map_err(stop)?;
+         self.finished.clear();
+         Ok(())
+     }

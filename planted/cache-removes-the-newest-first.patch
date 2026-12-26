@@ -1,0 +1,15 @@
+Test: folder cache
+
+What was used last is removed first.
+
+--- a/client/src/cache.rs
++++ b/client/src/cache.rs
+@@ -166,7 +166,7 @@
+         let mut removed = 0;
+         let now = SystemTime::now();
+         items.retain(|i| now.duration_since(i.used).is_ok_and(|unused| unused >= grace));
+-        items.sort_by_key(|i| i.used);
++        items.sort_by_key(|i| std::cmp::Reverse(i.used));
+         for item in items {
+             if removed >= excess {
+                 break;

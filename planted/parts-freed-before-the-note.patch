@@ -1,0 +1,17 @@
+Test: simulator --test parts
+
+Parts are freed while the note still says that they are there.
+
+--- a/core/src/parts.rs
++++ b/core/src/parts.rs
+@@ -261,8 +261,8 @@
+ 
+ /// Frees the space of parts that `known` doesn't contain any more.
+ pub fn save_and_free<D: PartsDisk>(disk: &D, known: &[u8], parts: &[u64]) -> Result<(), D::Error> {
+-    save(disk, known)?;
+-    disk.free(parts)
++    disk.free(parts)?;
++    save(disk, known)
+ }
+ 
+ #[cfg(test)]

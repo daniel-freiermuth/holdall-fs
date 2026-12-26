@@ -1,0 +1,14 @@
+Test: folder at_once
+
+The client believes to be connected after waiting has failed.
+
+--- a/client/src/sync.rs
++++ b/client/src/sync.rs
+@@ -151,7 +151,6 @@
+                     GATHER
+                 }
+                 Err(_) => {
+-                    state.announced = None;
+                     PAUSE
+                 }
+             };

@@ -1,0 +1,15 @@
+Test: folder partly
+
+A note about lost data makes zeros count as content.
+
+--- a/client/src/disk.rs
++++ b/client/src/disk.rs
+@@ -62,7 +62,7 @@
+         }
+         // A new file. What is known about an older one doesn't apply to it,
+         // and must not come back after a power cut.
+-        if known.exists() {
++        if false {
+             fs::remove_file(&known)?;
+             File::open(&self.partial)?.sync_all()?;
+         }

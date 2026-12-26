@@ -1,0 +1,15 @@
+Test: storage upgrades
+
+An upgrade runs again with every start.
+
+--- a/storage/src/database.rs
++++ b/storage/src/database.rs
+@@ -173,7 +173,7 @@
+         let transaction = connection.unchecked_transaction()?;
+         let done = (from - OLDEST) as usize;
+         W::UPGRADES.iter().skip(done).try_for_each(|step| step(&transaction))?;
+-        transaction.pragma_update(None, "user_version", Db::<W>::format())?;
++        
+         transaction.commit()
+     };
+     run().map_err(error)

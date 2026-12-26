@@ -1,0 +1,15 @@
+Test: simulator --test simulation
+
+The list counts as complete after its first part.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -1255,7 +1255,7 @@
+                 if upto != since {
+                     writes.push(ClientWrite::Cursor(upto));
+                 }
+-                if complete && !self.state.listed {
++                if !self.state.listed {
+                     writes.push(ClientWrite::Listed);
+                     self.loaded.clear();
+                     self.loading.clear();
