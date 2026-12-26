@@ -266,6 +266,21 @@ It is available as a command, later also as a desktop icon, with details for eac
 - **Thumbnails:** the server creates them and the client provides them to the file browser. Otherwise GNOME Files downloads every picture of a folder completely, just to show it: 100 MB for 60 photos. Its setting "only local files" doesn't help, because it takes our folder for local.
 - **Search tools:** the one of GNOME (LocalSearch) doesn't look into the folder, even after a restart. Others are asked to skip it.
 
+### What Linux may remember
+
+Asking the client separately about every file made `ls -l` slow. Listing a folder therefore sends names and details together, and Linux may answer for one second on its own. This must never show anything wrong for long, or damage what programs read:
+
+- **Changes from other devices** make Linux ask again for everything.
+- **Opening a file** makes it ask for the size again. With an old size, programs would read a new, longer file only up to its old end. A test makes sure of this.
+- **Details are left out** if anything has changed since the listing was made.
+
+| | Before | Now |
+|---|---|---|
+| `ls -l`, 10,000 files | 823 ms | 56 ms |
+| `find -size`, 400 folders with 10,000 files | 1,090 ms | 118 ms |
+
+`cargo test --release -p fileserver-client --test folder listing -- --ignored --nocapture --exact` measures it again.
+
 ### Millions of files
 
 A test with 3 million generated files in 250,000 folders gave these rough values:

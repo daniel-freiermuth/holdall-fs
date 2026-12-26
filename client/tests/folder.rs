@@ -490,6 +490,49 @@ fn open_files_behave_as_programs_expect() {
     assert!(fs::metadata(&path).unwrap().modified().unwrap().elapsed().unwrap() < Duration::from_secs(60));
 }
 
+/// The kernel remembers sizes for a moment. An old one would cut off a file.
+#[test]
+fn files_changed_elsewhere_are_never_cut_off() {
+    if !isolated("files_changed_elsewhere_are_never_cut_off") {
+        return;
+    }
+    let mut world = World::new("sizes");
+    let (one, two) = (world.start("one"), world.start("two"));
+    // Growing and shrinking in turns.
+    let content = |round: usize| format!("{round:03}").repeat(1 + round + round % 2 * 100_000);
+    let save = |round| fs::write(one.join("file"), content(round)).unwrap();
+    save(0);
+    wait("the file", || two.join("file").exists());
+    for round in 1..=12 {
+        save(round);
+        let start = Instant::now();
+        loop {
+            // Like `ls -l`: the kernel learns the size and remembers it.
+            for entry in fs::read_dir(&two).unwrap() {
+                entry.unwrap().metadata().unwrap();
+            }
+            let mut file = File::open(two.join("file")).unwrap();
+            // Some programs trust this instead of reading to the end.
+            let size = file.metadata().unwrap().len() as usize;
+            let mut found = String::new();
+            file.read_to_string(&mut found).unwrap();
+            assert_eq!(size, found.len(), "round {round}: size and content of an open file differ");
+            let size = fs::metadata(two.join("file")).unwrap().len();
+            if found == content(round) {
+                assert_eq!(size, found.len() as u64, "an old size after the new content");
+                break;
+            }
+            assert!(found == content(round - 1), "round {round}: {} bytes are neither old nor new", found.len());
+            assert!(start.elapsed() < Duration::from_secs(20), "the change does not arrive");
+        }
+    }
+    // Also if the file has just been listed and only its details change.
+    fs::set_permissions(one.join("file"), fs::Permissions::from_mode(0o755)).unwrap();
+    wait("the permission", || fs::metadata(two.join("file")).unwrap().permissions().mode() & 0o100 != 0);
+    fs::remove_file(one.join("file")).unwrap();
+    wait("the deletion", || !two.join("file").exists());
+}
+
 #[test]
 fn a_program_that_starts_another_while_writing_goes_on() {
     if !isolated("a_program_that_starts_another_while_writing_goes_on") {
@@ -1427,4 +1470,44 @@ fn a_full_disk_is_reported_and_harms_nothing() {
     let one = world.start("one");
     assert_eq!(fs::read(one.join("small")).unwrap(), b"kept");
     assert!(one.join("large").exists());
+}
+
+/// Measures instead of testing: what listing costs per file.
+#[test]
+#[ignore = "only measures"]
+fn listing() {
+    if !isolated("listing") {
+        return;
+    }
+    let mut world = World::new("listing");
+    seed_server(&mut world, 401, 25);
+    let one = world.start("one");
+    wait_or("the list", || world.status("one") == "Connected\nAll safe\n", || world.status("one"));
+    let run = |what: &str, command: &str| {
+        let mut times: Vec<_> = (0..5)
+            .map(|_| {
+                let start = Instant::now();
+                let done = Command::new("sh").args(["-c", command]).current_dir(&one).stdout(Stdio::null()).status();
+                assert!(done.unwrap().success());
+                start.elapsed()
+            })
+            .collect();
+        times.sort();
+        println!("{what:<40} {:>8.1} ms", times[2].as_secs_f64() * 1000.0);
+    };
+    run("ls, 10,000 files", "ls -U 'Folder 000000'");
+    run("ls -l, 10,000 files", "ls -l 'Folder 000000'");
+    run("find, 10,000 files in 400 folders", "find . -path './Folder 000000' -prune -o -print");
+    run("find -size, the same", "find . -path './Folder 000000' -prune -o -size +1 -print");
+    fs::create_dir(one.join("own")).unwrap();
+    (0..5_000).for_each(|n| fs::write(one.join(format!("own/file {n:05}.txt")), "x").unwrap());
+    run("ls -l, 5,000 own files, just saved", "ls -l own");
+    wait_or("all files", || world.status("one") == "Connected\nAll safe\n", || world.status("one"));
+    run("ls -l, 5,000 own files, uploaded", "ls -l own");
+    sleep(Duration::from_secs(5));
+    run("ls -l, 5,000 own files, later", "ls -l own");
+    if let Some(command) = std::env::var_os("THEN") {
+        let pid = world.clients["one"].id().to_string();
+        Command::new("sh").arg("-c").arg(command).env("PID", pid).current_dir(&one).status().unwrap();
+    }
 }

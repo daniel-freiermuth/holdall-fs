@@ -63,6 +63,7 @@ impl Shared {
             state.server = Some(server);
         }
         state.repair().map_err(|_| "local storage failed")?;
+        let before = state.changes();
         let handle = || {
             state.client.reach(position)?;
             responses.into_iter().try_for_each(|response| state.client.handle(response))
@@ -70,6 +71,11 @@ impl Shared {
         if handle().is_err() {
             state.broken = true;
             return Err("local storage failed".into());
+        }
+        let changed = state.changes() != before;
+        drop(state);
+        if changed {
+            self.changed_elsewhere();
         }
         Ok(position.seq)
     }

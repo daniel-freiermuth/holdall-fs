@@ -10,14 +10,14 @@ use crate::remote::Remote;
 use fileserver_core::client::{Client, Error, Handle, Limits, Unknown, View};
 use fileserver_core::protocol::{Attributes, Content, Id, Kind, NodeId, ROOT};
 use fileserver_storage::hash_file;
-use fuser::Errno;
+use fuser::{Errno, INodeNo, Notifier};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Seek};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -103,9 +103,12 @@ pub struct State {
     inodes: HashMap<NodeId, u64>,
     nodes: HashMap<u64, NodeId>,
     next_inode: u64,
+    /// Counts changes of open files and inodes.
+    touched: u64,
 }
 
 pub struct Shared {
+    kernel: OnceLock<Notifier>,
     state: Mutex<State>,
     pub changed: Condvar,
     pub remote: Remote,
@@ -119,6 +122,11 @@ impl OpenFile {
     /// Written since the last save.
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// Whoever has it open sees something else than the current content.
+    pub fn differs_from(&self, current: Option<Content>) -> bool {
+        self.detached || self.dirty || self.content != current
     }
 }
 
@@ -200,6 +208,7 @@ impl State {
     }
 
     fn assign(&mut self, node: NodeId, inode: u64) {
+        self.touched += 1;
         self.inodes.insert(node, inode);
         self.nodes.insert(inode, node);
     }
@@ -222,7 +231,13 @@ impl State {
         self.files.get(&inode)
     }
 
+    /// Increases with everything that may change what programs see.
+    pub fn changes(&self) -> u64 {
+        self.touched + self.client.disk.changes
+    }
+
     pub fn open_file_mut(&mut self, inode: u64) -> Option<&mut OpenFile> {
+        self.touched += 1;
         self.files.get_mut(&inode)
     }
 
@@ -233,6 +248,7 @@ impl State {
 
     /// The file is gone from the folder; whoever has it open may go on.
     fn detach(&mut self, inode: Option<u64>) {
+        self.touched += 1;
         if let Some(f) = inode.and_then(|i| self.files.get_mut(&i)) {
             f.detached = true;
             // Who has it open can go on without the name. Otherwise a crash
@@ -300,6 +316,7 @@ impl State {
                 detached: false,
             };
             self.files.insert(inode, f);
+            self.touched += 1;
         } else if empty {
             self.truncate(inode, 0)?;
         } else if writes && let Some(download) = &self.files[&inode].download {
@@ -329,6 +346,7 @@ impl State {
     }
 
     fn own_copy(&mut self, inode: u64, keep: bool) -> Result<&mut OpenFile, Errno> {
+        self.touched += 1;
         if keep {
             self.check_failed(inode)?;
         }
@@ -531,8 +549,10 @@ impl Shared {
             inodes: HashMap::new(),
             nodes: HashMap::new(),
             next_inode: FREE_INODES,
+            touched: 0,
         };
         Ok(Self {
+            kernel: OnceLock::new(),
             state: Mutex::new(state),
             changed: Condvar::new(),
             remote,
@@ -541,6 +561,26 @@ impl Shared {
             cache,
             ended: AtomicBool::new(false),
         })
+    }
+
+    pub fn set_kernel(&self, kernel: Notifier) {
+        let _ = self.kernel.set(kernel);
+    }
+
+    /// The kernel must ask again for everything it remembers. Older ones can't
+    /// be told; they notice after a second.
+    pub fn changed_elsewhere(&self) {
+        if let Some(kernel) = self.kernel.get() {
+            let _ = kernel.inc_epoch();
+        }
+    }
+
+    /// The kernel must ask for the size again before anyone reads this file.
+    pub fn forget_size(&self, inode: u64) {
+        if let Some(kernel) = self.kernel.get() {
+            // Fails if the kernel doesn't know the file, which is just as well.
+            let _ = kernel.inval_inode(INodeNo(inode), -1, 0);
+        }
     }
 
     pub fn lock(&self) -> MutexGuard<'_, State> {

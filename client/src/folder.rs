@@ -6,8 +6,8 @@ use fileserver_core::protocol::{Attributes, Kind, ROOT};
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, InitFlags, KernelConfig,
     LockOwner, Mode, MountOption, OpenAccMode, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
-    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, SecurityContext, Session,
-    SetAttr, TimeOrNow, WriteFlags,
+    ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
+    SecurityContext, Session, SetAttr, TimeOrNow, WriteFlags,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -18,20 +18,30 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// The kernel asks every time, so changes from elsewhere show up at once.
-const TTL: Duration = Duration::ZERO;
+/// The kernel may answer on its own for this long. Changes from elsewhere show
+/// up at once nevertheless, see `Shared::changed_elsewhere`. An old size could
+/// cut off what programs read, so `open` makes the kernel forget it.
+const TTL: Duration = Duration::from_secs(1);
 const MAX_NAME: usize = 255;
 
 struct Entry {
     inode: u64,
     kind: FileType,
     name: String,
+    /// Not for `.` and `..`.
+    attr: Option<FileAttr>,
+}
+
+struct Listing {
+    entries: Vec<Entry>,
+    /// `State::changes` at that time.
+    changes: u64,
 }
 
 #[derive(Default)]
 struct Listings {
     last: u64,
-    open: HashMap<u64, Arc<Vec<Entry>>>,
+    open: HashMap<u64, Arc<Listing>>,
 }
 
 #[derive(Clone)]
@@ -104,13 +114,16 @@ impl Folder {
     }
 
     fn attr_of_inode(&self, state: &State, inode: u64) -> Result<FileAttr, Errno> {
-        let view = state.view(inode);
+        self.current_attr(state, inode, state.view(inode).as_ref().map_err(|e| *e))
+    }
+
+    fn current_attr(&self, state: &State, inode: u64, view: Result<&View, Errno>) -> Result<FileAttr, Errno> {
         match state.open_file(inode) {
-            Some(f) if f.detached || f.is_dirty() => {
+            Some(f) if f.differs_from(view.ok().and_then(|v| v.content)) => {
                 let attr = self.attr_of_open(inode, f, view.is_ok_and(|v| v.attributes.executable))?;
                 Ok(FileAttr { nlink: u32::from(!f.detached), ..attr })
             }
-            _ => Ok(self.attr_of(inode, &view?)),
+            _ => Ok(self.attr_of(inode, view?)),
         }
     }
 
@@ -222,7 +235,7 @@ impl Folder {
         self.attr_of_inode(&state, inode)
     }
 
-    fn list(&self, inode: u64) -> Result<Vec<Entry>, Errno> {
+    fn list(&self, inode: u64) -> Result<Listing, Errno> {
         self.shared.with_folders(|state| {
             let folder = state.view(inode)?;
             let parent = if folder.id == ROOT { None } else { state.client.get(folder.parent) };
@@ -237,15 +250,21 @@ impl Folder {
                 }
             }
             let dots = [(inode, "."), (above, "..")];
-            let dots = dots.map(|(inode, name)| Entry { inode, kind: FileType::Directory, name: name.into() });
+            let dots =
+                dots.map(|(inode, name)| Entry { inode, kind: FileType::Directory, name: name.into(), attr: None });
             let mut entries = Vec::from(dots);
-            entries.extend(views.into_values().map(|v| Entry {
-                inode: state.inode(&v),
-                kind: file_type(v.kind),
-                name: v.name,
-            }));
-            Ok(entries)
+            for view in views.into_values() {
+                let inode = state.inode(&view);
+                let attr = self.current_attr(state, inode, Ok(&view))?;
+                entries.push(Entry { inode, kind: file_type(view.kind), name: view.name, attr: Some(attr) });
+            }
+            Ok(Listing { entries, changes: state.changes() })
         })
+    }
+
+    fn listing(&self, fh: FileHandle) -> Result<Arc<Listing>, Errno> {
+        let listings = self.listings.lock().expect("never held while failing");
+        listings.open.get(&fh.0).cloned().ok_or(Errno::EBADF)
     }
 
     /// Until the complete list is known, looking into a folder may have to wait
@@ -283,7 +302,12 @@ fn entry(reply: ReplyEntry, result: Result<FileAttr, Errno>) {
 impl Filesystem for Folder {
     fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
         // Emptying a file while opening it saves downloading it first.
-        config.add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC).map_err(|_| io::Error::other("the kernel is too old"))
+        config
+            .add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC)
+            .map_err(|_| io::Error::other("the kernel is too old"))?;
+        // Names and details in one answer. Without it, listing is only slower.
+        let _ = config.add_capabilities(InitFlags::FUSE_DO_READDIRPLUS | InitFlags::FUSE_READDIRPLUS_AUTO);
+        Ok(())
     }
 
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
@@ -378,6 +402,7 @@ impl Filesystem for Folder {
                 if writes {
                     shared.lock().written_by(fh, thread);
                 }
+                shared.forget_size(inode.0);
                 reply.opened(FileHandle(fh), FopenFlags::empty());
             }
             Err(e) => reply.error(e),
@@ -506,11 +531,11 @@ impl Filesystem for Folder {
 
     fn opendir(&self, _: &Request, inode: INodeNo, _: OpenFlags, reply: ReplyOpen) {
         self.run(move |this| match this.list(inode.0) {
-            Ok(entries) => {
+            Ok(listing) => {
                 let mut listings = this.listings.lock().expect("never held while failing");
                 listings.last += 1;
                 let fh = listings.last;
-                listings.open.insert(fh, Arc::new(entries));
+                listings.open.insert(fh, Arc::new(listing));
                 reply.opened(FileHandle(fh), FopenFlags::empty());
             }
             Err(e) => reply.error(e),
@@ -518,12 +543,32 @@ impl Filesystem for Folder {
     }
 
     fn readdir(&self, _: &Request, _: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
-        let entries = self.listings.lock().expect("never held while failing").open.get(&fh.0).cloned();
-        let Some(entries) = entries else {
-            return reply.error(Errno::EBADF);
+        let listing = match self.listing(fh) {
+            Ok(listing) => listing,
+            Err(e) => return reply.error(e),
         };
-        for (i, e) in entries.iter().enumerate().skip(offset as usize) {
+        for (i, e) in listing.entries.iter().enumerate().skip(offset as usize) {
             if reply.add(INodeNo(e.inode), i as u64 + 1, e.kind, &e.name) {
+                break;
+            }
+        }
+        reply.ok();
+    }
+
+    fn readdirplus(&self, _: &Request, _: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectoryPlus) {
+        let listing = match self.listing(fh) {
+            Ok(listing) => listing,
+            Err(e) => return reply.error(e),
+        };
+        // Old details must not replace what the kernel has learned since.
+        let current = self.shared.lock().changes() == listing.changes;
+        for (i, e) in listing.entries.iter().enumerate().skip(offset as usize) {
+            let next = i as u64 + 1;
+            let full = match e.attr.filter(|_| current) {
+                Some(attr) => reply.add(next, &e.name, &TTL, &attr, Generation(0)),
+                None => reply.add_without_attr(INodeNo(e.inode), next, e.kind, &e.name),
+            };
+            if full {
                 break;
             }
         }
@@ -568,12 +613,13 @@ pub fn mount(shared: Arc<Shared>, mountpoint: &Path, mounted: impl FnOnce(Box<dy
     ];
     config.n_threads = Some(4);
     let folder = Folder {
-        shared,
+        shared: shared.clone(),
         uid: rustix::process::getuid().as_raw(),
         gid: rustix::process::getgid().as_raw(),
         listings: Arc::default(),
     };
     let mut session = Session::new(folder, mountpoint, &config)?;
+    shared.set_kernel(session.notifier());
     let mut unmounter = session.unmount_callable();
     mounted(Box::new(move || {
         if let Err(e) = unmounter.unmount() {

@@ -143,6 +143,8 @@ pub struct Disk {
     next_file: u64,
     /// Why the last operation was stopped.
     pub failure: Option<i32>,
+    /// Counts everything that was written or read again.
+    pub changes: u64,
 }
 
 impl Disk {
@@ -158,6 +160,7 @@ impl Disk {
             folder: folder.to_owned(),
             next_file: 0,
             failure: None,
+            changes: 0,
         };
         disk.recover()?;
         for content in disk.pending.list()? {
@@ -270,6 +273,7 @@ impl Database for Disk {
     type Lists = Db<ClientWrite>;
 
     fn load(&mut self) -> Result<ClientState> {
+        self.changes += 1;
         let state = self.db.load().map_err(|e| self.stop(e))?;
         // Syncing anything else may have failed before, which the system reports
         // only once, perhaps to a process that has ended.
@@ -280,6 +284,7 @@ impl Database for Disk {
     }
 
     fn commit(&mut self, writes: &[ClientWrite]) -> Result<()> {
+        self.changes += 1;
         self.db.commit(writes).map_err(|e| self.stop(e))
     }
 
