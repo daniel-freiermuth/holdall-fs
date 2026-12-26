@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 70.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 71.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -35,6 +35,11 @@ Nothing in progress.
 - **Why:** on Daniel's desktop, 10,000 tiny files take between 21 and 86 s, a plain disk needs 0.7 s in the test environment. Copying 2,000 files of one byte writes 180 to 420 MB to the disk.
 - **Known so far:** programs wait while the client syncs its database, because both need the same lock. It syncs about 1,500 times for 2,000 files, which took 31 to 48% of the time in fast runs. Slow runs with the same program happen when it is 3 to 5 times slower; the likely reason is that syncing takes longer then, but that isn't measured yet.
 - **Done when:** no program waits for a sync it hasn't asked for, a copy causes a few syncs per second instead of hundreds, and 10,000 tiny files reliably take less than 10 s on the desktop. All power cut tests still pass.
+
+### 70. Keep planted bugs and measurements
+
+- **Why:** planted bugs show that the tests still notice what they were written for. So far they were applied by hand and thrown away, as were the scripts that compared HTTP versions and timed listing and small files on the desktop.
+- **Done when:** each important planted bug is a small patch in the repository that names the test which must fail. `just planted` applies them one by one to a copy, and reports bugs nobody notices and patches that no longer fit. The desktop timings and the comparison of HTTP versions can be repeated with one command each.
 
 ### 9. Notice a new network at once
 
