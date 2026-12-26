@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 68.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 69.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -30,29 +30,31 @@ Nothing in progress.
 
 ## Next
 
-- **Why:** some folders must be available without a connection, and must not be removed from the cache.
-- **Done when:** a folder can be marked and unmarked, also with everything added to it later. It is downloaded ahead, is never cleaned up, and the status tells whether it is complete. If it doesn't fit on the disk, the status says so.
 ### 9. Switch between local and remote connection
 
 - **Why:** at home the server is reachable directly and much faster than over the internet.
 - **Done when:** the client knows several addresses, uses the fastest that answers, and changes over without interrupting open files. It never sends its token to something that isn't our server, so this needs number 12 first or at the same time.
 
-### 11. Opening a photo folder must not download it
+### 12. Encrypted connection
 
-- **Why:** GNOME Files reads every picture completely to make thumbnails: 100 MB for 60 photos, which takes 100 s at 1 MB/s and slows down everything else. For movies it reads a part, 14 MB for one of a minute.
-- **Done when:** opening a folder with 60 photos that aren't cached downloads less than 5 MB, and thumbnails still appear. Photos usually contain a small preview at the beginning; find out whether file managers can be given that, or whether the client has to put finished thumbnails into `~/.cache/thumbnails`.
+- **Why:** required before the server is reachable from another machine, and for number 9.
+- **Done when:** client and server only talk encrypted, and the client recognizes its server without a public certificate. HTTP/1.1 and HTTP/2 are compared at 1 MB/s with some packet loss, and the faster one is kept. HTTP/3 only once phones matter.
+
+### 50. Changes from other devices appear at once
+
+- **Why:** clients ask the server every second. That delays changes, costs traffic and wakes up devices for nothing.
+- **Done when:** the server tells waiting clients about a change within 0.1 s plus the network delay, an idle client sends at most one small request per minute, and a broken connection is noticed and replaced.
 
 ## Later
 
 ### Milestone 2: pending changes
 
-- **12. Encrypted connection.** Required before the server is reachable from another machine. Compare HTTP/1.1 and HTTP/2 along the way, at 1 MB/s with some packet loss, and keep the faster one. HTTP/3 only once phones matter.
 - **13. Upload only changed parts** of large files.
 - **14. Priorities:** opened files before bulk transfers. Also for parts read ahead: at 1 MB/s, opening another file right after playing a movie took 2 s.
 - **15. Server restored from a backup.** Clients that know more than the backup stop, but can't send the missing changes again yet.
 - **16. Upload files that stay open for a long time.** Currently they wait until they are closed.
 - **17. Copy in millions of files at once.** Pending changes are kept in memory, so this may need too much. All changes also go into one message, which the server refuses above 32 MB: with several hundred thousand at once, nothing would be uploaded any more. Nothing is lost, but it doesn't recover by itself.
-- **18. Faster copying of many small files.** 10,000 files take about 19 s, a plain disk needs 0.7 s.
+- **18. Faster copying of many small files.** 10,000 files take about 19 s, a plain disk needs 0.7 s. On Daniel's desktop, 10,000 tiny files even took 86 s; find out why first. That disk is 96% full, and server and client share it.
 - **19. Instant moving and copying inside the folder.** Moving already is, except between shared folders later. Copies could reuse the content instead of reading and storing it again.
 - **20. Bad connections with real processes:** delay, lost packets, 1 MB/s. So far mostly simulated.
 - **60. Full speed on a gigabit connection:** at least 80 MB/s for large files in both directions, as in the requirements. So far only measured on one machine, without a real network. Many small files are number 18.
@@ -101,13 +103,13 @@ Nothing in progress.
 - **42. Damaged content on the server** is noticed when it is read, but only written to the log. It should be reported, and restored from the backup or a client that has it.
 - **43. Reading on a full disk.** If pending changes fill the disk, uploaded files larger than about 4 MB can't be opened until there is space. They could be read without storing them.
 - **37. Review how we use SQLite** against current recommendations: settings, indexes, queries.
-- **50. Server tells clients about changes** instead of being asked every second. Saves traffic and phone batteries, and changes appear at once.
 - **49. Use waiting times during the first list.** At 1 MB/s it takes 165 s, of which only 128 s are the transfer. The client could ask for the next block while it stores the last one.
 - **38. A folder with 250,000 entries takes 0.65 s to list.** Probably rare.
 
 ### Polishing
 
 - **8. "Always keep here"** for folders: downloaded ahead, also what is added later, and never removed from the cache. The status tells whether they are complete or don't fit on the disk.
+- **11. Opening a photo folder must not download it.** GNOME Files reads every picture completely to make thumbnails: 100 MB for 60 photos; for movies a part, 14 MB for one of a minute. It downloads nothing if thumbnails are already in `~/.cache/thumbnails`. Our own thumbnail program can be registered in `~/.local/share/thumbnailers` and is then used instead of the normal one. The thumbnails should come from the server (32), made by a separate program without network and without access to other files.
 
 ## Ideas
 
