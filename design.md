@@ -1,6 +1,6 @@
 # Design
 
-Status: draft for review. Milestone 0 has started (section 8). Requirement IDs refer to [requirements.md](requirements.md); the choice of foundation is explained in [comparison.md](comparison.md).
+Status: milestone 0 is reached (section 8). How to build, run and test it is in [README.md](README.md). Requirement IDs refer to [requirements.md](requirements.md); the choice of foundation is explained in [comparison.md](comparison.md).
 
 The focus is on pending changes, because that is where data is most easily lost.
 
@@ -47,7 +47,7 @@ A mixed solution, with dotfs as the server and a Rust client, would save some wo
 | `storage` | SQLite and content files on a real disk, for client and server |
 | `client` | Linux folder, transfers, status |
 | `server` | Connections, permissions, sharing, web access |
-| `simulator` | Runs `core` with a simulated disk, network and clock |
+| `simulator` | Runs `core` with a simulated disk, network and users (section 7) |
 
 Keeping `core` separate is the most important structural decision. It lets us test very many crash and network sequences quickly and repeat every failure exactly.
 
@@ -441,6 +441,98 @@ Tests are written together with the code. They use generated data only.
 
 The failure tests in section 6 of the requirements are the final check.
 
+### The simulator
+
+**The problem:** the worst mistakes need several unlucky events in a row, such as a power cut just after a save, while an answer is lost and someone else renames the folder. With real computers we would hardly ever see that, and could not repeat it.
+
+**The idea:** `core` makes all decisions, but reaches disk and network only through interfaces. The simulator puts simple replacements behind them, all in memory and in one program. A thousand runs with three laptops and a server take a few seconds.
+
+```mermaid
+flowchart LR
+  dice[Random numbers] --> users[Users]
+  dice --> network
+  dice --> disks
+  users --> client[Client from core]
+  client <--> network[Network: a list of messages]
+  network <--> server[Server from core]
+  client --> disks[Disks in memory]
+  server --> disks
+  users --> notes[Notes: what was saved]
+  notes --> check{Compare}
+  server --> check
+```
+
+| Replaced | How it behaves |
+|---|---|
+| **Users** | Save, move, delete and create folders. There are only five names, so they often get in each other's way |
+| **Network** | A list of messages on their way. Any of them may arrive next; 15% get lost, 10% arrive twice, 3% of the file parts are damaged |
+| **Disk** | Remembers what was synced. A power cut keeps that. From everything else, the newest database changes disappear, and content may be intact, cut off, full of zeros or gone |
+| **Failures** | A laptop or the server is killed or loses power, also in the middle of an operation: the disk stops working after a random number of steps |
+
+**One run:**
+
+1. Up to 600 random steps. Each one is something a user does, messages being exchanged, or a failure.
+2. Then everything works again, and all changes must arrive within a limited time.
+3. Finally, the simulator checks the result.
+
+**What is checked:**
+
+- After every restart: pending content is intact, and nothing damaged is trusted.
+- Before anything is sent: it is durable on the laptop.
+- When a folder is opened: it is complete, or the client says that it must ask first.
+- At the end: every saved version still exists, unless a user replaced or deleted it. All laptops and the server agree. No file is in a deleted folder, and nobody finds content that no user wrote.
+- With a single laptop and no power cuts, the result must be exactly what the user did.
+
+The simulator keeps its own notes for this, made from what the users wrote and not from what the client says.
+
+**Everything random comes from one number, the seed.** The same seed always gives the same run, as long as neither the code nor the test's settings change. So every failure can be repeated as often as needed.
+
+#### Example: one missing line
+
+Before a change counts as pending, its content must be durable on the disk (section 3.3). In `Client::flush`, one line does that:
+
+```rust
+self.disk.sync_contents(&contents)?;
+```
+
+Without it, everything seems to work: 1,000 runs without power cuts find nothing. With power cuts, 876 of 1,000 fail. The shortest failure we found takes six steps. This is its log, with seed 415:
+
+```text
+   2  laptop 1: makes everything durable, sends 1 messages
+   3  arrives   laptop 1 to server: what changed after 0?
+   3  arrives   server to laptop 1: changes 0 to 0: nothing
+   4  laptop 1: save /d.txt #4f0e4e
+   5  laptop 1: makes everything durable, sends 2 messages
+   6  laptop 1: power cut, starts again
+
+pending content #4f0e4e is damaged after a restart
+```
+
+Read it like this:
+
+- **Steps 2 and 3:** the laptop asks for the list of files. There are none yet.
+- **Step 4:** the user saves `d.txt`. `#4f0e4e` is the beginning of the checksum of its content.
+- **Step 5:** the client believes that everything is durable now, and offers the content to the server. The database is synced, the content is not.
+- **Step 6:** after the power cut, the database still says that `d.txt` waits for its upload, but the content is damaged. The server has not received it yet, so it is lost.
+
+In step 1, the dice chose something that had no effect. **With the line in place**, the same run goes on: the laptop uploads the content, and the server confirms `version 1 of d.txt`.
+
+This is also how we check the tests themselves: a mistake planted on purpose must be found.
+
+#### Working with it
+
+```sh
+cargo test -p fileserver-simulator                      # 1,000 runs of each kind
+SEEDS=100000 cargo test -p fileserver-simulator         # more of them
+SEED=42 cargo test -p fileserver-simulator --test simulation three -- --nocapture
+```
+
+The last command repeats one run of the test whose name contains `three`, and prints every step. A failing test names its seeds. The usual way to a fix: read the log backwards from the failure, find the first step where something is wrong, correct it, and run many seeds again.
+
+Three smaller simulations work the same way: a hostile client, a server restored from a backup, and partly downloaded files. `simulator/tests/server.rs` adds exact examples for rules that random runs rarely reach.
+
+**What it can't show:** mistakes outside of `core`, such as in SQLite, the file system or the Linux folder. Real processes and the virtual machine are there for that. It also only finds what it checks and what its users do.
+
 ### Quality
 
 **Boring and correct comes before new features.** But not every part needs the same care. What matters is how much damage a mistake can do:
@@ -499,7 +591,7 @@ Each milestone must pass before the next one starts.
 
 **The test version is not ready for real files:** the connection is not encrypted, and every device sees and may change everything. The server therefore listens on this machine only unless told otherwise. All known limits and open work are in `backlog.md`.
 
-Measured on one machine without network delay: 10,000 files of 4 KB are copied into the folder in about 16 s and are safe on the server almost immediately after. A 1.5 GB file takes 2 s to copy and 7 s to upload.
+Measured on one machine without network delay: 10,000 files of 4 KB are copied into the folder in about 19 s and are safe on the server almost immediately after. A 1.5 GB file takes 2.7 s to copy and 7 s to upload.
 
 A 10-minute video of 292 MB, over a simulated connection with 1 MB/s and 50 ms delay:
 
@@ -524,24 +616,6 @@ With 3 million files in 250,000 folders, the complete list arrives within about 
 | Starting again | 21 ms |
 | Memory of client and server | 60 MB and 48 MB |
 | Database of client and server | 498 MB and 814 MB |
-
-**Tests:** `just check` runs all checks. `cargo test` runs the simulator and real processes with a real folder, which are killed at random. `SEEDS=20000 cargo test -p fileserver-simulator` runs more simulated sequences, `SEEDS=25 cargo test -p fileserver-client` more real ones, and `SEED=42` repeats one. The folder tests need `unshare`, but no special rights. The measurements with 3 million files need 2 GB of free space:
-
-```sh
-cargo test --release -p fileserver-client --test folder millions -- --ignored --nocapture
-```
-
-**Try it** with generated files only:
-
-```sh
-cargo build --release
-target/release/fileserver-server --data /tmp/fs/server add-device laptop > /tmp/fs-token
-target/release/fileserver-server --data /tmp/fs/server serve
-# in another terminal
-mkdir -p ~/Files
-target/release/fileserver-client --server http://127.0.0.1:7070 --token-file /tmp/fs-token --data ~/.local/share/fileserver ~/Files
-cat ~/.local/share/fileserver/status
-```
 
 Only after milestone 5 may the system hold the main copy of real data. The separate backup must be working by then.
 

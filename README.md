@@ -1,0 +1,96 @@
+# File server
+
+A central file server for a small group of people. On Linux, its files appear as a normal folder: everything is visible, content is downloaded when a program reads it, and changes are uploaded in the background.
+
+**The most important goal is to never lose data silently.** Speed and features come after that.
+
+> **Not ready for real files.** Connections are not encrypted, and every device can see and change everything. Use generated files only.
+
+## What works today
+
+- Listing, reading, saving, moving and deleting files with normal programs, also without a connection
+- Pending changes survive crashes and power cuts
+- Large files are read in parts, so a movie starts at once
+- A cache with a size limit, and lists with millions of files
+
+Still missing: encryption, users, sharing, public links, restoring old versions, access from a browser or phone. `backlog.md` has the complete list.
+
+## Build
+
+Needs Linux with FUSE 3 (`fusermount3`), a current stable [Rust](https://rustup.rs) and a C compiler.
+
+```sh
+cargo build --release
+```
+
+## Try it
+
+Start the server. It only listens on this machine unless told otherwise with `--listen`.
+
+```sh
+target/release/fileserver-server --data /tmp/fileserver/server add-device laptop > /tmp/fileserver-token
+target/release/fileserver-server --data /tmp/fileserver/server serve
+```
+
+Then the client, in another terminal:
+
+```sh
+mkdir -p /tmp/fileserver/files
+target/release/fileserver-client --server http://127.0.0.1:7070 --token-file /tmp/fileserver-token --data /tmp/fileserver/laptop /tmp/fileserver/files
+```
+
+`/tmp/fileserver/files` is the folder to work with. In a third terminal:
+
+```sh
+echo hello > /tmp/fileserver/files/hello.txt
+cat /tmp/fileserver/laptop/status
+```
+
+The status says whether everything is safely on the server. **It can be a second old**, so wait a moment after saving (number 64 in `backlog.md`). Ctrl+C ends client and server; pending changes are kept and continue with the next start.
+
+- **For a second device**, add it with another name, and give the client its own token, `--data` and folder.
+- **The folder given with `--data` is not a cache.** The client keeps pending changes there, so don't delete it before the status says that everything is safe.
+- **The cache** holds up to 100 GB and leaves 5 GB of the disk free. Change that with `--cache-size` and `--keep-free`.
+
+So far, the client was tested in an isolated environment, not as a normal mount on a desktop (number 10 in `backlog.md`).
+
+## Test
+
+Needs [`just`](https://just.systems) and some tools for Cargo:
+
+```sh
+cargo install --locked cargo-nextest cargo-deny cargo-mutants cargo-llvm-cov
+```
+
+| Command | What it does |
+|---|---|
+| `just check` | Everything needed before a commit: format, lints, dependencies, all tests |
+| `just simulate` | Many random sequences with crashes and lost messages, after changes to `core` |
+| `just power` | Real power cuts and failing disks in a virtual machine, after changes to anything that writes to a disk. Needs KVM and QEMU (`qemu-system-x86`) |
+| `just mutants <file>` | Changes the code in small ways and shows what no test notices |
+| `just coverage` | Shows how much of the code the tests reach |
+
+No test needs special rights; those with a real folder use `unshare`. `SEEDS=1000` runs more random sequences, and `SEED=42` repeats one. How the simulator works and how to read its log is explained in `design.md`, section 7.
+
+The measurements with 3 million files need 2 GB of free space:
+
+```sh
+cargo test --release -p fileserver-client --test folder millions -- --ignored --nocapture
+```
+
+## Where things are
+
+| Folder | Contents |
+|---|---|
+| `core` | All decisions about changes, conflicts and recovery, without access to disk or network |
+| `storage` | SQLite and content files, for client and server |
+| `server` | The server |
+| `client` | The Linux folder, downloads and uploads |
+| `simulator` | Runs `core` with a simulated disk, network and users |
+
+| Document | Answers |
+|---|---|
+| [requirements.md](requirements.md) | What do we need, and why? |
+| [comparison.md](comparison.md) | Why not use something that exists? |
+| [design.md](design.md) | How does it work? |
+| [backlog.md](backlog.md) | What is still to do? |

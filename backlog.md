@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 64.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 65.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -30,18 +30,26 @@ Nothing in progress.
 
 ## Next
 
-### 7. Documentation, starting with the simulator
+### 64. "All safe" must always be true
 
-- **Why:** the simulator is hard to understand from the code alone, and you asked how it works. The protocol is explained in `design.md`, section 5.
-- **Done when:** `design.md` explains the simulator with one worked example, and a `README.md` says what this is and how to build, run and test it.
+- **Why:** the file `status` is written about once per second. Right after a save it can still say "All safe", and after a crash of the client it keeps saying whatever was last true. Someone could close the laptop too early and lose the file with it.
+- **Done when:** whoever asks for the status gets the state at that moment, or is told that the client isn't running. A test asks directly after a save, and after killing the client.
+
+### 10. Normal mount on a desktop
+
+- **Why:** so far, the client was only tested in an isolated environment. File managers, previews and search indexers may behave differently from our tests.
+- **Done when:** the client runs as a normal user on Daniel's desktop with generated files, starts with the session, and ends cleanly on logout. What file managers and indexers do is written down, as a basis for number 11.
+
+### 8. "Always keep here"
+
+- **Why:** some folders must be available without a connection, and must not be removed from the cache.
+- **Done when:** a folder can be marked and unmarked, also with everything added to it later. It is downloaded ahead, is never cleaned up, and the status tells whether it is complete. If it doesn't fit on the disk, the status says so.
 
 ## Later
 
 ### Milestone 1: read-only folder
 
-- **8. "Always keep here"** for folders, downloaded ahead and usable offline.
 - **9. Switch between local and remote connection** without interrupting open files.
-- **10. Normal mount on a desktop.** So far only tested in an isolated environment.
 - **11. Prevent accidental mass downloads** by search indexers and thumbnails.
 
 ### Milestone 2: pending changes
@@ -52,7 +60,7 @@ Nothing in progress.
 - **15. Server restored from a backup.** Clients that know more than the backup stop, but can't send the missing changes again yet.
 - **16. Upload files that stay open for a long time.** Currently they wait until they are closed.
 - **17. Copy in millions of files at once.** Pending changes are kept in memory, so this may need too much. All changes also go into one message, which the server refuses above 32 MB: with several hundred thousand at once, nothing would be uploaded any more. Nothing is lost, but it doesn't recover by itself.
-- **18. Faster copying of many small files.** 10,000 files take about 16 s, a plain disk needs 0.7 s.
+- **18. Faster copying of many small files.** 10,000 files take about 19 s, a plain disk needs 0.7 s.
 - **19. Instant moving and copying inside the folder.** Moving already is, except between shared folders later. Copies could reuse the content instead of reading and storing it again.
 - **20. Bad connections with real processes:** delay, lost packets, 1 MB/s. So far mostly simulated.
 - **60. Full speed on a gigabit connection:** at least 80 MB/s for large files in both directions, as in the requirements. So far only measured on one machine, without a real network. Many small files are number 18.
