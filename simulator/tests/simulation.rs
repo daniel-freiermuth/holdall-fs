@@ -1,4 +1,5 @@
-//! `SEEDS=100000 cargo test` runs more sequences, `SEED=42` repeats one.
+//! `SEEDS=100000 cargo test` runs more sequences, `SEED=42` repeats one and
+//! prints every step. How this works: "The simulator" in design.md.
 
 use fileserver_simulator::{Config, Stats, run};
 use std::panic::catch_unwind;
@@ -9,14 +10,14 @@ fn number(name: &str) -> Option<u64> {
 
 fn check(name: &str, config: Config) {
     if let Some(seed) = number("SEED") {
-        run(seed, config);
+        run(seed, config, true);
         return;
     }
     let seeds = number("SEEDS").unwrap_or(1_000);
     let mut total = Stats::default();
     let mut failed = Vec::new();
     for seed in 0..seeds {
-        match catch_unwind(|| run(seed, config)) {
+        match catch_unwind(|| run(seed, config, false)) {
             Ok(stats) => total += stats,
             Err(_) => failed.push(seed),
         }

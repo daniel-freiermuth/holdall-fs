@@ -119,9 +119,12 @@ struct World {
     /// With one client, the exact expected tree.
     expected: Option<Tree>,
     stats: Stats,
+    /// Print what happens. Must not change what happens.
+    log: bool,
+    now: usize,
 }
 
-pub fn run(seed: u64, config: Config) -> Stats {
+pub fn run(seed: u64, config: Config, log: bool) -> Stats {
     let server = Server::start(SimDisk::default(), SERVER, [1; 16]).expect("no crash armed");
     let machines = (0..config.clients).map(|i| Machine::new(i as u32 + 1, 0)).collect();
     let mut rng = Rng::new(seed);
@@ -138,13 +141,78 @@ pub fn run(seed: u64, config: Config) -> Stats {
         saved: BTreeMap::new(),
         expected: (config.clients == 1 && !config.power_cuts).then(Tree::new),
         stats: Stats::default(),
+        log,
+        now: 0,
     };
-    for _ in 0..config.steps {
+    for now in 1..=config.steps {
+        world.now = now;
         world.step();
     }
+    world.log(|| "everything works again, all changes must arrive".into());
     world.settle();
     world.check();
     world.stats
+}
+
+/// One line for the log.
+fn describe(message: &Message) -> String {
+    let nodes = |nodes: &[Node]| {
+        if nodes.is_empty() {
+            return "nothing".into();
+        }
+        let list = nodes.iter().map(|n| {
+            let deleted = if n.deleted { " deleted" } else { "" };
+            format!("{}{}{deleted}", n.name, n.content.map_or_default(|c| format!(" {c:?}")))
+        });
+        list.collect::<Vec<_>>().join(", ")
+    };
+    match message {
+        Message::ToServer(i, request) => {
+            let what = match request {
+                Request::Feed { since } => format!("what changed after {since}?"),
+                Request::Folder { after, .. } => format!("what is in this folder after \"{after}\"?"),
+                Request::Name { name, .. } => format!("what is {name}?"),
+                Request::Offer { content } => format!("which parts of {content:?} are missing?"),
+                Request::Part { content, offset, .. } => format!("part of {content:?} at {offset}"),
+                Request::Commit { changes } => {
+                    let list = changes.iter().map(|c| match &c.action {
+                        Action::Create { name, content: Some(content), .. } => format!("create {name} {content:?}"),
+                        Action::Create { name, .. } => format!("create folder {name}"),
+                        Action::SetContent { base, content, .. } => format!("replace version {base} by {content:?}"),
+                        Action::SetAttributes { base, .. } => format!("set attributes of version {base}"),
+                        Action::Move { base, name, .. } => format!("move version {base} to {name}"),
+                        Action::Delete { base } => format!("delete version {base}"),
+                    });
+                    format!("please record: {}", list.collect::<Vec<_>>().join(", "))
+                }
+            };
+            format!("laptop {} to server: {what}", i + 1)
+        }
+        Message::ToClient(i, response) => {
+            let what = match response {
+                Response::Feed { since, upto, nodes: list, .. } => {
+                    format!("changes {since} to {upto}: {}", nodes(list))
+                }
+                Response::Folder { nodes: list, .. } | Response::Name { nodes: list, .. } => {
+                    format!("found: {}", nodes(list))
+                }
+                Response::Missing { content, offsets } if offsets.is_empty() => format!("{content:?} is complete"),
+                Response::Missing { content, offsets } => format!("{content:?} is missing parts at {offsets:?}"),
+                Response::Denied { content } => format!("{content:?} is not allowed"),
+                Response::Results(results) => {
+                    let list = results.iter().map(|(_, outcome)| match outcome {
+                        Outcome::Done(n) => format!("done, version {} of {}", n.seq, n.name),
+                        Outcome::Merged(n) => format!("same as {}", n.name),
+                        Outcome::Conflict { copy, .. } => format!("conflict, saved as {}", copy.name),
+                        Outcome::Refused(why) => format!("refused, {why:?}"),
+                        Outcome::NeedContent => "content is missing".into(),
+                    });
+                    list.collect::<Vec<_>>().join("; ")
+                }
+            };
+            format!("server to laptop {}: {what}", i + 1)
+        }
+    }
 }
 
 fn tree(client: &Client<SimDisk<ClientTables>>) -> Tree {
@@ -163,6 +231,19 @@ fn tree(client: &Client<SimDisk<ClientTables>>) -> Tree {
 }
 
 impl World {
+    fn log(&self, text: impl FnOnce() -> String) {
+        if self.log {
+            println!("{:>4}  {}", self.now, text());
+        }
+    }
+
+    fn path(&self, i: usize, id: NodeId) -> String {
+        match self.machines[i].client.get(id) {
+            Some(v) if id != ROOT => format!("{}/{}", self.path(i, v.parent), v.name),
+            _ => String::new(),
+        }
+    }
+
     fn step(&mut self) {
         let i = self.rng.below(self.machines.len());
         match self.rng.below(100) {
@@ -182,10 +263,13 @@ impl World {
             }
             87..88 => {
                 // Some programs keep files open for writing.
-                let held = (0..self.rng.below(3)).filter_map(|_| self.any_node(i)).map(|v| v.id).collect();
+                let held: BTreeSet<NodeId> =
+                    (0..self.rng.below(3)).filter_map(|_| self.any_node(i)).map(|v| v.id).collect();
+                self.log(|| format!("laptop {}: {} files are open for writing now", i + 1, held.len()));
                 self.machines[i].client.set_held(held);
             }
             88..91 => {
+                self.log(|| format!("laptop {}: makes everything durable", i + 1));
                 let m = &mut self.machines[i];
                 if m.client.flush().is_err() {
                     self.crash_client(i, None);
@@ -195,17 +279,25 @@ impl World {
             }
             91..94 => {
                 let n = self.rng.below(25);
+                self.log(|| format!("laptop {}: will fail after {n} more disk operations", i + 1));
                 self.machines[i].client.disk.arm(n);
             }
             94..95 => self.crash_client(i, None),
             95..97 => {
                 let n = self.rng.below(12);
+                self.log(|| format!("server: will fail after {n} more disk operations"));
                 self.server.disk.arm(n);
             }
             97..98 => self.crash_server(),
             // Access comes back faster than it goes, or little would happen.
-            98 => self.machines[i].has_access = false,
-            _ => self.machines.iter_mut().for_each(|m| m.has_access = true),
+            98 => {
+                self.log(|| format!("laptop {}: loses its access", i + 1));
+                self.machines[i].has_access = false;
+            }
+            _ => {
+                self.log(|| "everyone has access".into());
+                self.machines.iter_mut().for_each(|m| m.has_access = true);
+            }
         }
     }
 
@@ -213,6 +305,7 @@ impl World {
     fn replace_device(&mut self, i: usize) {
         let m = &self.machines[i];
         if m.client.state().records.is_empty() && m.client.is_durable() {
+            self.log(|| format!("laptop {}: replaced by a new one", i + 1));
             self.stats.new_devices += 1;
             self.last_device += 1;
             self.machines[i] = Machine::new(self.last_device, self.server.state().seq);
@@ -323,13 +416,16 @@ impl World {
         let result = match kind {
             0..2 => {
                 let folder = self.any_folder(i);
+                self.log(|| format!("laptop {}: create folder {}/{name}", i + 1, self.path(i, folder)));
                 let m = &mut self.machines[i];
                 m.client.create_folder(folder, name, attributes).map(|_| ())
             }
             2..7 => {
                 let folder = self.any_folder(i);
                 let bytes = self.token();
-                effect.saved = Some(Content::of(&bytes));
+                let content = Content::of(&bytes);
+                self.log(|| format!("laptop {}: save {}/{name} {content:?}", i + 1, self.path(i, folder)));
+                effect.saved = Some(content);
                 match self.machines[i].client.lookup(folder, name) {
                     Err(e) => Err(e),
                     Ok(None) => {
@@ -358,6 +454,9 @@ impl World {
                     let target = target.filter(|t| t.id != v.id);
                     effect.node = target.as_ref().map(|t| t.id);
                     effect.replaced = target.and_then(|t| t.content);
+                    self.log(|| {
+                        format!("laptop {}: move {} to {}/{name}", i + 1, self.path(i, v.id), self.path(i, folder))
+                    });
                     let m = &mut self.machines[i];
                     m.client.rename(v.id, folder, name)
                 }
@@ -367,6 +466,7 @@ impl World {
                 Some(v) => {
                     effect.replaced = v.content;
                     effect.node = Some(v.id);
+                    self.log(|| format!("laptop {}: delete {}", i + 1, self.path(i, v.id)));
                     let m = &mut self.machines[i];
                     m.client.remove(v.id)
                 }
@@ -374,11 +474,18 @@ impl World {
             _ => match self.any_node(i) {
                 None => Ok(()),
                 Some(v) => {
+                    self.log(|| format!("laptop {}: set attributes of {}", i + 1, self.path(i, v.id)));
                     let m = &mut self.machines[i];
                     m.client.set_attributes(v.id, attributes)
                 }
             },
         };
+        if let Err(e) = &result {
+            self.log(|| match e {
+                Error::NotLoaded(_) => "          must ask the server first".into(),
+                e => format!("          not done: {e:?}"),
+            });
+        }
         match result {
             Ok(()) => {
                 self.stats.early_operations += usize::from(!self.machines[i].client.state().listed);
@@ -449,6 +556,7 @@ impl World {
             Crash::Process => self.stats.process_crashes += 1,
             Crash::Power => self.stats.power_cuts += 1,
         }
+        self.log(|| format!("laptop {}: {}, starts again", i + 1, crash.name()));
         let m = &mut self.machines[i];
         m.client.disk.crash(crash, &mut self.rng);
         m.client.restart().expect("no crash armed");
@@ -499,6 +607,7 @@ impl World {
     fn crash_server(&mut self) {
         self.stats.server_crashes += 1;
         let crash = if self.config.power_cuts && self.rng.percent(50) { Crash::Power } else { Crash::Process };
+        self.log(|| format!("server: {}, starts again", crash.name()));
         self.server.disk.crash(crash, &mut self.rng);
         self.server.restart().expect("no crash armed");
     }
@@ -512,6 +621,7 @@ impl World {
             Ok(requests) => {
                 assert!(m.client.is_durable(), "sent something that is not durable");
                 m.recent.clear();
+                self.log(|| format!("laptop {}: makes everything durable, sends {} messages", i + 1, requests.len()));
                 self.network.extend(requests.into_iter().map(|r| Message::ToServer(i, r)));
             }
         }
@@ -524,10 +634,12 @@ impl World {
         let at = self.rng.below(self.network.len());
         let mut message = self.network.swap_remove(at);
         if self.rng.percent(15) {
+            self.log(|| format!("lost      {}", describe(&message)));
             self.stats.lost_messages += 1;
             return;
         }
         if self.rng.percent(10) {
+            self.log(|| "the next message will arrive again".into());
             self.stats.repeated_messages += 1;
             self.network.push(match &message {
                 Message::ToServer(i, r) => Message::ToServer(*i, r.clone()),
@@ -540,6 +652,7 @@ impl World {
         {
             *byte ^= 1;
             self.stats.damaged_parts += 1;
+            self.log(|| "the next message is damaged".into());
         }
         self.receive(message);
     }
@@ -549,13 +662,16 @@ impl World {
         let Some(at) = self.network.iter().position(|m| matches!(m, Message::ToClient(to, _) if *to == i)) else {
             return;
         };
-        let Message::ToClient(_, response) = self.network.swap_remove(at) else { unreachable!() };
+        let message = self.network.swap_remove(at);
+        self.log(|| format!("meanwhile {}", describe(&message)));
+        let Message::ToClient(_, response) = message else { unreachable!() };
         let m = &mut self.machines[i];
         m.client.disk.disarm();
         m.client.handle(response).expect("no crash armed");
     }
 
     fn receive(&mut self, message: Message) {
+        self.log(|| format!("arrives   {}", describe(&message)));
         match message {
             Message::ToServer(i, request) => {
                 let access = self.machines[i].has_access;

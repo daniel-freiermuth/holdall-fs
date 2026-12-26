@@ -12,6 +12,15 @@ pub enum Crash {
     Power,
 }
 
+impl Crash {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Process => "killed",
+            Self::Power => "power cut",
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Stored {
     bytes: Vec<u8>,
