@@ -46,6 +46,17 @@ fn deleted_folders_that_contain_each_other_are_searched_once() {
     assert!(client.get(id(1)).is_none());
 }
 
+/// Otherwise files that haven't arrived yet would seem to be deleted.
+#[test]
+fn half_a_list_is_not_complete() {
+    let (mut client, _) = Client::start(SimDisk::default(), 1, Limits::default()).unwrap();
+    let file = |number, seq| node(number, ROOT, Kind::File, seq, false);
+    client.handle(Response::Feed { since: 0, upto: 1, complete: false, nodes: vec![file(1, 1)] }).unwrap();
+    assert!(client.children(ROOT).is_err());
+    client.handle(feed(1, 2, vec![file(2, 2)])).unwrap();
+    assert_eq!(client.children(ROOT).unwrap().len(), 2);
+}
+
 /// Someone moves a file into a folder and deletes that, while the file is
 /// changed here.
 #[test]

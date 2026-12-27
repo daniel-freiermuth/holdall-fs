@@ -124,6 +124,11 @@ impl<T: Tables> SimDisk<T> {
         self.contents.get(&content).map(|c| c.bytes.as_slice())
     }
 
+    /// Whether a power cut could still damage this content.
+    pub fn is_at_risk(&self, content: Content) -> bool {
+        self.contents.get(&content).is_some_and(|c| !c.synced)
+    }
+
     fn step(&mut self) -> Result<()> {
         match &mut self.fuse {
             Some(0) => Err(Stopped),

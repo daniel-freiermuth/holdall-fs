@@ -1,4 +1,4 @@
-Test: simulator --test simulation
+Test: simulator half_a_list
 
 The list counts as complete after its first part.
 

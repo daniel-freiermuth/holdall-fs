@@ -677,7 +677,7 @@ impl World {
             Ok(None) => self.log(|| format!("laptop {}: goes on making everything durable", i + 1)),
             Ok(Some(requests)) => {
                 self.log(|| format!("laptop {}: earlier changes are durable, {} messages", i + 1, requests.len()));
-                self.network.extend(requests.into_iter().map(|r| Message::ToServer(i, r)));
+                self.send(i, requests);
             }
         }
     }
@@ -698,9 +698,22 @@ impl World {
                 assert!(m.client.is_durable(), "sent something that is not durable");
                 m.recent.clear();
                 self.log(|| format!("laptop {}: makes everything durable, sends {} messages", i + 1, requests.len()));
-                self.network.extend(requests.into_iter().map(|r| Message::ToServer(i, r)));
+                self.send(i, requests);
             }
         }
+    }
+
+    fn send(&mut self, i: usize, requests: Vec<Request>) {
+        let disk = &self.machines[i].client.disk;
+        for request in &requests {
+            let contents: Vec<Content> = match request {
+                Request::Offer { content } | Request::Part { content, .. } => vec![*content],
+                Request::Commit { changes } => changes.iter().filter_map(|c| c.action.content()).collect(),
+                Request::Feed { .. } | Request::Folder { .. } | Request::Name { .. } => Vec::new(),
+            };
+            assert!(!contents.iter().any(|c| disk.is_at_risk(*c)), "sent content that is not synced: {request:?}");
+        }
+        self.network.extend(requests.into_iter().map(|r| Message::ToServer(i, r)));
     }
 
     fn deliver(&mut self) {
