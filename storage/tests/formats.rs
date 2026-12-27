@@ -105,7 +105,11 @@ fn client_samples(format: i64) -> Vec<ClientWrite> {
             deleted: n == 4,
             base_content: 500 + n as u64,
             base_place: 600 + n as u64,
-            inflight: Some(Change { id: ChangeId { device: 300, number: n as u64 }, node: id(number), action }),
+            inflight: Some(Box::new(Change {
+                id: ChangeId { device: 300, number: n as u64 },
+                node: id(number),
+                action,
+            })),
             attention: REFUSALS.get(n).copied(),
             unsynced: n == 5,
             fallback: (0..n as u8).map(content).collect(),

@@ -1,0 +1,15 @@
+Test: simulator many_changes
+
+If the first changes wait for later ones, nothing is sent any more.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -1165,7 +1165,7 @@
+         let Candidates { mut batch, wanted, needed, .. } = loop {
+             let mut found = self.candidates(looked_at);
+             self.hold_back(&mut found.batch);
+-            if !found.more || !found.batch.is_empty() || !found.wanted.is_empty() {
++            if found.more || !found.batch.is_empty() || !found.wanted.is_empty() {
+                 break found;
+             }
+             // They all wait for something that comes later.

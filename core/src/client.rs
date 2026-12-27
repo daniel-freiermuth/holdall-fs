@@ -14,7 +14,7 @@ mod recovery;
 pub use recovery::{Recovered, Recovery};
 
 use crate::disk::{ClientDisk, ClientLists, Result, Stopped};
-use crate::places::Places;
+use crate::places::{FIRST, LAST};
 use crate::protocol::{
     Action, Attributes, Change, ChangeId, Content, Id, Kind, Node, NodeId, Outcome, Position, ROOT, Refusal, Request,
     Response, Seq,
@@ -22,6 +22,8 @@ use crate::protocol::{
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Bound;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -29,11 +31,14 @@ pub struct Limits {
     /// How much content one `poll` hands out, so that memory stays small and
     /// other messages get their turn.
     pub upload_per_poll: u64,
+    /// How many changes one `poll` looks at and sends. More only go together if
+    /// they depend on each other.
+    pub changes_per_poll: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { part_size: 256 * 1024, upload_per_poll: 8 * 1024 * 1024 }
+        Self { part_size: 256 * 1024, upload_per_poll: 8 * 1024 * 1024, changes_per_poll: 10_000 }
     }
 }
 
@@ -57,7 +62,8 @@ pub struct Record {
     pub deleted: bool,
     pub base_content: Seq,
     pub base_place: Seq,
-    pub inflight: Option<Change>,
+    /// In a box because there may be millions of records.
+    pub inflight: Option<Box<Change>>,
     pub attention: Option<Refusal>,
     /// The content may not have reached the disk yet. Until then, `fallback`
     /// keeps what it replaced.
@@ -141,6 +147,48 @@ impl Record {
         let sending = self.inflight.as_ref().and_then(|c| c.action.content());
         self.fallback.iter().copied().chain(own).chain(sending)
     }
+
+    /// `None` if it waits for the user.
+    fn rank(&self) -> Option<Rank> {
+        let id = (u64::from(self.id.device) << 32) | u64::from(self.id.number);
+        if self.attention.is_some() {
+            return None;
+        }
+        let (step, order) = if self.inflight.is_some() {
+            (Step::Sent, 0)
+        } else if self.deleted && self.kind == Kind::Folder {
+            // Those inside are usually newer.
+            (Step::DeleteFolder, u64::MAX - id)
+        } else {
+            match self.content.filter(|_| self.created || (self.edited && !self.moved && !self.deleted)) {
+                Some(content) => (Step::Content, content.size),
+                None => (Step::Quick, 0),
+            }
+        };
+        Some((step, order, self.id))
+    }
+}
+
+/// The order in which changes are sent, as far as they don't depend on others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Step {
+    /// The server may know them already.
+    Sent,
+    Quick,
+    /// Small ones first; many of them fit in the time of one large file.
+    Content,
+    /// Usually has to wait for everything inside.
+    DeleteFolder,
+}
+
+type Rank = (Step, u64, NodeId);
+
+/// Enough to find a record in little memory. Who needs to be sure looks at the
+/// record itself.
+fn short(value: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// The part of the client's database that is kept in memory: what is pending.
@@ -160,11 +208,20 @@ pub struct ClientState {
     /// The complete list was received once. Until then, a folder may contain
     /// more than is known here.
     pub listed: bool,
-    pub records: BTreeMap<NodeId, Record>,
+    pub records: BTreeMap<NodeId, Box<Record>>,
     /// Content that is no longer needed and can be deleted.
     pub trash: BTreeSet<Content>,
-    record_places: Places,
+    /// Where records are, were or will be. Deleted ones come last.
+    places: BTreeSet<(bool, NodeId, u64, NodeId)>,
     sending: BTreeMap<ChangeId, NodeId>,
+    /// Everything pending, except what needs attention.
+    queue: BTreeSet<Rank>,
+    attention: BTreeSet<NodeId>,
+    unsynced: BTreeSet<NodeId>,
+    /// Those that aren't deleted and are where the server says.
+    unplaced: BTreeSet<NodeId>,
+    /// Which records have which content, see `short`.
+    contents: BTreeSet<(u64, NodeId)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,6 +262,53 @@ impl ClientState {
         synced
     }
 
+    /// The record of a node that is known to have one.
+    fn pending(&self, id: NodeId) -> &Record {
+        self.records.get(&id).expect("only nodes with a record have pending changes")
+    }
+
+    /// Records that wait for the user.
+    pub fn attention(&self) -> impl ExactSizeIterator<Item = &Record> {
+        self.attention.iter().map(|id| self.pending(*id))
+    }
+
+    /// Records whose content may not have reached the disk yet.
+    fn unsynced(&self) -> impl Iterator<Item = &Record> {
+        self.unsynced.iter().map(|id| self.pending(*id))
+    }
+
+    /// Every record that is, was or will be in this folder.
+    fn inside(&self, folder: NodeId) -> impl Iterator<Item = NodeId> {
+        let found = [false, true].map(|d| self.places.range((d, folder, 0, FIRST)..=(d, folder, u64::MAX, LAST)));
+        found.into_iter().flatten().map(|(.., id)| *id)
+    }
+
+    /// The same for one name, but may also find others.
+    fn named(&self, folder: NodeId, name: &str) -> impl Iterator<Item = NodeId> {
+        let hash = short(name);
+        let found = [false, true].map(|d| self.places.range((d, folder, hash, FIRST)..=(d, folder, hash, LAST)));
+        found.into_iter().flatten().map(|(.., id)| *id)
+    }
+
+    /// Every folder that has records in it that aren't deleted.
+    fn filled(&self) -> impl Iterator<Item = NodeId> {
+        let first = |from| {
+            let next = self.places.range((from, Bound::Excluded((true, FIRST, 0, FIRST)))).next();
+            next.map(|(_, folder, ..)| *folder)
+        };
+        // Skips the rest of each folder, which may be a lot.
+        std::iter::successors(first(Bound::Unbounded), move |last| {
+            first(Bound::Excluded((false, *last, u64::MAX, LAST)))
+        })
+    }
+
+    /// Records that need this content.
+    fn using(&self, content: Content) -> impl Iterator<Item = &Record> {
+        let hash = short(content);
+        let found = self.contents.range((hash, FIRST)..=(hash, LAST)).map(|(_, id)| self.pending(*id));
+        found.filter(move |r| r.contents().any(|c| c == content))
+    }
+
     pub fn apply(&mut self, write: &ClientWrite) {
         match write {
             ClientWrite::Counters { next_node, next_change } => {
@@ -225,9 +329,14 @@ impl ClientState {
             | ClientWrite::Forget(_) => {}
             ClientWrite::Record(r) => {
                 self.drop_record(r.id);
-                r.places().for_each(|(parent, name)| self.record_places.add(parent, name, r.id));
+                self.places.extend(r.places().map(|(parent, name)| (r.deleted, parent, short(name), r.id)));
                 self.sending.extend(r.inflight.as_ref().map(|c| (c.id, r.id)));
-                self.records.insert(r.id, r.clone());
+                self.queue.extend(r.rank());
+                self.attention.extend(r.attention.map(|_| r.id));
+                self.unsynced.extend(r.unsynced.then_some(r.id));
+                self.unplaced.extend((!r.own_place() && !r.deleted).then_some(r.id));
+                self.contents.extend(r.contents().map(|c| (short(c), r.id)));
+                self.records.insert(r.id, Box::new(r.clone()));
             }
             ClientWrite::DropRecord(id) => self.drop_record(*id),
             ClientWrite::Trash(h) => {
@@ -241,9 +350,20 @@ impl ClientState {
 
     fn drop_record(&mut self, id: NodeId) {
         if let Some(old) = self.records.remove(&id) {
-            old.places().for_each(|(parent, name)| self.record_places.remove(parent, name, id));
+            for (parent, name) in old.places() {
+                self.places.remove(&(old.deleted, parent, short(name), id));
+            }
             if let Some(change) = &old.inflight {
                 self.sending.remove(&change.id);
+            }
+            if let Some(rank) = old.rank() {
+                self.queue.remove(&rank);
+            }
+            self.attention.remove(&id);
+            self.unsynced.remove(&id);
+            self.unplaced.remove(&id);
+            for content in old.contents() {
+                self.contents.remove(&(short(content), id));
             }
         }
     }
@@ -313,6 +433,17 @@ impl From<Stopped> for Error {
 pub struct Prepared {
     requests: Vec<Request>,
     commits: u64,
+}
+
+#[derive(Default)]
+struct Candidates {
+    batch: BTreeMap<NodeId, Action>,
+    /// Content that has to be uploaded first, in this order.
+    wanted: Vec<Content>,
+    /// All content these changes need.
+    needed: BTreeSet<Content>,
+    /// There are more that could be sent.
+    more: bool,
 }
 
 enum Upload {
@@ -397,7 +528,7 @@ impl<D: ClientDisk> Client<D> {
         self.trashed = self.state.trash.iter().map(|c| (*c, self.commits)).collect();
 
         let mut writes = Vec::new();
-        for record in self.state.records.values().filter(|r| r.unsynced) {
+        for record in self.state.unsynced() {
             let mut record = record.clone();
             let sending = record.inflight.as_ref().and_then(|c| c.action.content());
             let mut usable = None;
@@ -445,8 +576,7 @@ impl<D: ClientDisk> Client<D> {
         }
 
         let mut lost = self.disk.list_contents()?;
-        let used = self.in_use();
-        lost.retain(|h| !self.state.trash.contains(h) && !used.contains(h));
+        lost.retain(|c| !self.state.trash.contains(c) && !self.is_used(*c));
         Ok(lost)
     }
 
@@ -461,7 +591,7 @@ impl<D: ClientDisk> Client<D> {
     /// Everything done so far survives a power cut.
     pub fn is_durable(&self) -> bool {
         // A synced record may still point to content that isn't.
-        self.synced >= self.needed && !self.state.records.values().any(|r| r.unsynced)
+        self.synced >= self.needed && self.state.unsynced.is_empty()
     }
 
     fn commit(&mut self, writes: Vec<ClientWrite>) -> Result<()> {
@@ -492,13 +622,12 @@ impl<D: ClientDisk> Client<D> {
         Ok(())
     }
 
-    /// The record of a node that is known to have one.
     fn pending(&self, id: NodeId) -> &Record {
-        self.state.records.get(&id).expect("only nodes with a record have pending changes")
+        self.state.pending(id)
     }
 
-    fn in_use(&self) -> BTreeSet<Content> {
-        self.state.records.values().flat_map(Record::contents).collect()
+    fn is_used(&self, content: Content) -> bool {
+        self.state.using(content).next().is_some()
     }
 
     /// Current content of files the server has not confirmed yet.
@@ -522,12 +651,12 @@ impl<D: ClientDisk> Client<D> {
 
     /// Every node that is, was or will be in this folder.
     fn around(&self, folder: NodeId) -> Known {
-        self.known(self.disk.lists().synced_inside(folder), self.state.record_places.inside(folder))
+        self.known(self.disk.lists().synced_inside(folder), self.state.inside(folder))
     }
 
     /// The same for one name.
     fn around_name(&self, folder: NodeId, name: &str) -> Known {
-        self.known(self.disk.lists().synced_named(folder, name), self.state.record_places.named(folder, name))
+        self.known(self.disk.lists().synced_named(folder, name), self.state.named(folder, name))
     }
 
     /// Whether everything in this folder is known, apart from recent changes.
@@ -588,16 +717,19 @@ impl<D: ClientDisk> Client<D> {
 
     /// A folder deleted elsewhere stays visible while it holds local changes.
     ///
-    /// Searches upwards from the changes: there may be far more deleted files
-    /// than changes. Half-received moves can form a loop, so each folder is
-    /// passed only once.
+    /// Searches upwards from the folders with changes: there may be far more
+    /// deleted files, and far more changes. Half-received moves can form a loop,
+    /// so each folder is passed only once.
     fn holds_changes(&self, folder: NodeId) -> bool {
-        let changes = self.state.records.iter().filter_map(|(id, r)| {
-            // What the server says about our new files makes no difference.
-            let synced = if r.created { None } else { self.synced(*id) };
-            self.view(*id, synced).filter(|(_, live)| *live).map(|(v, _)| v.parent)
-        });
-        let mut next: BTreeSet<NodeId> = changes.collect();
+        // What the server says about our new files makes no difference.
+        let synced = |id: NodeId| match self.state.records.get(&id) {
+            Some(r) if r.created => None,
+            _ => self.synced(id),
+        };
+        let parent = |id: NodeId| self.view(id, synced(id)).filter(|(_, live)| *live).map(|(v, _)| v.parent);
+        let own = self.state.filled().filter(|f| self.state.inside(*f).any(|id| parent(id) == Some(*f)));
+        let others = self.state.unplaced.iter().filter_map(|id| parent(*id));
+        let mut next: BTreeSet<NodeId> = own.chain(others).collect();
         let mut passed = BTreeSet::new();
         while let Some(id) = next.pop_first() {
             if id == folder {
@@ -606,7 +738,7 @@ impl<D: ClientDisk> Client<D> {
             if !passed.insert(id) {
                 continue;
             }
-            let synced = self.synced(id);
+            let synced = synced(id);
             next.extend(synced.as_ref().filter(|n| n.deleted && n.kind == Kind::Folder).map(|n| n.parent));
             if self.state.records.contains_key(&id) {
                 next.extend(self.view(id, synced).filter(|(v, _)| v.kind == Kind::Folder).map(|(v, _)| v.parent));
@@ -681,7 +813,7 @@ impl<D: ClientDisk> Client<D> {
     /// The record for a node, or a new one based on what is visible now.
     fn record(&self, id: NodeId) -> Result<Record, Error> {
         match self.state.records.get(&id) {
-            Some(r) => Ok(r.clone()),
+            Some(r) => Ok(Record::clone(r)),
             None => self.synced(id).as_ref().map(Record::of).ok_or(Error::NotFound),
         }
     }
@@ -905,7 +1037,7 @@ impl<D: ClientDisk> Client<D> {
         if record.created && record.inflight.is_none() {
             writes.push(ClientWrite::DropRecord(id));
             // Something deleted elsewhere may still have been meant to move here.
-            let children = self.state.record_places.inside(id).filter_map(|c| self.state.records.get(&c));
+            let children = self.state.inside(id).map(|c| self.pending(c));
             for child in children.filter(|c| c.moved && c.parent == id) {
                 let stays = Record { moved: false, ..child.clone() };
                 writes.push(if stays.finished() {
@@ -941,15 +1073,14 @@ impl<D: ClientDisk> Client<D> {
     //
     // 1. `unsynced`, then sync this content.
     // 2. `contents_synced`, `prepare` and `commits`, then sync the database.
-    // 3. `db_synced`, then `release` the messages.
+    // 3. `db_synced`, then `release` the messages and `clean_up`.
     //
-    // Only `db_synced` deletes content, so nobody else may be at one of these
+    // Only `clean_up` deletes content, so nobody else may be at one of these
     // steps at the same time.
 
     /// Content that has to be synced first.
     pub fn unsynced(&self) -> Vec<Content> {
-        let contents: BTreeSet<Content> =
-            self.state.records.values().filter(|r| r.unsynced).filter_map(|r| r.content).collect();
+        let contents: BTreeSet<Content> = self.state.unsynced().filter_map(|r| r.content).collect();
         contents.into_iter().collect()
     }
 
@@ -957,7 +1088,7 @@ impl<D: ClientDisk> Client<D> {
     pub fn contents_synced(&mut self, synced: &[Content]) -> Result<()> {
         let synced: BTreeSet<&Content> = synced.iter().collect();
         let mut writes = Vec::new();
-        for record in self.state.records.values().filter(|r| r.unsynced) {
+        for record in self.state.unsynced() {
             // Others were saved too late.
             if record.content.is_some_and(|c| synced.contains(&c)) {
                 writes.extend(record.fallback.iter().copied().map(ClientWrite::Trash));
@@ -972,19 +1103,24 @@ impl<D: ClientDisk> Client<D> {
         self.commits
     }
 
-    /// The database was synced after this commit. Only now, content can be
-    /// deleted that is no longer needed.
-    pub fn db_synced(&mut self, commits: u64) -> Result<()> {
+    /// The database was synced after this commit.
+    pub fn db_synced(&mut self, commits: u64) {
         self.synced = self.synced.max(commits);
-        let trash: Vec<Content> = self.trashed.iter().filter(|(_, at)| **at <= self.synced).map(|(c, _)| *c).collect();
-        if trash.is_empty() {
-            return Ok(());
+    }
+
+    /// Deletes content that is no longer needed, not even after a power cut.
+    /// Returns whether there may be more than `at_most`.
+    pub fn clean_up(&mut self, at_most: usize) -> Result<bool> {
+        let unneeded = self.trashed.iter().filter(|(_, at)| **at <= self.synced);
+        let trash: Vec<Content> = unneeded.map(|(c, _)| *c).take(at_most).collect();
+        for content in &trash {
+            if !self.is_used(*content) {
+                self.disk.delete_content(*content)?;
+            }
         }
-        let used = self.in_use();
-        for content in trash.iter().filter(|c| !used.contains(c)) {
-            self.disk.delete_content(*content)?;
-        }
-        self.commit(trash.into_iter().map(ClientWrite::DropTrash).collect())
+        let more = trash.len() == at_most;
+        self.commit(trash.into_iter().map(ClientWrite::DropTrash).collect())?;
+        Ok(more)
     }
 
     /// The messages, once a power cut can't undo any more what they say.
@@ -1005,20 +1141,16 @@ impl<D: ClientDisk> Client<D> {
 
     fn sync_db(&mut self) -> Result<()> {
         self.disk.sync_db()?;
-        self.db_synced(self.commits)
+        self.db_synced(self.commits);
+        self.clean_up(usize::MAX).map(|_| ())
     }
 
     // ---- Talking to the server ----
 
     /// Tries refused changes again.
     pub fn retry(&mut self) -> Result<()> {
-        let writes = self
-            .state
-            .records
-            .values()
-            .filter(|r| r.attention.is_some())
-            .map(|r| ClientWrite::Record(Record { attention: None, ..r.clone() }))
-            .collect();
+        let refused = self.state.attention();
+        let writes = refused.map(|r| ClientWrite::Record(Record { attention: None, ..r.clone() })).collect();
         self.commit(writes)
     }
 
@@ -1061,26 +1193,17 @@ impl<D: ClientDisk> Client<D> {
             return Ok(Prepared { requests, commits: self.needed });
         }
         let mut requests = vec![Request::Feed { since: self.state.cursor }];
-        let mut wanted = BTreeSet::new();
-        let mut batch: BTreeMap<NodeId, Action> = BTreeMap::new();
-        for r in self.state.records.values().filter(|r| r.attention.is_none()) {
-            let action = match &r.inflight {
-                Some(change) => change.action.clone(),
-                None if r.unsynced => continue,
-                None => match Self::next_action(r) {
-                    Some(action) if action.content().is_none() || !self.held.contains(&r.id) => action,
-                    _ => continue,
-                },
-            };
-            if let Some(content) = action.content()
-                && !matches!(self.uploads.get(&content), Some(Upload::Complete))
-            {
-                wanted.insert(content);
-                continue;
+        let mut looked_at = self.limits.changes_per_poll;
+        let Candidates { mut batch, wanted, needed, .. } = loop {
+            let mut found = self.candidates(looked_at);
+            self.hold_back(&mut found.batch);
+            if !found.more || !found.batch.is_empty() || !found.wanted.is_empty() {
+                break found;
             }
-            batch.insert(r.id, action);
-        }
-        self.hold_back(&mut batch);
+            // They all wait for something that comes later.
+            looked_at *= 4;
+        };
+        self.shrink(&mut batch);
 
         let mut changes = Vec::new();
         let mut writes = Vec::new();
@@ -1088,7 +1211,7 @@ impl<D: ClientDisk> Client<D> {
         for (node, action) in self.in_order(batch) {
             let mut record = self.pending(node).clone();
             if let Some(change) = &record.inflight {
-                changes.push(change.clone());
+                changes.push(Change::clone(change));
                 continue;
             }
             match action {
@@ -1099,7 +1222,7 @@ impl<D: ClientDisk> Client<D> {
             }
             let change = Change { id: ChangeId { device: self.device, number }, node, action };
             number += 1;
-            record.inflight = Some(change.clone());
+            record.inflight = Some(Box::new(change.clone()));
             changes.push(change);
             writes.push(ClientWrite::Record(record));
         }
@@ -1110,15 +1233,43 @@ impl<D: ClientDisk> Client<D> {
         if !changes.is_empty() {
             requests.push(Request::Commit { changes });
         }
-        self.uploads.retain(|h, u| wanted.contains(h) || matches!(u, Upload::Complete));
-        // Small files first; many of them fit in the time of one large file.
-        let mut wanted: Vec<Content> = wanted.into_iter().collect();
-        wanted.sort_by_key(|c| c.size);
+        self.uploads.retain(|c, _| needed.contains(c));
         let mut budget = self.limits.upload_per_poll;
-        for content in wanted {
+        for content in wanted.into_iter().take(self.limits.changes_per_poll) {
             self.upload(content, &mut budget, &mut requests)?;
         }
         Ok(Prepared { requests, commits: self.needed })
+    }
+
+    /// The first changes that could be sent now, if they didn't depend on others.
+    fn candidates(&self, count: usize) -> Candidates {
+        let mut found = Candidates::default();
+        let mut left = count;
+        for (_, _, id) in &self.state.queue {
+            let r = self.pending(*id);
+            let action = match &r.inflight {
+                Some(change) => change.action.clone(),
+                None if r.unsynced => continue,
+                None => match Self::next_action(r) {
+                    Some(action) if action.content().is_none() || !self.held.contains(id) => action,
+                    _ => continue,
+                },
+            };
+            if left == 0 {
+                found.more = true;
+                break;
+            }
+            left -= 1;
+            if let Some(content) = action.content() {
+                let new = found.needed.insert(content);
+                if !matches!(self.uploads.get(&content), Some(Upload::Complete)) {
+                    found.wanted.extend(new.then_some(content));
+                    continue;
+                }
+            }
+            found.batch.insert(*id, action);
+        }
+        found
     }
 
     /// Holds back changes that depend on something not in this batch.
@@ -1128,29 +1279,70 @@ impl<D: ClientDisk> Client<D> {
     /// This includes changes sent before: a crash may have kept only part of the
     /// answer, and not sending again is always safe.
     fn hold_back(&self, batch: &mut BTreeMap<NodeId, Action>) {
-        loop {
-            let blocked: Vec<NodeId> = batch
-                .iter()
-                .filter(|(id, action)| match action {
-                    Action::Create { parent, name, .. } => {
-                        self.parent_missing(*parent, batch) || self.name_taken(**id, *parent, name, batch)
-                    }
-                    Action::Move { parent, name, .. } => {
-                        self.parent_missing(*parent, batch)
-                            || self.name_taken(**id, *parent, name, batch)
-                            || self.parent_still_inside(**id, *parent, batch)
-                    }
-                    Action::Delete { .. } => self.still_filled(**id, batch),
-                    Action::SetContent { .. } | Action::SetAttributes { .. } => false,
-                })
-                .map(|(id, _)| *id)
-                .collect();
-            if blocked.is_empty() {
+        let mut check: BTreeSet<NodeId> = batch.keys().copied().collect();
+        while !check.is_empty() {
+            let mut held = false;
+            while let Some(id) = check.pop_first() {
+                if batch.get(&id).is_some_and(|action| self.is_blocked(id, action, batch)) {
+                    batch.remove(&id);
+                    held = true;
+                    check.extend(self.may_wait_for(id));
+                }
+            }
+            if held {
+                // These depend on all folders above.
+                check.extend(batch.iter().filter(|(_, a)| matches!(a, Action::Move { .. })).map(|(id, _)| *id));
+            }
+        }
+        debug_assert!(!batch.iter().any(|(id, action)| self.is_blocked(*id, action, batch)), "still blocked");
+    }
+
+    fn is_blocked(&self, id: NodeId, action: &Action, batch: &BTreeMap<NodeId, Action>) -> bool {
+        match action {
+            Action::Create { parent, name, .. } => {
+                self.parent_missing(*parent, batch) || self.name_taken(id, *parent, name, batch)
+            }
+            Action::Move { parent, name, .. } => {
+                self.parent_missing(*parent, batch)
+                    || self.name_taken(id, *parent, name, batch)
+                    || self.parent_still_inside(id, *parent, batch)
+            }
+            Action::Delete { .. } => self.still_filled(id, batch),
+            Action::SetContent { .. } | Action::SetAttributes { .. } => false,
+        }
+    }
+
+    /// Whatever could be blocked because this isn't sent: what goes into this
+    /// folder, or gets one of its names, and the folders it is in. Moves can
+    /// also wait for others.
+    fn may_wait_for(&self, id: NodeId) -> Vec<NodeId> {
+        let mut waiting: Vec<NodeId> = self.state.inside(id).collect();
+        let synced = self.synced(id);
+        let old = synced.as_ref().map(|n| (n.parent, n.name.as_str()));
+        for (parent, name) in self.pending(id).places().chain(old) {
+            waiting.push(parent);
+            waiting.extend(self.state.named(parent, name));
+        }
+        waiting
+    }
+
+    /// Takes only a part of too many changes. Whatever they wait for, one of
+    /// them waits for no other, or some wait for each other. So one half has
+    /// changes that can go alone, unless some in both wait for each other.
+    fn shrink(&self, batch: &mut BTreeMap<NodeId, Action>) {
+        while batch.len() > self.limits.changes_per_poll {
+            let Some(middle) = batch.keys().nth(batch.len() / 2).copied() else { return };
+            let mut first = batch.clone();
+            let mut second = first.split_off(&middle);
+            self.hold_back(&mut second);
+            if second.is_empty() {
+                self.hold_back(&mut first);
+                second = first;
+            }
+            if second.is_empty() {
                 return;
             }
-            for id in blocked {
-                batch.remove(&id);
-            }
+            *batch = second;
         }
     }
 
@@ -1301,7 +1493,7 @@ impl<D: ClientDisk> Client<D> {
     /// Stops trying until the user asks for it.
     fn not_uploaded(&mut self, content: Content, reason: Refusal) -> Result<()> {
         self.uploads.remove(&content);
-        let affected = self.state.records.values().filter(|r| r.contents().any(|c| c == content));
+        let affected = self.state.using(content);
         let writes = affected.map(|r| ClientWrite::Record(Record { attention: Some(reason), ..r.clone() })).collect();
         self.commit(writes)
     }
@@ -1512,10 +1704,13 @@ impl<D: ClientDisk> Client<D> {
     fn merge(&mut self, record: Record, node: &Node, writes: &mut Vec<ClientWrite>) {
         self.merged.insert(record.id, node.id);
         writes.push(ClientWrite::DropRecord(record.id));
-        for child in self.state.records.values().filter(|c| c.parent == record.id) {
+        for child in self.state.inside(record.id).map(|id| self.pending(id)) {
+            if child.parent != record.id {
+                continue; // Moved away again, or already on its way out.
+            }
             writes.push(ClientWrite::Record(Record { parent: node.id, ..child.clone() }));
         }
-        let existing = self.state.records.get(&node.id);
+        let existing = self.state.records.get(&node.id).map(|r| &**r);
         if let Some(existing) = existing
             && existing.moved
             && self.inside(node.id, record.id)

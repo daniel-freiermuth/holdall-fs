@@ -1098,6 +1098,93 @@ fn millions_of_files() {
     });
 }
 
+/// Measures copying in very many files without a connection, and uploading them
+/// later. `FILES=100000` changes how many, a million is usual.
+#[test]
+#[ignore = "takes long and only measures"]
+fn a_million_pending_files() {
+    if !isolated("a_million_pending_files") {
+        return;
+    }
+    let files: usize = std::env::var("FILES").map_or(1_000_000, |n| n.parse().unwrap());
+    let mut world = World::new("million-pending");
+    let one = world.start("one");
+    fs::write(one.join("first"), "first").unwrap();
+    fs::create_dir(one.join("deleted")).unwrap();
+    world.wait_until_safe("one");
+    fs::remove_dir(one.join("deleted")).unwrap();
+    world.wait_until_safe("one");
+    world.kill_server();
+    let pid = world.clients["one"].id();
+    let memory = || {
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let line = |name| status.lines().find_map(|l| l.strip_prefix(name)).unwrap().trim().to_owned();
+        format!("memory {}, at most {}", line("VmRSS:"), line("VmHWM:"))
+    };
+    let seconds = |work: &dyn Fn()| {
+        let start = Instant::now();
+        work();
+        start.elapsed().as_secs_f64()
+    };
+    // Someone works with other files all the time.
+    let slowest = Arc::new(AtomicU64::new(0));
+    let (file, measured) = (one.join("first"), slowest.clone());
+    std::thread::spawn(move || {
+        loop {
+            let start = Instant::now();
+            if fs::write(&file, "again").is_err() {
+                return;
+            }
+            measured.fetch_max(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+            sleep(Duration::from_millis(100));
+        }
+    });
+    let others = |world: &World| {
+        let list = seconds(&|| assert!(fs::read_dir(&one).unwrap().count() > 0));
+        let status = seconds(&|| drop(world.status("one")));
+        let save = slowest.swap(0, Ordering::Relaxed);
+        format!("listing the root {list:.3} s, status {status:.3} s, saving at most {save} ms")
+    };
+    let start = Instant::now();
+    for n in 0..files {
+        let folder = one.join(format!("copied/{:04}", n / 1000));
+        if n % 1000 == 0 {
+            fs::create_dir_all(&folder).unwrap();
+        }
+        fs::write(folder.join(format!("file {n:07}.txt")), format!("content {n}")).unwrap();
+        if (n + 1) % (files / 10) == 0 {
+            println!("{} files after {:.0} s, {}; {}", n + 1, start.elapsed().as_secs_f64(), memory(), others(&world));
+        }
+    }
+    // The file above may be pending at any time.
+    let pending = |status: &str| status.lines().find_map(|l| l.strip_suffix(" pending")?.parse().ok()).unwrap_or(0);
+    let send = |world: &mut World| {
+        world.start_server();
+        let (start, mut told) = (Instant::now(), Instant::now());
+        while pending(&world.status("one")) > 1 {
+            sleep(Duration::from_millis(500));
+            if told.elapsed() > Duration::from_secs(20) {
+                told = Instant::now();
+                let status = world.status("one");
+                let short: Vec<&str> = status.lines().take(2).collect();
+                println!(
+                    "{:.0} s: {}; {}; {}",
+                    start.elapsed().as_secs_f64(),
+                    short.join(", "),
+                    memory(),
+                    others(world)
+                );
+            }
+            assert!(start.elapsed() < Duration::from_hours(1), "{}", world.status("one"));
+        }
+        println!("on the server after {:.0} s, {}; {}", start.elapsed().as_secs_f64(), memory(), others(world));
+        world.kill_server();
+    };
+    send(&mut world);
+    println!("deleted after {:.0} s", seconds(&|| fs::remove_dir_all(one.join("copied")).unwrap()));
+    send(&mut world);
+}
+
 fn noise(seed: u64, size: usize) -> Vec<u8> {
     let mut rng = Rng::new(seed);
     (0..size / 8).flat_map(|_| rng.next_u64().to_le_bytes()).collect()

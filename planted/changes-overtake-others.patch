@@ -1,0 +1,14 @@
+Test: simulator
+
+A change is sent before another one that it depends on.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -1321,7 +1321,6 @@
+         let old = synced.as_ref().map(|n| (n.parent, n.name.as_str()));
+         for (parent, name) in self.pending(id).places().chain(old) {
+             waiting.push(parent);
+-            waiting.extend(self.state.named(parent, name));
+         }
+         waiting
+     }

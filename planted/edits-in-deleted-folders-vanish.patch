@@ -1,0 +1,15 @@
+Test: simulator a_deleted_folder_stays
+
+A folder deleted elsewhere disappears although a file in it was changed here.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -697,7 +697,7 @@
+         let places = &self.state.record_places;
+         let own = places.folders().filter(|f| places.inside(*f).any(|id| parent(id) == Some(*f)));
+         let others = self.state.unplaced.iter().filter_map(|id| parent(*id));
+-        let mut next: BTreeSet<NodeId> = own.chain(others).collect();
++        let mut next: BTreeSet<NodeId> = own.chain(others.take(0)).collect();
+         let mut passed = BTreeSet::new();
+         while let Some(id) = next.pop_first() {
+             if id == folder {

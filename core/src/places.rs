@@ -5,8 +5,9 @@ use std::collections::BTreeSet;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Places(BTreeSet<(NodeId, String, NodeId)>);
 
-const FIRST: NodeId = NodeId { device: 0, number: 0 };
-const LAST: NodeId = NodeId { device: u32::MAX, number: u32::MAX };
+/// For ranges: before and after all others.
+pub const FIRST: NodeId = NodeId { device: 0, number: 0 };
+pub const LAST: NodeId = NodeId { device: u32::MAX, number: u32::MAX };
 
 impl Places {
     pub fn add(&mut self, parent: NodeId, name: &str, id: NodeId) {

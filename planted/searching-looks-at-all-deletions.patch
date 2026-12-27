@@ -1,0 +1,15 @@
+Test: simulator pending_changes_do_not
+
+With very many deleted files, showing a folder takes seconds.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -334,7 +334,7 @@
+                 self.queue.extend(r.rank());
+                 self.attention.extend(r.attention.map(|_| r.id));
+                 self.unsynced.extend(r.unsynced.then_some(r.id));
+-                self.unplaced.extend((!r.own_place() && !r.deleted).then_some(r.id));
++                self.unplaced.extend((!r.own_place()).then_some(r.id));
+                 self.contents.extend(r.contents().map(|c| (short(c), r.id)));
+                 self.records.insert(r.id, Box::new(r.clone()));
+             }

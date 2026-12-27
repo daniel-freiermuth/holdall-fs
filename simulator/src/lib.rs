@@ -6,7 +6,7 @@ mod run;
 mod tables;
 
 pub use disk::{Crash, SimDisk};
-pub use run::{Config, Stats, run};
+pub use run::{Config, Stats, client_limits, run};
 pub use tables::{ClientTables, ServerTables, Tables};
 
 /// `SplitMix64`: small, and stable across versions, so seeds stay valid.

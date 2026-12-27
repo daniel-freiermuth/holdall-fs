@@ -79,7 +79,7 @@ impl<D: ClientDisk> Client<D> {
             shared: recovery.shared,
             found,
             needed: BTreeSet::new(),
-            records: self.state.records.clone(),
+            records: self.state.records.iter().map(|(id, r)| (*id, Record::clone(r))).collect(),
             ids: BTreeMap::new(),
             next_node: self.state.next_node,
             missing: Vec::new(),
@@ -101,8 +101,9 @@ impl<D: ClientDisk> Client<D> {
         let dropped = self.state.records.keys().filter(|id| !records.contains_key(id));
         writes.extend(dropped.map(|id| ClientWrite::DropRecord(*id)));
         let used: BTreeSet<Content> = records.values().flat_map(Record::contents).collect();
-        writes.extend(self.in_use().difference(&used).copied().map(ClientWrite::Trash));
-        let changed = records.into_iter().filter(|(id, r)| self.state.records.get(id) != Some(r));
+        let before: BTreeSet<Content> = self.state.records.values().flat_map(|r| r.contents()).collect();
+        writes.extend(before.difference(&used).copied().map(ClientWrite::Trash));
+        let changed = records.into_iter().filter(|(id, r)| self.state.records.get(id).is_none_or(|old| **old != *r));
         writes.extend(changed.map(|(_, r)| ClientWrite::Record(r)));
         writes.push(ClientWrite::Counters { next_node, next_change: self.state.next_change });
         writes.push(ClientWrite::Cursor(recovery.cursor));
@@ -171,7 +172,7 @@ impl<D: ClientDisk> Plan<'_, D> {
         for id in changed.into_iter().chain(pending).collect::<BTreeSet<_>>() {
             // The list may already have what we have just created, if only the
             // answer is missing. Then our record knows more.
-            let record = self.client.state.records.get(&id).or_else(|| self.records.get(&id));
+            let record = self.client.state.records.get(&id).map(|r| &**r).or_else(|| self.records.get(&id));
             if record.is_some_and(|r| r.created) {
                 if let Some(mut record) = self.records.remove(&id) {
                     record.parent = self.place_of(&record);

@@ -103,6 +103,12 @@ The measurements with 3 million files need 2 GB of free space:
 cargo test --release -p fileserver-client --test folder millions -- --ignored --nocapture
 ```
 
+Copying in, uploading and deleting a million files needs about 5 GB and an hour. `FILES=100000` in front takes a few minutes:
+
+```sh
+cargo test --release -p fileserver-client --test folder a_million -- --ignored --nocapture
+```
+
 ## Where things are
 
 | Folder | Contents |

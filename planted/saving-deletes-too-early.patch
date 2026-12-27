@@ -4,12 +4,12 @@ Old content is deleted before the change that replaced it is durable.
 
 --- a/core/src/client.rs
 +++ b/core/src/client.rs
-@@ -935,7 +935,7 @@
-     /// deleted that is no longer needed.
-     pub fn db_synced(&mut self, commits: u64) -> Result<()> {
-         self.synced = self.synced.max(commits);
--        let trash: Vec<Content> = self.trashed.iter().filter(|(_, at)| **at <= self.synced).map(|(c, _)| *c).collect();
-+        let trash: Vec<Content> = self.trashed.iter().map(|(c, _)| *c).collect();
-         if trash.is_empty() {
-             return Ok(());
-         }
+@@ -1079,7 +1079,7 @@
+     /// Deletes content that is no longer needed, not even after a power cut.
+     /// Returns whether there may be more than `at_most`.
+     pub fn clean_up(&mut self, at_most: usize) -> Result<bool> {
+-        let unneeded = self.trashed.iter().filter(|(_, at)| **at <= self.synced);
++        let unneeded = self.trashed.iter().filter(|(_, at)| **at <= self.commits);
+         let trash: Vec<Content> = unneeded.map(|(c, _)| *c).take(at_most).collect();
+         for content in &trash {
+             if !self.is_used(*content) {

@@ -10,7 +10,6 @@ use fileserver_core::server::{self, Server};
 use std::collections::{BTreeMap, BTreeSet};
 
 const PART: u64 = 5;
-const CLIENT: client::Limits = client::Limits { part_size: PART, upload_per_poll: 4 * PART };
 const SERVER: server::Limits = server::Limits { part_size: PART, feed_nodes: 3 };
 const NAMES: [&str; 5] = ["a", "b", "c.txt", "d.txt", "tmp"];
 /// Content that several users may create independently.
@@ -23,6 +22,12 @@ pub struct Config {
     pub power_cuts: bool,
     /// Mostly edits of the same few files instead of all operations.
     pub edits_only: bool,
+}
+
+/// Some clients send very few changes at once, so that others have to wait.
+pub fn client_limits(seed: u64) -> client::Limits {
+    let changes_per_poll = [1, 3, 1_000][(seed % 3) as usize];
+    client::Limits { part_size: PART, upload_per_poll: 4 * PART, changes_per_poll }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -83,6 +88,7 @@ enum Saving {
     Contents { unsynced: Vec<Content>, covered: usize },
     Records { unsynced: Vec<Content>, covered: usize },
     Database { prepared: Prepared, commits: u64, on_disk: usize, covered: usize },
+    Cleaning,
 }
 
 struct Machine {
@@ -100,8 +106,8 @@ struct Machine {
 }
 
 impl Machine {
-    fn new(device: u32, added: Seq) -> Self {
-        let (client, _) = Client::start(SimDisk::default(), device, CLIENT).expect("no crash armed");
+    fn new(device: u32, added: Seq, limits: client::Limits) -> Self {
+        let (client, _) = Client::start(SimDisk::default(), device, limits).expect("no crash armed");
         Self { device, client, added, asked: BTreeMap::new(), recent: Vec::new(), saving: None, has_access: true }
     }
 }
@@ -114,6 +120,7 @@ enum Message {
 struct World {
     rng: Rng,
     config: Config,
+    limits: client::Limits,
     /// Messages delivered per network step; varies between runs.
     network_speed: usize,
     machines: Vec<Machine>,
@@ -135,12 +142,14 @@ struct World {
 
 pub fn run(seed: u64, config: Config, log: bool) -> Stats {
     let server = Server::start(SimDisk::default(), SERVER, [1; 16]).expect("no crash armed");
-    let machines = (0..config.clients).map(|i| Machine::new(i as u32 + 1, 0)).collect();
+    let limits = client_limits(seed);
+    let machines = (0..config.clients).map(|i| Machine::new(i as u32 + 1, 0, limits)).collect();
     let mut rng = Rng::new(seed);
     let mut world = World {
         network_speed: [1, 3, 12][rng.below(3)],
         rng,
         config,
+        limits,
         machines,
         server,
         network: Vec::new(),
@@ -319,7 +328,7 @@ impl World {
             self.log(|| format!("laptop {}: replaced by a new one", i + 1));
             self.stats.new_devices += 1;
             self.last_device += 1;
-            self.machines[i] = Machine::new(self.last_device, self.server.state().seq);
+            self.machines[i] = Machine::new(self.last_device, self.server.state().seq, self.limits);
             self.network.retain(|m| !matches!(m, Message::ToServer(at, _) | Message::ToClient(at, _) if *at == i));
         }
     }
@@ -651,12 +660,17 @@ impl World {
                 })
             }
             Some(Saving::Database { prepared, commits, on_disk, covered }) => {
-                let synced = m.client.disk.sync_first(on_disk).and_then(|()| m.client.db_synced(commits));
-                synced.map(|()| {
+                m.client.disk.sync_first(on_disk).map(|()| {
+                    m.client.db_synced(commits);
+                    m.saving = Some(Saving::Cleaning);
                     m.recent.drain(..covered);
                     Some(m.client.release(prepared).expect("the database is synced"))
                 })
             }
+            Some(Saving::Cleaning) => m.client.clean_up(1).map(|more| {
+                m.saving = more.then_some(Saving::Cleaning);
+                None
+            }),
         };
         match done {
             Err(_) => self.crash_client(i, None),
@@ -786,6 +800,9 @@ impl World {
             m.client.set_held(BTreeSet::new());
             m.has_access = true;
         }
+        for i in 0..self.machines.len() {
+            self.finish_saving(i);
+        }
         for _ in 0..2_000 {
             while !self.network.is_empty() {
                 let message = self.network.remove(0);
@@ -847,7 +864,7 @@ impl World {
         if let Some(expected) = &self.expected {
             assert_eq!(*expected, trees[0], "result differs from what the user did");
         }
-        let mut new = Machine::new(self.last_device + 1, 0);
+        let mut new = Machine::new(self.last_device + 1, 0, self.limits);
         let mut folders = vec![ROOT];
         while let Some(folder) = folders.pop() {
             assert_eq!(

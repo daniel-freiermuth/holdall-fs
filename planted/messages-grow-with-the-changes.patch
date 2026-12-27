@@ -1,0 +1,14 @@
+Test: simulator many_changes
+
+Too many changes go into one message, which the server then refuses.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -1171,7 +1171,6 @@
+             // They all wait for something that comes later.
+             looked_at *= 4;
+         };
+-        self.shrink(&mut batch);
+ 
+         let mut changes = Vec::new();
+         let mut writes = Vec::new();

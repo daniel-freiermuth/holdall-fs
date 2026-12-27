@@ -157,6 +157,13 @@ Programs can go on between all steps. What they save meanwhile belongs to the ne
 
 **Files that stay open for a long time**, such as logs, are normally uploaded on close. If the local file system supports instant copies (reflinks, e.g. Btrfs or XFS), an intermediate version can be uploaded every 10 minutes. The status shows them as "open, not uploaded".
 
+**Very many changes go in portions.** The client keeps a queue of everything pending: first what was sent before, then moves, deletions and new folders, then content from small to large, and deleted folders last. One round looks at the first 10,000 changes.
+
+- Changes may depend on each other: a new file needs its folder, and a name must be free. Whatever has to wait for something outside of the portion is held back.
+- If everything in it has to wait, the portion grows until something can go.
+- If too many could go then, it is halved. One half always has changes that wait for no others. Only changes that all wait for each other stay together, such as two files that swap names.
+- The answers are handled in steps of about 20 ms, so that programs don't have to wait.
+
 ### 3.4 Working with files during an upload
 
 The upload must not contain a mix of two versions:
@@ -342,7 +349,7 @@ For the first connection this means:
 
 **A folder that isn't loaded yet is never shown as empty.** The client loads it first or, without a connection, reports an error. Otherwise programs could mistake missing knowledge for missing files. The same applies to a single name: until the folder is loaded or the server was asked for it, the client doesn't claim that a name is free.
 
-**Lists are never kept in memory completely**, neither on the client nor on the server. Only pending changes are. If the database can't be read, the process ends: treating the failure as "no such file" could lose data, while a crash is safe.
+**Lists are never kept in memory completely**, neither on the client nor on the server. Only pending changes are, with about 500 bytes each. If the database can't be read, the process ends: treating the failure as "no such file" could lose data, while a crash is safe.
 
 The server doesn't need a separate change log. Every file and folder, including deleted ones, stores the number of its last change, so the client receives everything with a higher number. This works after any time offline, and a file changed 50 times is sent once.
 
@@ -547,6 +554,8 @@ flowchart LR
 | **Disk** | Remembers what was synced. A power cut keeps that. From everything else, the newest database changes disappear, and content may be intact, cut off, full of zeros or gone |
 | **Failures** | A laptop or the server is killed or loses power, also in the middle of an operation: the disk stops working after a random number of steps |
 
+A third of the runs each let a laptop send at most 1, 3 or 1,000 changes at once, so changes often have to wait for others.
+
 **One run:**
 
 1. Up to 600 random steps. Each one is something a user does, messages being exchanged, or a failure.
@@ -678,6 +687,14 @@ Each milestone must pass before the next one starts.
 **The test version is not ready for real files:** every device sees and may change everything. All known limits and open work are in `backlog.md`.
 
 Measured on one machine without network delay: 10,000 tiny files are copied into the folder in 10 to 12 s and are safe on the server 1 to 2 s later. On Daniel's desktop it takes 7 to 9 s. `copying_small_files` in `client/tests/folder.rs` measures it. A 1.5 GB file takes 2.7 s to copy and 7 s to upload.
+
+A million tiny files in 1,000 folders, copied in without a connection (`a_million_pending_files`):
+
+| Measured | Copying in | Uploading | Deleting | Sending the deletions |
+|---|---|---|---|---|
+| Time | 15 min | 12 min | 4 min | 4 min |
+| Most memory of the client | 510 MB | 542 MB | | 797 MB |
+| Longest wait when saving another file | 0.1 s | 0.6 s | | 1.3 s once, otherwise below 0.8 s |
 
 A 10-minute video of 292 MB, over a simulated connection with 1 MB/s and 50 ms delay:
 

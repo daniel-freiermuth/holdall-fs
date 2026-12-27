@@ -1,17 +1,19 @@
 //! Exchanges changes with the server in the background.
 
-use crate::files::Shared;
+use crate::files::{BREAK, LONGEST_TURN, Shared};
 use crate::status::{self, halted};
 use fileserver_core::client::Unknown;
-use fileserver_core::protocol::{Envelope, Halt, LONGEST_WAIT, Reply, Request, Seq};
+use fileserver_core::protocol::{Envelope, Halt, LONGEST_WAIT, Reply, Request, Response, Seq};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Content sent at once; more would be lost when the connection breaks.
+/// Sent at once; more would be lost when the connection breaks.
 const MAX_BODY: usize = 1024 * 1024;
+/// Results handled before looking at the time.
+const PORTION: usize = 20;
 const PAUSE: Duration = Duration::from_secs(1);
 const MAX_PAUSE: Duration = Duration::from_secs(5);
 /// After syncing, the disk is left alone for this many times as long.
@@ -23,8 +25,18 @@ const GATHER: Duration = Duration::from_millis(100);
 fn size(request: &Request) -> usize {
     match request {
         Request::Part { bytes, .. } => bytes.len() + 64,
+        // They stay together: some depend on each other.
+        Request::Commit { changes } => changes.len() * 256,
         _ => 64,
     }
+}
+
+/// Splits a long answer, so that programs can get their turn in between.
+fn in_portions(response: Response) -> Vec<Response> {
+    let Response::Results(results) = response else { return vec![response] };
+    let mut results = results.into_iter();
+    let portion = || Some(results.by_ref().take(PORTION).collect::<Vec<_>>()).filter(|p| !p.is_empty());
+    std::iter::from_fn(portion).map(Response::Results).collect()
 }
 
 impl Shared {
@@ -75,20 +87,29 @@ impl Shared {
             state.server = Some(server);
         }
         state.repair().map_err(|_| "local storage failed")?;
-        let before = state.changes();
-        let handle = || {
-            state.client.reach(position)?;
-            responses.into_iter().try_for_each(|response| state.client.handle(response))
-        };
-        if handle().is_err() {
-            state.broken = true;
-            return Err("local storage failed".into());
+        let mut before = state.changes();
+        let mut changed = false;
+        let mut handled = state.client.reach(position);
+        let mut since = Instant::now();
+        for portion in responses.into_iter().flat_map(in_portions) {
+            if handled.is_ok() && since.elapsed() > LONGEST_TURN {
+                changed |= state.changes() != before;
+                drop(state);
+                thread::sleep(BREAK);
+                state = self.lock();
+                state.repair().map_err(|_| "local storage failed")?;
+                before = state.changes();
+                since = Instant::now();
+            }
+            handled = handled.and_then(|()| state.client.handle(portion));
         }
-        let changed = state.changes() != before;
+        changed |= state.changes() != before;
+        state.broken |= handled.is_err();
         drop(state);
         if changed {
             self.changed_elsewhere();
         }
+        handled.map_err(|_| "local storage failed")?;
         Ok(position.seq)
     }
 

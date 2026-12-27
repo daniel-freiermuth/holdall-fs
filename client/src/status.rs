@@ -80,12 +80,16 @@ fn status(state: &mut State) -> Status {
         return Status { safe: false, text: "The local storage can't be used\n".into() };
     }
     let client = &state.client;
-    let (attention, pending): (Vec<&Record>, Vec<&Record>) =
-        client.state().records.values().partition(|r| r.attention.is_some());
+    let records = &client.state().records;
+    let mut attention = client.state().attention();
+    let refused = attention.len();
+    // There may be millions, so only those that are shown are looked at.
+    let pending = records.len() - refused;
+    let mut waiting = records.values().filter(|r| r.attention.is_none());
     let recovered = state.client.disk.recovered().unwrap_or_default();
     let missing = state.client.disk.still_missing();
     let writing = state.unsaved();
-    let unclear = attention.len() + recovered.len() + missing.len();
+    let unclear = refused + recovered.len() + missing.len();
 
     let mut out = String::new();
     let _ = match &state.problem {
@@ -99,7 +103,7 @@ fn status(state: &mut State) -> Status {
         out.push_str("It is not certain that the server still has everything\n");
     } else if client.state().recovery.is_some() {
         out.push_str("The server was restored from a backup; finding out what it lacks\n");
-    } else if pending.is_empty() && unclear == 0 && writing.is_empty() {
+    } else if pending == 0 && unclear == 0 && writing.is_empty() {
         out.push_str("All safe\n");
         return Status { safe: true, text: out };
     }
@@ -114,9 +118,9 @@ fn status(state: &mut State) -> Status {
         }
     };
     let file = |p: &PathBuf| one_line(&p.display().to_string());
-    section("pending", pending.len(), &mut pending.iter().map(|r| describe(client, r)));
+    section("pending", pending, &mut waiting.by_ref().map(|r| describe(client, r)));
     section("open, not uploaded", writing.len(), &mut writing.iter().map(|id| path(client, *id)));
-    section("need attention", attention.len(), &mut attention.iter().map(|r| describe(client, r)));
+    section("need attention", refused, &mut attention.by_ref().map(|r| describe(client, r)));
     section("recovered after a crash", recovered.len(), &mut recovered.iter().map(file));
     let title = format!(
         "not on the restored server and not on this device; another device may still bring them back. \

@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 73.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 74.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -30,11 +30,6 @@ Nothing in progress.
 
 ## Next
 
-### 17. Copy in hundreds of thousands of files at once
-
-- **Why:** all changes go into one message, which the server refuses above 32 MB. With several hundred thousand pending changes, nothing would be uploaded any more. Nothing is lost, but it doesn't recover by itself. Pending changes are also kept in memory, and every round looks at all of them. The same goes for what a restored server lacks.
-- **Done when:** a million new files copied in without a connection are uploaded once it is back, without the client getting slow or needing more than 1 GB of memory. The simulator splits changes into several messages, too.
-
 ### 72. A device that is added again sends its new files
 
 - **Why:** if a device was removed and is added again with the same data folder, it gets another number. Files that were new and not yet uploaded are then refused, because their IDs have the old number. They stay on the device and the status names them, but with the wrong reason "no write access". After a restore it works (number 15).
@@ -45,13 +40,17 @@ Nothing in progress.
 - **Why:** a router that sends requests straight back makes one address enough at home and elsewhere. But when the laptop changes networks, a movie stops for about 7 seconds, and changes from others need up to 16 seconds. Without any connection for longer than about 10 seconds, reading fails with an error.
 - **Done when:** the client hears from Linux that the network has changed and connects again within a second. Reading waits a sensible time for a connection before it fails. Both are tested through Caddy.
 
+### 16. Upload files that stay open for a long time
+
+- **Why:** they wait until they are closed. What a program has written to a log or a database for days is only on this device.
+- **Done when:** a file that stays open is uploaded every 10 minutes from an instant copy, as described in `design.md`, section 3.3. Each version is what was in the file at one moment, not a mix. Without instant copies, the status says that it isn't uploaded, as today.
+
 ## Later
 
 ### Milestone 2: pending changes
 
 - **13. Upload only changed parts** of large files.
 - **14. Priorities:** opened files before bulk transfers. Also for parts read ahead: at 1 MB/s, opening another file right after playing a movie took 2 s.
-- **16. Upload files that stay open for a long time.** Currently they wait until they are closed.
 - **19. Instant moving and copying inside the folder.** Moving already is, except between shared folders later. Copies could reuse the content instead of reading and storing it again.
 - **20. Bad connections with real processes:** delay, lost packets, 1 MB/s. So far mostly simulated.
 - **60. Full speed on a gigabit connection:** at least 80 MB/s for large files in both directions, as in the requirements. So far only measured on one machine, without a real network. Many small files are number 18.
@@ -102,6 +101,7 @@ Nothing in progress.
 - **43. Reading on a full disk.** If pending changes fill the disk, uploaded files larger than about 4 MB can't be opened until there is space. They could be read without storing them.
 - **37. Review how we use SQLite** against current recommendations: settings, indexes, queries.
 - **49. Use waiting times during the first list.** At 1 MB/s it takes 165 s, of which only 128 s are the transfer. The client could ask for the next block while it stores the last one.
+- **73. A restored server that lacks very much.** What it lacks is compared in memory and written in one transaction. With hundreds of thousands of such files, the client may need several GB and stand still for a while. Measure first.
 - **71. Deleted files stay in the lists forever,** on client and server. Reading a folder also reads everything that was ever deleted in it. Measure first; the client may only need deleted folders.
 - **38. A folder with 250,000 entries takes 0.65 s to list.** Probably rare.
 

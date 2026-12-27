@@ -6,6 +6,7 @@ use fileserver_core::protocol::{
     Action, Attributes, Change, Content, Kind, Node, NodeId, Outcome, ROOT, Request, Response, Seq,
 };
 use fileserver_simulator::{ClientTables, Crash, Rng, SimDisk};
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 fn id(number: u32) -> NodeId {
@@ -45,6 +46,24 @@ fn deleted_folders_that_contain_each_other_are_searched_once() {
     assert!(client.get(id(1)).is_none());
 }
 
+/// Someone moves a file into a folder and deletes that, while the file is
+/// changed here.
+#[test]
+fn a_deleted_folder_stays_while_a_file_in_it_is_changed_here() {
+    let (mut client, _) = Client::start(SimDisk::default(), 1, Limits::default()).unwrap();
+    let nodes = |seq, deleted| {
+        let folder = |number, parent| node(number, parent, Kind::Folder, seq, deleted);
+        let file = node(4, if deleted { id(2) } else { ROOT }, Kind::File, seq, deleted);
+        vec![folder(1, ROOT), folder(2, id(1)), folder(3, ROOT), file]
+    };
+    client.handle(feed(0, 1, nodes(1, false))).unwrap();
+    let handle = client.open(id(4)).unwrap();
+    client.close(handle, b"new".to_vec(), Attributes::default()).unwrap();
+    client.handle(feed(1, 2, nodes(2, true))).unwrap();
+    let there = |number| client.get(id(number)).is_some();
+    assert_eq!([1, 2, 3, 4].map(there), [true, true, false, true]);
+}
+
 /// Someone deletes a large folder and creates it again, e.g. `node_modules`.
 #[test]
 fn deleted_files_do_not_slow_down_a_new_folder_with_the_same_name() {
@@ -60,6 +79,24 @@ fn deleted_files_do_not_slow_down_a_new_folder_with_the_same_name() {
     // Takes a few milliseconds, but reading all deleted files every time would
     // take many seconds.
     assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+}
+
+/// Searching a deleted folder must not look at everything that is pending.
+#[test]
+fn pending_changes_do_not_slow_down_deleted_folders() {
+    let (mut client, _) = Client::start(SimDisk::default(), 1, Limits::default()).unwrap();
+    let mut nodes = vec![node(1, ROOT, Kind::Folder, 1, true), node(2, ROOT, Kind::Folder, 1, false)];
+    nodes.extend((3..20_000).map(|n| node(n, id(2), Kind::File, 1, false)));
+    client.handle(feed(0, 1, nodes)).unwrap();
+    for n in 3..20_000 {
+        client.remove(id(n)).unwrap();
+        client.create_file(id(2), &format!("new {n}"), Vec::new(), Attributes::default()).unwrap();
+    }
+    let start = Instant::now();
+    for _ in 0..1000 {
+        assert_eq!(client.lookup(ROOT, "Folder 1"), Ok(None));
+    }
+    assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
 }
 
 /// A file is deleted here while a program still has it open and someone else
@@ -113,6 +150,54 @@ fn sent(client: &mut Client<SimDisk<ClientTables>>) -> Option<Change> {
         Request::Commit { mut changes } => changes.pop(),
         _ => None,
     })
+}
+
+/// Many files are renamed, each to the old name of another. However they depend
+/// on each other, a message has at most `at_once` changes, unless they only
+/// work together.
+#[test]
+fn many_changes_go_in_several_messages() {
+    const FILES: u32 = 100;
+    let limits = |changes_per_poll| Limits { changes_per_poll, ..Limits::default() };
+    let largest = |at_once, new_name: &dyn Fn(u32) -> u32| {
+        let (mut client, _) = Client::start(SimDisk::default(), 1, limits(at_once)).unwrap();
+        let mut files: Vec<Node> = (1..=FILES).map(|n| node(n, ROOT, Kind::File, n.into(), false)).collect();
+        client.handle(feed(0, FILES.into(), files.clone())).unwrap();
+        for step in ["moving", ""] {
+            for n in 1..=FILES {
+                client.rename(id(n), ROOT, &format!("{step}File {}", new_name(n))).unwrap();
+            }
+        }
+        let (mut largest, mut seq) = (0, u64::from(FILES));
+        while !client.state().records.is_empty() {
+            let mut requests = client.poll().unwrap();
+            let Some(Request::Commit { changes }) = requests.pop() else { panic!("nothing is sent any more") };
+            largest = largest.max(changes.len());
+            let moved: BTreeSet<NodeId> = changes.iter().map(|c| c.node).collect();
+            let results = changes.into_iter().map(|change| {
+                let Action::Move { name, .. } = change.action else { panic!("{change:?}") };
+                let taken = files.iter().find(|f| f.name == name && !moved.contains(&f.id));
+                assert_eq!(taken, None, "the name isn't free yet");
+                seq += 1;
+                let file = files.iter_mut().find(|f| f.id == change.node).unwrap();
+                *file = Node { name, place_version: seq, seq, ..file.clone() };
+                (change.id, Outcome::Done(file.clone()))
+            });
+            let results = results.collect();
+            client.handle(Response::Results(results)).unwrap();
+        }
+        assert!(files.iter().all(|f| f.name == format!("File {}", new_name(f.id.number))));
+        largest
+    };
+    for at_once in [1, 7, 1_000] {
+        let expected = at_once.min(FILES as usize);
+        assert!(largest(at_once, &|n| n + 1000) <= expected);
+        assert!(largest(at_once, &|n| n + 1) <= expected, "each waits for the next");
+        assert!(largest(at_once, &|n| n - 1) <= expected, "each waits for the one before");
+        // Pairs, and all of them in a circle.
+        assert!(largest(at_once, &|n| ((n - 1) ^ 1) + 1) <= expected.max(2));
+        assert_eq!(largest(at_once, &|n| n % FILES + 1), FILES as usize);
+    }
 }
 
 /// After a failure the client starts again while the answer is still coming.

@@ -3,11 +3,11 @@
 //!
 //! `SEEDS=100000` runs more sequences, `SEED=42` repeats one.
 
-use fileserver_core::client::{self, Client};
+use fileserver_core::client::Client;
 use fileserver_core::disk::{Database, ServerLists};
 use fileserver_core::protocol::*;
 use fileserver_core::server::{Limits, Server};
-use fileserver_simulator::{ClientTables, Rng, ServerTables, SimDisk};
+use fileserver_simulator::{ClientTables, Rng, ServerTables, SimDisk, client_limits};
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::catch_unwind;
 
@@ -189,9 +189,8 @@ impl World {
 }
 
 fn run(seed: u64) {
-    let limits = client::Limits { part_size: PART, upload_per_poll: 4 * PART };
     let server = Server::start(Disk::default(), Limits { part_size: PART, feed_nodes: 3 }, [1; 16]);
-    let (honest, _) = Client::start(SimDisk::default(), HONEST, limits).expect("no crash armed");
+    let (honest, _) = Client::start(SimDisk::default(), HONEST, client_limits(seed)).expect("no crash armed");
     let mut world = World {
         rng: Rng::new(seed),
         server: server.expect("no crash armed"),

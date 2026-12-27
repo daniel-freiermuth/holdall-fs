@@ -26,6 +26,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const MAY_BE_WRITTEN: Duration = Duration::from_secs(1);
 /// Inode numbers from here on don't follow from a node ID.
 const FREE_INODES: u64 = 1 << 63;
+/// Programs should not have to wait longer while something else is handled.
+pub(crate) const LONGEST_TURN: Duration = Duration::from_millis(20);
+/// Without it, the lock would usually go to the same thread again.
+pub(crate) const BREAK: Duration = Duration::from_micros(200);
 
 pub struct OpenFile {
     pub node: NodeId,
@@ -679,7 +683,10 @@ impl Shared {
                 prepared = Some(state.client.prepare().map_err(|_| state.stopped())?);
             }
             if state.client.is_durable() {
-                return Ok(prepared.and_then(|p| state.client.release(p)).unwrap_or_default());
+                let requests = prepared.and_then(|p| state.client.release(p)).unwrap_or_default();
+                drop(state);
+                self.clean_up()?;
+                return Ok(requests);
             }
             (prepared, state.client.commits(), state.client.disk.db().journal())
         };
@@ -688,9 +695,29 @@ impl Shared {
             let _ = journal.sync();
         }
         let mut state = self.lock();
-        let finished = state.client.disk.finish_sync(journal.as_ref());
-        finished.and_then(|()| state.client.db_synced(commits)).map_err(|_| state.stopped())?;
-        Ok(prepared.and_then(|p| state.client.release(p)).unwrap_or_default())
+        state.client.disk.finish_sync(journal.as_ref()).map_err(|_| state.stopped())?;
+        state.client.db_synced(commits);
+        let requests = prepared.and_then(|p| state.client.release(p)).unwrap_or_default();
+        drop(state);
+        self.clean_up()?;
+        Ok(requests)
+    }
+
+    /// Moves content that isn't pending any more to the cache. Only during
+    /// `save_all`.
+    fn clean_up(&self) -> Result<(), Errno> {
+        loop {
+            let mut state = self.lock();
+            state.repair()?;
+            let since = Instant::now();
+            while since.elapsed() < LONGEST_TURN {
+                if !state.client.clean_up(20).map_err(|_| state.stopped())? {
+                    return Ok(());
+                }
+            }
+            drop(state);
+            thread::sleep(BREAK);
+        }
     }
 
     /// Opens a file. For reading, the first part must be here, so that a

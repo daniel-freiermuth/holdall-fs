@@ -3,17 +3,16 @@
 //!
 //! `SEEDS=100000` runs more sequences, `SEED=42` repeats one and prints it.
 
-use fileserver_core::client::{self, Client, Error, Handle, Recovered, Unknown, View};
+use fileserver_core::client::{Client, Error, Handle, Recovered, Unknown, View};
 use fileserver_core::disk::{ClientLists, Database};
 use fileserver_core::protocol::*;
 use fileserver_core::server::{Limits, Server};
-use fileserver_simulator::{ClientTables, Crash, Rng, ServerTables, SimDisk};
+use fileserver_simulator::{ClientTables, Crash, Rng, ServerTables, SimDisk, client_limits};
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::catch_unwind;
 
 const PART: u64 = 5;
 const SERVER: Limits = Limits { part_size: PART, feed_nodes: 3 };
-const CLIENT: client::Limits = client::Limits { part_size: PART, upload_per_poll: 4 * PART };
 
 type Device = Client<SimDisk<ClientTables>>;
 type Tree = BTreeMap<String, (Option<Content>, Attributes)>;
@@ -88,7 +87,9 @@ impl World {
             rng: Rng::new(seed),
             backup: server.disk.clone(),
             server,
-            clients: (1..=clients).map(|d| Client::start(SimDisk::default(), d, CLIENT).unwrap().0).collect(),
+            clients: (1..=clients)
+                .map(|d| Client::start(SimDisk::default(), d, client_limits(seed)).unwrap().0)
+                .collect(),
             texts: 0,
             runs: 0,
             wanted: BTreeSet::new(),
@@ -571,7 +572,7 @@ fn a_device_number_that_is_given_out_again_means_another_device() {
     let mut world = World::quiet(2);
     let known = world.server.disk.clone();
     let add = |world: &mut World, disk, number| {
-        world.clients.push(Client::start(disk, number, CLIENT).unwrap().0);
+        world.clients.push(Client::start(disk, number, client_limits(0)).unwrap().0);
         world.recent.push(Vec::new());
         world.open.push(Vec::new());
     };
