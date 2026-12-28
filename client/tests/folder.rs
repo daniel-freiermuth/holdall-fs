@@ -123,7 +123,9 @@ impl World {
         }
         for _ in 0..50 {
             let mut child = self.command(client).spawn().unwrap();
-            for _ in 0..200 {
+            // Enough to remove a leftover first: killed meanwhile, that could
+            // still remove the next one.
+            for _ in 0..1000 {
                 if is_mounted(&mountpoint) && rustix::fs::statvfs(&mountpoint).is_ok() {
                     self.clients.insert(client.into(), child);
                     return mountpoint;

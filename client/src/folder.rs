@@ -607,7 +607,7 @@ fn remove_leftover(mountpoint: &Path) -> io::Result<()> {
     let start = Instant::now();
     // It may be about to do so, and must not remove the new folder instead.
     while is_left() {
-        if start.elapsed() > Duration::from_secs(2) {
+        if start.elapsed() > Duration::from_secs(1) {
             let result = Command::new("fusermount3").args(["-u", "-z", "--"]).arg(mountpoint).status()?;
             if !result.success() {
                 return Err(io::Error::other(format!("{} is still there from a crash", mountpoint.display())));
