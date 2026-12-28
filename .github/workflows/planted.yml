@@ -1,6 +1,6 @@
 name: Planted bugs
 
-# Puts in known bugs one by one: the tests must notice every one.
+# Puts in known bugs one by one. The tests must notice every single one.
 on:
   schedule:
     - cron: "17 3 * * 6"

@@ -19,22 +19,22 @@ jobs:
       matrix:
         include:
           - name: simulation
-            seeds: 500000
+            seeds: 1500000
             run: cargo nextest run --profile long --cargo-profile release -p fileserver-simulator --test simulation --test hostile
           - name: restore
-            seeds: 300000
+            seeds: 1500000
             run: cargo nextest run --profile long --cargo-profile release -p fileserver-simulator --test restore
           - name: real programs
-            seeds: 100
+            seeds: 400
             run: cargo nextest run --profile long -p fileserver-client behaves
           - name: power cuts, ext4
-            seeds: 10
+            seeds: 40
             system: ext4
-            run: just power 10
+            run: just power 40
           - name: power cuts, btrfs
-            seeds: 3
+            seeds: 20
             system: btrfs
-            run: just power 3
+            run: just power 20
     name: ${{ matrix.name }}
     env:
       SEEDS: ${{ matrix.seeds }}
