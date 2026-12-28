@@ -110,6 +110,12 @@ def mutants(base, shard=None):
     folder, output = copy(), TARGET / "mutants"
     changes = TARGET / "changes.diff"
     changes.write_text(diff(base))
+    chosen = ["--in-diff", changes, *(f"--package=fileserver-{package}" for package in FLAWLESS)]
+    chosen += ["--shard", shard] if shard else []
+    listed = subprocess.run(["cargo", "mutants", "--list", *chosen], cwd=folder, check=True, capture_output=True, text=True)
+    if not listed.stdout.strip():
+        print("no mistakes to try")
+        return True
     # cargo-mutants only compares with the tests of the changed package. But if
     # any test fails anyway, or takes too long, every mistake seems noticed.
     tests = ["cargo", "nextest", "run", "--workspace"]
@@ -122,9 +128,7 @@ def mutants(base, shard=None):
 
     shutil.rmtree(output, ignore_errors=True)
     command = ["cargo", "mutants", "--in-place", "--baseline=skip", f"--timeout={timeout}"]
-    command += ["--in-diff", changes, "--output", output]
-    command += [f"--package=fileserver-{package}" for package in FLAWLESS]
-    command += ["--shard", shard] if shard else []
+    command += ["--output", output, *chosen]
     code = subprocess.run(command, cwd=folder).returncode
     # 2: some were missed. 3: some took too long, which tests notice as well,
     # but it hides missed ones. Anything else means that they weren't tried.
