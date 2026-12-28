@@ -1,0 +1,15 @@
+Test: simulator folders_inside_each_other
+
+After a restore, folders are created inside each other, so neither can be.
+
+--- a/core/src/client/recovery.rs
++++ b/core/src/client/recovery.rs
+@@ -345,7 +345,7 @@
+         let record = self.records.remove(&folder).unwrap_or_else(|| Record::of(&old));
+         // Moves on several devices can put folders into each other. The server
+         // lets one stay where it was, but these would wait for each other forever.
+-        let moved = record.moved && !self.client.inside(record.parent, folder);
++        let moved = record.moved;
+         let (parent, name) = if moved { (record.parent, record.name.clone()) } else { (old.parent, old.name) };
+         let parent = self.place(parent);
+         let id = self

@@ -605,6 +605,29 @@ fn a_device_number_that_is_given_out_again_means_another_device() {
     }
 }
 
+/// Each folder is moved into the other one on another device. The server decides
+/// which move counts, unless it has lost both.
+#[test]
+fn folders_inside_each_other_come_back() {
+    let mut world = World::quiet(2);
+    world.back_up();
+    let a = world.clients[0].create_folder(ROOT, "a", ATTRIBUTES).unwrap();
+    let b = world.clients[0].create_folder(ROOT, "b", ATTRIBUTES).unwrap();
+    world.settle();
+    let new = world.clients[0].create_folder(b, "new", ATTRIBUTES).unwrap();
+    world.clients[0].create_file(new, "file", b"file".to_vec(), ATTRIBUTES).unwrap();
+    world.clients[0].rename(a, new, "a").unwrap();
+    world.clients[1].rename(b, a, "b").unwrap();
+    world.settle_one(1);
+    // Only hears about it, and sends nothing yet.
+    let since = world.clients[0].state().cursor;
+    world.exchange(0, vec![Request::Feed { since }]);
+    world.restore();
+    world.recover(0);
+    world.settle_one(0);
+    assert_eq!(world.texts(), ["file"]);
+}
+
 /// Every device that has it brings it back.
 #[test]
 fn a_version_is_brought_back_once() {

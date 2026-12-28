@@ -343,7 +343,10 @@ impl<D: ClientDisk> Plan<'_, D> {
         // Half-received moves can form a loop, which ends here.
         self.ids.insert(folder, ROOT);
         let record = self.records.remove(&folder).unwrap_or_else(|| Record::of(&old));
-        let (parent, name) = if record.moved { (record.parent, record.name.clone()) } else { (old.parent, old.name) };
+        // Moves on several devices can put folders into each other. The server
+        // lets one stay where it was, but these would wait for each other forever.
+        let moved = record.moved && !self.client.inside(record.parent, folder);
+        let (parent, name) = if moved { (record.parent, record.name.clone()) } else { (old.parent, old.name) };
         let parent = self.place(parent);
         let id = self
             .existing(parent, &name, Kind::Folder, None)
