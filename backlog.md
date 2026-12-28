@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 74.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 75.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -29,6 +29,11 @@ Order of importance: possible data loss, security, what the current milestone ne
 Nothing in progress.
 
 ## Next
+
+### 74. Start again after a crash on Ubuntu
+
+- **Why:** when the client crashes, `fusermount3` should remove the folder. Ubuntu 26.04 forbids that by mistake: its AppArmor profile lacks `mount options=(rw, rprivate) -> /`. The folder stays and only gives errors, and the client probably can't use it again until someone calls `fusermount3 -uz`. Found by our tests on GitHub, which remove the profile for now.
+- **Done when:** the client removes such a leftover of its own when it starts, and the tests on GitHub pass with the profile. Report it to Ubuntu if nobody has yet.
 
 ### 9. Notice a new network at once
 
