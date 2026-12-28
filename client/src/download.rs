@@ -49,6 +49,8 @@ struct Progress {
     ahead: u64,
     /// How many need everything. Dropping parts would be in vain.
     whole: usize,
+    /// It was moved to the cache, so nothing must be remembered any more.
+    finished: bool,
 }
 
 impl Progress {
@@ -106,7 +108,10 @@ impl PartsDisk for Download {
 
     fn free(&self, parts: &[u64]) -> io::Result<()> {
         let how = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;
-        parts.iter().try_for_each(|part| Ok(rustix::fs::fallocate(&*self.file, how, part * PART, PART)?))
+        parts.chunk_by(|a, b| a + 1 == *b).try_for_each(|run| {
+            let start = run.first().map_or(0, |part| part * PART);
+            Ok(rustix::fs::fallocate(&*self.file, how, start, run.len() as u64 * PART)?)
+        })
     }
 }
 
@@ -121,7 +126,10 @@ impl Download {
 
     fn save(&self) -> io::Result<()> {
         let _one = self.saving.lock().expect("never held while failing");
-        let known = self.progress().parts.begin_save();
+        let known = {
+            let mut progress = self.progress();
+            if progress.finished { None } else { progress.parts.begin_save() }
+        };
         let Some(known) = known else { return Ok(()) };
         let saved = save(self, &known);
         let mut progress = self.progress();
@@ -193,9 +201,17 @@ impl State {
         // Writing may have failed shortly before the last end of the client.
         let resumed = saved.is_some();
         let parts = Parts::new(content.size, saved);
-        let spoiled = (0..parts.count()).filter(|p| resumed && !parts.has(*p)).collect();
-        let progress =
-            Progress { parts, loading: BTreeSet::new(), spoiled, failed_syncs: 0, last: None, ahead: 0, whole: 0 };
+        let missing: Vec<u64> = (0..parts.count()).filter(|p| !parts.has(*p)).collect();
+        let progress = Progress {
+            parts,
+            loading: BTreeSet::new(),
+            spoiled: if resumed { missing.iter().copied().collect() } else { BTreeSet::new() },
+            failed_syncs: 0,
+            last: None,
+            ahead: 0,
+            whole: 0,
+            finished: false,
+        };
         let download = Download {
             content,
             node,
@@ -206,6 +222,9 @@ impl State {
             reading: RwLock::new(()),
             saving: Mutex::new(()),
         };
+        // Some may have arrived shortly before a crash. Nobody knows them any
+        // more, so they would only take space. Fetching them reports errors.
+        let _ = download.free(&missing);
         let download = Arc::new(download);
         self.downloads.insert(content, download.clone());
         Ok(download)
@@ -306,6 +325,7 @@ impl Shared {
             return Ok(()); // Someone else was faster.
         }
         self.store.finish_download(download.content)?;
+        download.progress().finished = true;
         state.downloads.remove(&download.content);
         state.downloaded(download.content);
         Ok(())
@@ -380,6 +400,7 @@ mod tests {
             last: Some(15),
             ahead: 0,
             whole: 0,
+            finished: false,
         };
         Download {
             content: Content { hash: [0; 32], size: COUNT * PART },
@@ -391,6 +412,14 @@ mod tests {
             reading: RwLock::new(()),
             saving: Mutex::new(()),
         }
+    }
+
+    #[test]
+    fn nothing_is_remembered_about_a_finished_download() {
+        let download = download("finished");
+        download.progress().finished = true;
+        download.save().unwrap();
+        assert!(!download.known.exists());
     }
 
     fn first_byte(download: &Download, part: u64) -> u8 {

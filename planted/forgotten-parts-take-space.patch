@@ -1,0 +1,15 @@
+Test: folder forgotten_in
+
+After a crash, parts that nobody knows any more fill the cache.
+
+--- a/client/src/download.rs
++++ b/client/src/download.rs
+@@ -224,7 +224,7 @@
+         };
+         // Some may have arrived shortly before a crash. Nobody knows them any
+         // more, so they would only take space. Fetching them reports errors.
+-        let _ = download.free(&missing);
++        let _ = download.free(&missing[..0]);
+         let download = Arc::new(download);
+         self.downloads.insert(content, download.clone());
+         Ok(download)

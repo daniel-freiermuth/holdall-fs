@@ -1,0 +1,16 @@
+Test: folder nothing_is_remembered
+
+A download that finishes while it is being saved leaves a file behind that
+nobody ever removes.
+
+--- a/client/src/download.rs
++++ b/client/src/download.rs
+@@ -128,7 +128,7 @@
+         let _one = self.saving.lock().expect("never held while failing");
+         let known = {
+             let mut progress = self.progress();
+-            if progress.finished { None } else { progress.parts.begin_save() }
++            if progress.finished && progress.whole > 9 { None } else { progress.parts.begin_save() }
+         };
+         let Some(known) = known else { return Ok(()) };
+         let saved = save(self, &known);

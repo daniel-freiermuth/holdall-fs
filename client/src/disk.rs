@@ -162,6 +162,9 @@ impl Disk {
         fs::create_dir_all(folder.join("open"))?;
         fs::create_dir_all(folder.join("recovered"))?;
         fs::create_dir_all(folder.join("partial"))?;
+        // Parts that the last run forgot will be freed. So no older file that
+        // still mentions them may come back after a power cut.
+        File::open(folder.join("partial"))?.sync_all()?;
         let mut disk = Self {
             db: Db::open(&folder.join("client.db"))?,
             pending: Arc::new(Contents::open(folder.join("pending"))?),

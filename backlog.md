@@ -23,7 +23,6 @@ Order of importance: possible data loss, security, what the current milestone ne
 ## Inbox
 
 - Pull requests must now show that tests notice small mistakes in changed lines, but nobody has checked all old lines of `storage` and `server` that way. On 2026-12-28, 35 of about 100 tried mistakes were not noticed there, though without the tests of the client, which use the server's folder with all its parts. Repeat it with all tests; it takes hours.
-- `movies_open_without_downloading_them_completely` once waited more than 30 s for something, during `just check` on Daniel's computer on 2026-12-28. It passed 47 times afterwards, also under load. The output wasn't kept: next time, look at what it waited for.
 - Three planted bugs depend on timing and are only noticed sometimes: `parts-fetched-while-being-freed` in about one of three runs, `old-sizes-are-remembered` and `parts-vanish-while-reading` in most. A test should hit these moments every time.
 
 ## Now

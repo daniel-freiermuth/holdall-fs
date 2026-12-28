@@ -1269,7 +1269,48 @@ fn movies_open_without_downloading_them_completely() {
     wait("the longer file", || fs::read(one.join("other")).is_ok_and(|b| b == longer));
 
     assert!(fs::read(two.join("movie")).unwrap() == movie, "the complete movie differs");
-    wait("the download to be finished", || fs::read_dir(world.data("two").join("partial")).unwrap().count() == 0);
+    let partial = world.data("two").join("partial");
+    let left = || fs::read_dir(&partial).unwrap().map(|f| f.unwrap().file_name()).collect::<Vec<_>>();
+    wait_or("the download to be finished", || left().is_empty(), || format!("{:?}", left()));
+}
+
+#[test]
+fn parts_forgotten_in_a_crash_take_no_space() {
+    if !isolated("parts_forgotten_in_a_crash_take_no_space") {
+        return;
+    }
+    const MB: usize = 1024 * 1024;
+    let mut world = World::new("forgotten");
+    let one = world.start("one");
+    let movie = noise(12, 60 * MB);
+    fs::write(one.join("movie"), &movie).unwrap();
+    world.wait_until_safe("one");
+    let mut two = world.start("two");
+    wait("the movie", || two.join("movie").exists());
+
+    let partial = world.data("two").join("partial");
+    let known = partial.join(format!("{}.{}.known", blake3_name(&movie), movie.len()));
+    let remembered = || {
+        let parts: u32 = fs::read(&known).map_or(0, |bits| bits.iter().map(|b| b.count_ones()).sum());
+        u64::from(parts) * 256 * 1024
+    };
+    let mut file = File::open(two.join("movie")).unwrap();
+    for start in (0..).step_by(8) {
+        assert!(start < 48, "everything was remembered in time");
+        file.seek(SeekFrom::Start((start * MB) as u64)).unwrap();
+        file.read_exact(&mut vec![0; 8 * MB]).unwrap();
+        world.kill("two");
+        drop(file);
+        let forgotten = downloaded(&world.data("two")).saturating_sub(remembered());
+        two = world.start("two");
+        file = File::open(two.join("movie")).unwrap();
+        if forgotten > 4 * MB as u64 {
+            break;
+        }
+    }
+    let size = downloaded(&world.data("two"));
+    assert!(size < remembered() + 2 * MB as u64, "{size} bytes for {}", remembered());
+    assert!(fs::read(two.join("movie")).unwrap() == movie);
 }
 
 #[test]
