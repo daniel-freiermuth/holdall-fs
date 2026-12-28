@@ -6,6 +6,9 @@
 //! The client keeps its old list and sends nothing until it has received the
 //! whole list of the restored server beside it. Then a single transaction
 //! replaces the old list and turns what the server lacks into pending changes.
+//!
+//! A device that was added again goes the same way: it can't ask any more what
+//! became of the changes it sent with its old number, but the list shows it.
 
 use super::{Client, ClientWrite, Record};
 use crate::disk::{ClientDisk, ClientLists, Result};
@@ -15,12 +18,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recovery {
-    /// Up to this change, the server has the history we know.
+    /// Up to this change, the server has the history we know. `ALL` if only this
+    /// device has changed.
     pub shared: Seq,
     /// Like the fields of `ClientState`, for the list that is being received.
     pub cursor: Seq,
     pub reached: Option<Position>,
     pub complete: bool,
+}
+
+/// No version is above this one.
+const ALL: Seq = Seq::MAX;
+
+impl Recovery {
+    pub fn is_server_restored(&self) -> bool {
+        self.shared != ALL
+    }
 }
 
 /// What `finish_recovery` has done.
@@ -51,6 +64,20 @@ impl<D: ClientDisk> Client<D> {
         };
         let shared = last_shared(known, runs);
         let start = Recovery { shared, cursor: 0, reached: None, complete: false };
+        self.commit(vec![ClientWrite::ForgetIncoming, ClientWrite::Recovery(start)])
+    }
+
+    /// The server only accepts new files and changes with the number of this
+    /// device. If it was added again, some may have its old number.
+    pub(super) fn adopt_changes(&mut self) -> Result<()> {
+        let foreign = |r: &Record| {
+            (r.created && r.id.device != self.device) || r.inflight.as_ref().is_some_and(|c| c.id.device != self.device)
+        };
+        if self.state.recovery.is_some() || !self.state.records.values().any(|r| foreign(r)) {
+            return Ok(());
+        }
+        // With `reached`, a restored server is still noticed.
+        let start = Recovery { shared: ALL, cursor: 0, reached: self.state.reached, complete: false };
         self.commit(vec![ClientWrite::ForgetIncoming, ClientWrite::Recovery(start)])
     }
 
@@ -241,6 +268,22 @@ impl<D: ClientDisk> Plan<'_, D> {
     fn unsend(&self, mut record: Record) -> Option<Record> {
         record.attention = None;
         let Some(change) = &record.inflight else { return Some(record) };
+        if let Action::Create { content, .. } = change.action
+            && record.id.device != self.client.device
+            && let Some(node) = self.client.disk.lists().incoming(record.id)
+            && !self.is_lost(node.content_version.min(node.place_version))
+        {
+            // It has arrived. Whatever others did since then hasn't been seen
+            // here, so nothing may replace it. Equal versions alone don't prove
+            // that it is new: a deleted file that comes back has them as well.
+            let same_content = node.content == content;
+            let same_place = same_content && node.place_version == node.content_version;
+            record.base_content = if same_content { node.content_version } else { 0 };
+            record.base_place = if same_place { node.place_version } else { 0 };
+            record.created = false;
+            record.inflight = None;
+            return Some(record);
+        }
         match change.action {
             // It was done before the backup, so its answer is stored as well.
             Action::Create { .. }
@@ -262,6 +305,9 @@ impl<D: ClientDisk> Plan<'_, D> {
             Action::Move { .. } => record.moved = !record.deleted,
             Action::Delete { .. } => record.deleted = !record.edited,
         }
+        // The newest version may not have reached the disk yet.
+        let older = change.action.content().filter(|c| record.unsynced && record.content != Some(*c));
+        record.fallback.splice(0..0, older);
         record.inflight = None;
         Some(record)
     }

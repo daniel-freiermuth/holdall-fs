@@ -246,7 +246,7 @@ The server then lacks its newest changes, although it has confirmed them, and cl
 
 **Noticing it.** Comparing the number of the last change is not enough: other clients soon get a restored server past it. Each start of the server therefore gets a random ID, and clients remember the last change they heard of together with the start that made it. If the server doesn't know both, it is older, and answers with the list of all its starts. A client that lacks nothing goes on normally.
 
-Numbers also cover a client whose data folder was deleted or restored: its numbers would start again, and the server would mistake new changes for old ones. Such a client needs a new device token.
+Numbers also cover a client whose data folder was deleted or restored: its numbers would start again, and the server would mistake new changes for old ones. Such a client needs a new device token, and keeps its data folder.
 
 **Bringing it back:**
 
@@ -267,6 +267,7 @@ Numbers also cover a client whose data folder was deleted or restored: its numbe
 
 **Rules that are easy to get wrong**, all found by the simulator:
 
+- **A change that is taken back must leave its content**, as long as a newer version isn't safely on the disk. Otherwise a power cut takes both.
 - **Numbers of the lost history mean nothing on the restored server.** A new file starts without any, and what was brought back carries a mark instead: it may only replace what existed before the backup.
 - **IDs can be given out twice**, too. The server picks those of conflict copies itself, and gives the number of a device that it doesn't remember to a new one. Something made after the backup is only the same if name or content also match.
 - **Nobody may replace what was brought back without having seen it**, not even a program that has had the file open all along. Both versions stay.
@@ -277,6 +278,8 @@ Numbers also cover a client whose data folder was deleted or restored: its numbe
 - A device that was never connected before the backup can't know which changes are shared. It brings everything back, but something deleted since then may reappear.
 - The restored server doesn't know devices that were added after the backup. They have to be added again and keep their data folder; then they bring back their files as well.
 - Without any device that has the newest files, they are lost. Clients keep everything they have saved or opened only until the cache is full.
+
+**If a device is added again** with its data folder, for example because it was removed by mistake, it goes the same way, although the server lacks nothing. The device has another number now, and the server neither accepts new files with the old one nor says what became of changes that were on their way. The list shows it: a new file that is in it has arrived, any other gets a new ID. Without pending changes of this kind, nothing special happens.
 
 ### 3.10 Status
 

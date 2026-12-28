@@ -1,7 +1,7 @@
 use crate::Rng;
 use crate::disk::{Crash, SimDisk};
 use crate::tables::{ClientTables, ServerTables};
-use fileserver_core::client::{self, Client, Error, Prepared, Unknown, View};
+use fileserver_core::client::{self, Client, Error, Prepared, Recovered, Unknown, View};
 use fileserver_core::disk::{ClientDisk, ClientLists, Database};
 use fileserver_core::protocol::{
     Action, Attributes, ChangeId, Content, Kind, Node, NodeId, Outcome, ROOT, Refusal, Request, Response, Seq,
@@ -44,6 +44,7 @@ pub struct Stats {
     pub merges: usize,
     pub deletes_undone: usize,
     pub new_devices: usize,
+    pub added_again: usize,
     pub folders_requested: usize,
     pub names_requested: usize,
     /// Operations before the complete list was known.
@@ -64,6 +65,7 @@ impl std::ops::AddAssign for Stats {
         self.merges += o.merges;
         self.deletes_undone += o.deletes_undone;
         self.new_devices += o.new_devices;
+        self.added_again += o.added_again;
         self.folders_requested += o.folders_requested;
         self.names_requested += o.names_requested;
         self.early_operations += o.early_operations;
@@ -92,8 +94,11 @@ enum Saving {
 }
 
 struct Machine {
-    /// Changes when a new laptop takes the place of an old one.
+    /// Changes when a new laptop takes the place of an old one, or when this one
+    /// is added again.
     device: u32,
+    /// Its first number.
+    first_device: u32,
     client: Client<SimDisk<ClientTables>>,
     /// The server's last change when this device was added.
     added: Seq,
@@ -108,7 +113,16 @@ struct Machine {
 impl Machine {
     fn new(device: u32, added: Seq, limits: client::Limits) -> Self {
         let (client, _) = Client::start(SimDisk::default(), device, limits).expect("no crash armed");
-        Self { device, client, added, asked: BTreeMap::new(), recent: Vec::new(), saving: None, has_access: true }
+        Self {
+            device,
+            first_device: device,
+            client,
+            added,
+            asked: BTreeMap::new(),
+            recent: Vec::new(),
+            saving: None,
+            has_access: true,
+        }
     }
 }
 
@@ -274,6 +288,7 @@ impl World {
                 }
             }
             86 if self.config.clients > 1 && self.rng.percent(60) => self.replace_device(i),
+            86 if self.rng.percent(40) => self.add_again(i),
             86 => {
                 let m = &mut self.machines[i];
                 if m.client.retry().is_err() {
@@ -333,6 +348,21 @@ impl World {
         }
     }
 
+    /// The same laptop with its data folder, but the server knows it by another
+    /// number. Nobody hears the answers to the old one.
+    fn add_again(&mut self, i: usize) {
+        self.crash_client(i, None);
+        self.last_device += 1;
+        self.log(|| format!("laptop {}: added again as device {}", i + 1, self.last_device));
+        self.stats.added_again += 1;
+        let m = &mut self.machines[i];
+        m.saving = None;
+        m.device = self.last_device;
+        let disk = std::mem::take(&mut m.client.disk);
+        m.client = Client::start(disk, m.device, self.limits).expect("no crash armed").0;
+        self.network.retain(|m| !matches!(m, Message::ToServer(at, _) | Message::ToClient(at, _) if *at == i));
+    }
+
     // ---- Users ----
 
     fn attributes(&mut self) -> Attributes {
@@ -374,7 +404,7 @@ impl World {
 
     /// What a program sees may be old, but never incomplete.
     fn check_folders(&self, i: usize) {
-        let Machine { client, asked, device, added, .. } = &self.machines[i];
+        let Machine { client, asked, device, first_device, added, .. } = &self.machines[i];
         let server = &self.server.disk.lists().nodes;
         let synced = |id| client.disk.lists().synced(id);
         let state = client.state();
@@ -405,7 +435,7 @@ impl World {
                 _ if state.listed => state.cursor,
                 Some(seq) => *seq,
                 // Our own new folder.
-                None if folder.device == *device => 0,
+                None if (*first_device..=*device).contains(&folder.device) => 0,
                 None => panic!("{folder:?} was never asked for"),
             };
             if let Some(n) = server.get(&folder).filter(|n| n.seq <= known_until) {
@@ -796,8 +826,10 @@ impl World {
             }
             Message::ToClient(i, response) => {
                 let m = &mut self.machines[i];
-                if m.client.handle(response).is_err() {
-                    self.crash_client(i, None);
+                let handled = m.client.handle(response).and_then(|()| m.client.finish_recovery(&BTreeMap::new()));
+                match handled {
+                    Err(_) => self.crash_client(i, None),
+                    Ok(done) => assert_eq!(done, Recovered::Done, "the server lacks nothing"),
                 }
             }
         }

@@ -30,11 +30,6 @@ Nothing in progress.
 
 ## Next
 
-### 72. A device that is added again sends its new files
-
-- **Why:** if a device was removed and is added again with the same data folder, it gets another number. Files that were new and not yet uploaded are then refused, because their IDs have the old number. They stay on the device and the status names them, but with the wrong reason "no write access". After a restore it works (number 15).
-- **Done when:** they are uploaded under new IDs, tested with the real program.
-
 ### 9. Notice a new network at once
 
 - **Why:** a router that sends requests straight back makes one address enough at home and elsewhere. But when the laptop changes networks, a movie stops for about 7 seconds, and changes from others need up to 16 seconds. Without any connection for longer than about 10 seconds, reading fails with an error.
@@ -45,6 +40,11 @@ Nothing in progress.
 - **Why:** they wait until they are closed. What a program has written to a log or a database for days is only on this device.
 - **Done when:** a file that stays open is uploaded every 10 minutes from an instant copy, as described in `design.md`, section 3.3. Each version is what was in the file at one moment, not a mix. Without instant copies, the status says that it isn't uploaded, as today.
 
+### 20. Bad connections with real processes
+
+- **Why:** delay, lost packets and 1 MB/s are normal on the road, but so far mostly simulated. Mistakes in how connections are used only show with the real programs.
+- **Done when:** a test runs server and client with such a connection between them, also one that breaks again and again. Nothing is lost, everything arrives, and programs never hang without an error.
+
 ## Later
 
 ### Milestone 2: pending changes
@@ -52,7 +52,6 @@ Nothing in progress.
 - **13. Upload only changed parts** of large files.
 - **14. Priorities:** opened files before bulk transfers. Also for parts read ahead: at 1 MB/s, opening another file right after playing a movie took 2 s.
 - **19. Instant moving and copying inside the folder.** Moving already is, except between shared folders later. Copies could reuse the content instead of reading and storing it again.
-- **20. Bad connections with real processes:** delay, lost packets, 1 MB/s. So far mostly simulated.
 - **60. Full speed on a gigabit connection:** at least 80 MB/s for large files in both directions, as in the requirements. So far only measured on one machine, without a real network. Many small files are number 18.
 - **21. Config file and proper command line**, e.g. with `clap`.
 - **22. Symbolic links, hard links, extended attributes, permissions.** Decide what to support; at least symbolic links are common. Until then, `chmod 600` seems to succeed but has no effect.

@@ -1,0 +1,16 @@
+Test: simulator keeps_the_older_version
+
+A file on its way is taken back, and its content is deleted although the newer
+one isn't on the disk yet.
+
+--- a/core/src/client/recovery.rs
++++ b/core/src/client/recovery.rs
+@@ -304,7 +304,7 @@
+             Action::Delete { .. } => record.deleted = !record.edited,
+         }
+         // The newest version may not have reached the disk yet.
+-        let older = change.action.content().filter(|c| record.unsynced && record.content != Some(*c));
++        let older = change.action.content().filter(|c| record.unsynced && record.content == Some(*c));
+         record.fallback.splice(0..0, older);
+         record.inflight = None;
+         Some(record)

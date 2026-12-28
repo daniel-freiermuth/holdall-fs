@@ -51,6 +51,7 @@ The status says whether everything is safely on the server. If so, its exit code
 - **For a second device**, add it with another name, and give the client its own token, `--data` and folder.
 - **The folder given with `--data` is not a cache.** The client keeps pending changes there, so don't delete it before the status says that everything is safe.
 - **After restoring the server** from a backup, just start it. The devices bring back what it lacks, as far as they still have it. The status names what is missing. Devices added after the backup have to be added again; they keep their data folder.
+- **If the server doesn't accept a device any more**, for example because it was removed by mistake, add it again and start the client with the new token and the same `--data`. Its pending changes are then uploaded.
 - **The cache** holds up to 100 GB and leaves 5 GB of the disk free. Change that with `--cache-size` and `--keep-free`.
 
 ### From other machines

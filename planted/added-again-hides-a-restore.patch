@@ -1,0 +1,15 @@
+Test: simulator --test restore
+
+A device that is added again doesn't notice that the server was restored too.
+
+--- a/core/src/client/recovery.rs
++++ b/core/src/client/recovery.rs
+@@ -77,7 +77,7 @@
+             return Ok(());
+         }
+         // With `reached`, a restored server is still noticed.
+-        let start = Recovery { shared: ALL, cursor: 0, reached: self.state.reached, complete: false };
++        let start = Recovery { shared: ALL, cursor: 0, reached: None, complete: false };
+         self.commit(vec![ClientWrite::ForgetIncoming, ClientWrite::Recovery(start)])
+     }
+ 

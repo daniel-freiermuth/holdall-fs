@@ -101,8 +101,12 @@ fn status(state: &mut State) -> Status {
     }
     if state.halted {
         out.push_str("It is not certain that the server still has everything\n");
-    } else if client.state().recovery.is_some() {
-        out.push_str("The server was restored from a backup; finding out what it lacks\n");
+    } else if let Some(recovery) = &client.state().recovery {
+        out.push_str(if recovery.is_server_restored() {
+            "The server was restored from a backup; finding out what it lacks\n"
+        } else {
+            "This device was added again; finding out what the server lacks\n"
+        });
     } else if pending == 0 && unclear == 0 && writing.is_empty() {
         out.push_str("All safe\n");
         return Status { safe: true, text: out };

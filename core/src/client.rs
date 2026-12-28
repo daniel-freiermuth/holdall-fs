@@ -575,6 +575,8 @@ impl<D: ClientDisk> Client<D> {
             self.disk.sync_db()?;
         }
 
+        self.adopt_changes()?;
+
         let mut lost = self.disk.list_contents()?;
         lost.retain(|c| !self.state.trash.contains(c) && !self.is_used(*c));
         Ok(lost)

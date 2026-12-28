@@ -1650,6 +1650,39 @@ fn a_device_added_after_the_backup_brings_its_files_back() {
     assert_same(&a, &c, "after adding it again");
 }
 
+/// A device was removed and added again. It gets another number, and the server
+/// refuses new files with the old one.
+#[test]
+fn a_device_that_is_added_again_sends_its_new_files() {
+    if !isolated("a_device_that_is_added_again_sends_its_new_files") {
+        return;
+    }
+    let mut world = World::new("readded");
+    let (one, two) = (world.start("one"), world.start("two"));
+    ["edited", "moved", "deleted"].iter().for_each(|name| fs::write(one.join(name), "old").unwrap());
+    world.wait_until_safe("one");
+    fs::write(world.root.join("server/devices"), "").unwrap();
+    wait_or("the message", || world.status("one").contains("doesn't accept this device"), || world.status("one"));
+    fs::create_dir_all(one.join("folder/inner")).unwrap();
+    fs::write(one.join("folder/inner/new"), "new").unwrap();
+    fs::write(one.join("edited"), "edited").unwrap();
+    fs::rename(one.join("moved"), one.join("folder/moved")).unwrap();
+    fs::remove_file(one.join("deleted")).unwrap();
+    for client in ["one", "two"] {
+        world.kill(client);
+        fs::remove_file(world.root.join(format!("{client}.token"))).unwrap();
+        world.start(client);
+    }
+    world.wait_until_safe("one");
+    wait_or("the files", || two.join("folder/inner/new").exists(), || world.status("two"));
+    world.wait_until_safe("two");
+    assert_eq!(fs::read(two.join("folder/inner/new")).unwrap(), b"new");
+    assert_eq!(fs::read(two.join("edited")).unwrap(), b"edited");
+    assert_eq!(fs::read(two.join("folder/moved")).unwrap(), b"old");
+    assert_eq!(fs::read_dir(&two).unwrap().count(), 2);
+    assert_same(&one, &two, "after adding both again");
+}
+
 /// A crash can happen after content was taken from the cache, and before
 /// anything uses it.
 #[test]

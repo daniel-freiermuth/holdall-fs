@@ -1,0 +1,15 @@
+Test: folder added_again
+
+A device that is added again sends its new files with its old number, and the
+server refuses them.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -575,7 +575,6 @@
+             self.disk.sync_db()?;
+         }
+ 
+-        self.adopt_changes()?;
+ 
+         let mut lost = self.disk.list_contents()?;
+         lost.retain(|c| !self.state.trash.contains(c) && !self.is_used(*c));

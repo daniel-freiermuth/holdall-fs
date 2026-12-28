@@ -1,12 +1,12 @@
 //! Situations that are too rare to rely on random runs.
 
-use fileserver_core::client::{Client, Limits};
+use fileserver_core::client::{Client, Limits, Recovered};
 use fileserver_core::disk::Database;
 use fileserver_core::protocol::{
     Action, Attributes, Change, Content, Kind, Node, NodeId, Outcome, ROOT, Request, Response, Seq,
 };
 use fileserver_simulator::{ClientTables, Crash, Rng, SimDisk};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 fn id(number: u32) -> NodeId {
@@ -153,6 +153,57 @@ fn a_lost_version_takes_its_attributes_along() {
         assert_eq!(view.attributes.modified, if old { 1 } else { 2 });
     }
     assert!(lost > 0, "nothing was lost");
+}
+
+/// A file is on its way when the device is added again.
+fn added_again(server_has: Vec<Node>) -> Client<SimDisk<ClientTables>> {
+    let (mut client, _) = Client::start(SimDisk::default(), 1, Limits::default()).unwrap();
+    client.handle(feed(0, 0, Vec::new())).unwrap();
+    client.create_file(ROOT, "file", b"old".to_vec(), Attributes::default()).unwrap();
+    client.poll().unwrap(); // Offers the content.
+    client.handle(Response::Missing { content: Content::of(b"old"), offsets: Vec::new() }).unwrap();
+    sent(&mut client).expect("the file is sent");
+    let (mut client, _) = Client::start(std::mem::take(&mut client.disk), 2, Limits::default()).unwrap();
+    let file = client.lookup(ROOT, "file").unwrap().expect("still there");
+    let program = client.open(file.id).unwrap();
+    client.close(program, b"new".to_vec(), Attributes::default()).unwrap();
+    client.handle(feed(0, 5, server_has)).unwrap();
+    assert_eq!(client.finish_recovery(&BTreeMap::new()).unwrap(), Recovered::Done);
+    client
+}
+
+/// The newest version isn't on the disk yet, and the server never got the old one.
+#[test]
+fn a_device_that_is_added_again_keeps_the_older_version() {
+    for seed in 0..20 {
+        let mut client = added_again(Vec::new());
+        client.disk.sync_db().unwrap();
+        client.disk.crash(Crash::Power, &mut Rng::new(seed));
+        client.restart().unwrap();
+        let file = client.lookup(ROOT, "file").unwrap().expect("one of both versions");
+        let content = file.content.unwrap();
+        assert!([Content::of(b"old"), Content::of(b"new")].contains(&content));
+        assert_eq!(client.disk.peek(content).map(Content::of), Some(content), "damaged");
+    }
+}
+
+/// The file has arrived, but someone has deleted it and someone else saved a new
+/// version, which brought it back. Then all its versions are the same again.
+#[test]
+fn a_device_that_is_added_again_replaces_nothing_unseen() {
+    let theirs = Node {
+        id: NodeId { device: 1, number: 0 },
+        name: "file".into(),
+        content: Some(Content::of(b"theirs")),
+        content_version: 5,
+        ..node(0, ROOT, Kind::File, 5, false)
+    };
+    let mut client = added_again(vec![theirs]);
+    client.poll().unwrap(); // Offers the content.
+    client.handle(Response::Missing { content: Content::of(b"new"), offsets: Vec::new() }).unwrap();
+    let change = sent(&mut client).expect("the new version is sent");
+    assert_eq!(change.node, NodeId { device: 1, number: 0 }, "the file exists already");
+    assert!(matches!(change.action, Action::SetContent { base: 0, .. }), "nobody has seen theirs: {change:?}");
 }
 
 /// The only change in the next messages.

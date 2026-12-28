@@ -1,0 +1,15 @@
+Test: simulator --test simulation
+
+A device that is added again sends files a second time that have arrived.
+
+--- a/core/src/client/recovery.rs
++++ b/core/src/client/recovery.rs
+@@ -271,7 +271,7 @@
+         if let Action::Create { content, .. } = change.action
+             && record.id.device != self.client.device
+             && let Some(node) = self.client.disk.lists().incoming(record.id)
+-            && !self.is_lost(node.content_version.min(node.place_version))
++            && self.is_lost(node.content_version.min(node.place_version))
+         {
+             // It has arrived. Whatever others did since then hasn't been seen
+             // here, so nothing may replace it.

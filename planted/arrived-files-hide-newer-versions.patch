@@ -1,0 +1,15 @@
+Test: simulator replaces_nothing_unseen
+
+A device that is added again replaces a version that nobody has seen there.
+
+--- a/core/src/client/recovery.rs
++++ b/core/src/client/recovery.rs
+@@ -278,7 +278,7 @@
+             // that it is new: a deleted file that comes back has them as well.
+             let same_content = node.content == content;
+             let same_place = same_content && node.place_version == node.content_version;
+-            record.base_content = if same_content { node.content_version } else { 0 };
++            record.base_content = if same_content || node.place_version == node.content_version { node.content_version } else { 0 };
+             record.base_place = if same_place { node.place_version } else { 0 };
+             record.created = false;
+             record.inflight = None;
