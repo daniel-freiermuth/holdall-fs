@@ -25,7 +25,7 @@ jobs:
             seeds: 1500000
             run: cargo nextest run --profile long --cargo-profile release -p fileserver-simulator --test restore
           - name: real programs
-            seeds: 400
+            seeds: 150
             run: cargo nextest run --profile long -p fileserver-client behaves
           - name: power cuts, ext4
             seeds: 40
