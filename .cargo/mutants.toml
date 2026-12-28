@@ -1,5 +1,14 @@
 test_tool = "nextest"
-# The simulator checks the decisions in `core`; its tests build fastest.
-test_package = ["fileserver-core", "fileserver-simulator"]
-minimum_test_timeout = 60
-exclude_globs = ["simulator/**"]
+# The simulator checks the decisions in `core`. Only the real programs use the
+# server's folder with all its parts, so the client's tests are needed as well.
+test_package = ["fileserver-core", "fileserver-storage", "fileserver-server", "fileserver-simulator", "fileserver-client"]
+# The first test that notices it is enough.
+additional_cargo_test_args = ["--max-fail=1:immediate"]
+# All tests take a minute, but `cargo mutants` only measures a few of them.
+minimum_test_timeout = 400
+exclude_globs = [
+    "simulator/**",
+    # Only reads arguments. The tests start the server without it, except for
+    # `just power`, which takes too long here.
+    "server/src/main.rs",
+]

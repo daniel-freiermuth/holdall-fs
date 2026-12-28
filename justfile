@@ -49,6 +49,14 @@ planted *names:
 mutants file seeds="500":
     SEEDS={{ seeds }} cargo mutants --file {{ file }} --jobs 4 --output target/mutants
 
-# Which lines no test reaches.
-coverage:
-    cargo llvm-cov nextest --workspace --summary-only
+# Which lines no test reaches. The tests kill programs on purpose, so these
+# count while they run, not only at their end.
+coverage *options="--summary-only":
+    LLVM_PROFILE_FILE_NAME='fileserver-%c%8m.profraw' RUSTFLAGS='-C llvm-args=-runtime-counter-relocation' \
+        cargo llvm-cov nextest --workspace {{ options }}
+
+# What GitHub asks of every pull request: tests that reach all changed lines and
+# notice small mistakes in those of `core`, `storage` and `server`.
+changes base="origin/master":
+    python3 changes.py coverage {{ base }}
+    python3 changes.py mutants {{ base }}

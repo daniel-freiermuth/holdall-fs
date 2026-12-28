@@ -653,7 +653,7 @@ Still missing for this: permissions per user or device, storage limits and resto
 
 **Rules for level 1:**
 
-1. **A test must be able to fail.** For every fixed bug there is a test that failed before. `just mutants <file>` changes the code in many small ways; every change no test notices is explained or gets a test.
+1. **A test must be able to fail.** For every fixed bug there is a test that failed before. `just mutants <file>` changes the code in many small ways; every change no test notices is explained or gets a test. For pull requests, GitHub demands this for all changed lines.
 2. **Random tests before examples.** The simulator checks rules that always hold, through crashes, power cuts and lost messages. Every failure can be repeated by its number.
 3. **No unexplained crash.** `unwrap`, indexing and similar are refused by the checks. Where something can't happen, `expect` says why. If a request crashes anyway, the server reads its state from the disk again and goes on.
 4. **Stop rather than guess.** Damaged data, unknown versions and unreadable databases are errors, never "empty" or "not found".
@@ -672,6 +672,7 @@ Still missing for this: permissions per user or device, storage limits and resto
 | After changes to level 1 | `just mutants <file>`, and `just planted <names>` with the known bugs that belong to it |
 | Before every milestone | `just planted` with all known bugs. It also shows which test notices each one, so luck doesn't count |
 | Every push, on GitHub | `just check` and `just proxy` |
+| Every pull request, on GitHub | `just changes` as well: tests reach every changed line, also in the client, and notice small mistakes in the changed lines of level 1. There is no percentage to reach: an exception needs a reason, for a line as a comment `// Untested: …` directly before it, for a mistake in `.cargo/mutants.toml` |
 | Every night, on GitHub | Hundreds of thousands of random runs with new numbers, the real programs, and power cuts |
 | Every Saturday, on GitHub | `just planted` with all known bugs |
 | Now and then | `just coverage`: lines no test reaches |

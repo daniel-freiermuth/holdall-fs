@@ -1,0 +1,50 @@
+name: Changes
+
+# Whether the tests notice what a pull request changes. Not only that they pass:
+# they must reach every changed line, and notice small mistakes in it.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: changes-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2 # The result of merging, and what it is merged into.
+      - uses: ./.github/actions/prepare
+      - run: rustup component add llvm-tools
+      - run: python3 changes.py coverage HEAD^1
+
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7]
+    name: mutants ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: ./.github/actions/prepare
+      - run: python3 changes.py mutants HEAD^1 ${{ matrix.part }}/8
+
+  # One name to require before merging, however many parts there are.
+  tested:
+    if: always()
+    needs: [coverage, mutants]
+    runs-on: ubuntu-latest
+    steps:
+      - run: '[ "${{ needs.coverage.result }} ${{ needs.mutants.result }}" = "success success" ]'

@@ -95,6 +95,7 @@ cargo install --locked cargo-nextest cargo-deny cargo-mutants cargo-llvm-cov
 | `just planted` | Puts in known bugs one by one and checks that the tests notice them. `just planted saving` only takes those with this name; all take almost two hours and need QEMU and Caddy |
 | `just mutants <file>` | Changes the code in small ways and shows what no test notices |
 | `just coverage` | Shows how much of the code the tests reach |
+| `just changes` | What GitHub asks of a pull request: whether tests reach all changed lines, and notice small mistakes in them. About a minute per mistake |
 
 No test needs special rights; those with a real folder use `unshare`. `SEEDS=1000` runs more random sequences, `FROM=5000` starts at another number, and `SEED=42` repeats one. GitHub runs all of them regularly, see `.github/workflows`. How the simulator works and how to read its log is explained in `design.md`, section 7.
 
