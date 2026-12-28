@@ -22,6 +22,7 @@ Order of importance: possible data loss, security, what the current milestone ne
 
 ## Inbox
 
+- `movies_open_without_downloading_them_completely` once waited more than 30 s for something, during `just check` on Daniel's computer on 2026-12-28. It passed 47 times afterwards, also under load. The output wasn't kept: next time, look at what it waited for.
 - Three planted bugs depend on timing and are only noticed sometimes: `parts-fetched-while-being-freed` in about one of three runs, `old-sizes-are-remembered` and `parts-vanish-while-reading` in most. A test should hit these moments every time.
 
 ## Now
