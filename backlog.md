@@ -30,11 +30,6 @@ Nothing in progress.
 
 ## Next
 
-### 74. Start again after a crash on Ubuntu
-
-- **Why:** when the client crashes, `fusermount3` should remove the folder. Ubuntu 26.04 forbids that by mistake: its AppArmor profile lacks `mount options=(rw, rprivate) -> /`. The folder stays and only gives errors, and the client probably can't use it again until someone calls `fusermount3 -uz`. Found by our tests on GitHub, which remove the profile for now.
-- **Done when:** the client removes such a leftover of its own when it starts, and the tests on GitHub pass with the profile. Report it to Ubuntu if nobody has yet.
-
 ### 9. Notice a new network at once
 
 - **Why:** a router that sends requests straight back makes one address enough at home and elsewhere. But when the laptop changes networks, a movie stops for about 7 seconds, and changes from others need up to 16 seconds. Without any connection for longer than about 10 seconds, reading fails with an error.
@@ -93,6 +88,7 @@ Nothing in progress.
 - **58. A full disk on the server** makes it forget which parts of all unfinished uploads it has, so they start again. Nothing is lost.
 - **59. Old answers are never removed.** The server keeps its answer to every change, to recognize repeated ones. Clients could say which they no longer need.
 - **61. Btrfs makes mistakes after a power cut**, both rarely. In about 1 of 300 test runs with many cuts each, it could not be mounted (`failed to recover log trees`, `Object already exists`). In others, it gave the name of one file to another. The client notices wrong names in its cache and fetches those files again. On GitHub, `SYSTEM=btrfs SEED=74 just power` showed the first one (Ubuntu 26.04). Find out whether these are known bugs, report them with a small example otherwise, and decide which file system to recommend for laptops.
+- **74. Report to Ubuntu** that the AppArmor profile of `fusermount3` in 26.04 lacks `mount options=(rw, rprivate) -> /`, unless somebody has. Without it, no FUSE folder disappears after a crash. Our client removes its own when it starts.
 - **62. Two power cuts in a row**, the second one while client or server still recover from the first. `just power` always lets them finish.
 - **63. Several programs that write the same open file one after the other**, as in `(first; second) > file`. When the first one ends, the half-written state becomes a version on this device. It isn't uploaded before the file is closed, but a crash at that moment would leave it in place of the old one.
 - **35. Mutation testing for `storage`, `server` and `core/src/client.rs`.** Done for the rest of `core`. In `core/src/server.rs` it found 42 changes that no test noticed.

@@ -118,11 +118,13 @@ impl World {
 
     fn start(&mut self, client: &str) -> PathBuf {
         let mountpoint = self.mountpoint(client);
-        fs::create_dir_all(&mountpoint).unwrap();
+        if !is_mounted(&mountpoint) {
+            fs::create_dir_all(&mountpoint).unwrap();
+        }
         for _ in 0..50 {
             let mut child = self.command(client).spawn().unwrap();
             for _ in 0..200 {
-                if is_mounted(&mountpoint) {
+                if is_mounted(&mountpoint) && rustix::fs::statvfs(&mountpoint).is_ok() {
                     self.clients.insert(client.into(), child);
                     return mountpoint;
                 }
@@ -142,7 +144,11 @@ impl World {
         let mut child = self.clients.remove(client).expect("the client runs");
         child.kill().unwrap();
         child.wait().unwrap();
-        wait("the unmount", || !is_mounted(&self.mountpoint(client)));
+        // On Ubuntu, it stays until the client starts again.
+        let start = Instant::now();
+        while is_mounted(&self.mountpoint(client)) && start.elapsed() < Duration::from_secs(1) {
+            sleep(Duration::from_millis(5));
+        }
     }
 
     fn status(&self, client: &str) -> String {
@@ -167,8 +173,10 @@ impl Drop for World {
         }
         if !std::thread::panicking() {
             // Another world may use the same folder next.
-            for client in self.clients.keys() {
-                wait("the unmount", || !is_mounted(&self.mountpoint(client)));
+            for mountpoint in fs::read_dir(&self.root).unwrap().map(|e| e.unwrap().path()) {
+                if is_mounted(&mountpoint) {
+                    let _ = Command::new("fusermount3").args(["-u", "-z"]).arg(mountpoint).output();
+                }
             }
             // Some mount a small disk here, which ends with their namespace.
             let _ = fs::remove_dir_all(&self.root);
@@ -1654,6 +1662,23 @@ fn a_device_added_after_the_backup_brings_its_files_back() {
     assert_eq!(fs::read(a.join("sent")).unwrap(), b"sent");
     assert_same(&a, &b, "after adding it again");
     assert_same(&a, &c, "after adding it again");
+}
+
+/// Normally, `fusermount3` removes the folder. Ubuntu's rules forbid that.
+#[test]
+fn a_folder_left_behind_by_a_crash_can_be_used_again() {
+    if !isolated("a_folder_left_behind_by_a_crash_can_be_used_again") {
+        return;
+    }
+    let mut world = World::new("left");
+    let one = world.start("one");
+    fs::write(one.join("file"), "content").unwrap();
+    assert!(Command::new("pkill").args(["-KILL", "fusermount3"]).status().unwrap().success());
+    world.kill("one");
+    assert!(is_mounted(&one) && fs::read(one.join("file")).is_err(), "it is left behind");
+    world.start("one");
+    assert_eq!(fs::read(one.join("file")).unwrap(), b"content");
+    world.wait_until_safe("one");
 }
 
 /// A device was removed and added again. It gets another number, and the server

@@ -238,6 +238,8 @@ The client checks its records when it starts:
 - **Content without a record** is moved to `recovered/` and shown in the status. It may be damaged, so it must not stand in for an intact file with the same content.
 - **If the database is damaged**, the client doesn't upload or delete anything automatically. It keeps the pending area and reports the problem.
 
+**The folder itself** normally disappears with the client, because `fusermount3` watches it. Where that fails, for example on Ubuntu 26.04, only errors come from it until the client starts again and removes it first.
+
 **When the client is asked to end**, for example at logout, the folder disappears at once, even if someone uses it. Programs that are still writing get up to 5 seconds. After that, everything is made durable; unfinished files are treated as after a crash.
 
 ### 3.9 If the server was restored from a backup
@@ -269,6 +271,7 @@ Numbers also cover a client whose data folder was deleted or restored: its numbe
 
 - **A change that is taken back must leave its content**, as long as a newer version isn't safely on the disk. Otherwise a power cut takes both.
 - **Numbers of the lost history mean nothing on the restored server.** A new file starts without any, and what was brought back carries a mark instead: it may only replace what existed before the backup.
+- **Folders can be inside each other** when moves on several devices meet. The server lets one stay where it was. If it has lost both, the client has to decide the same, or they wait for each other forever.
 - **IDs can be given out twice**, too. The server picks those of conflict copies itself, and gives the number of a device that it doesn't remember to a new one. Something made after the backup is only the same if name or content also match.
 - **Nobody may replace what was brought back without having seen it**, not even a program that has had the file open all along. Both versions stay.
 - **The server counts every decision as a change**, also that two folders are one. Otherwise a restore that forgets only this couldn't be noticed.

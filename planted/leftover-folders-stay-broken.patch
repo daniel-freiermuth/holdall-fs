@@ -1,0 +1,15 @@
+Test: folder left_behind
+
+After a crash, the folder can't be used again if nobody has unmounted it.
+
+--- a/client/src/folder.rs
++++ b/client/src/folder.rs
+@@ -637,7 +637,7 @@
+         gid: rustix::process::getgid().as_raw(),
+         listings: Arc::default(),
+     };
+-    remove_leftover(mountpoint)?;
++    let _ = remove_leftover;
+     let mut session = Session::new(folder, mountpoint, &config)?;
+     shared.set_kernel(session.notifier());
+     let mut unmounter = session.unmount_callable();

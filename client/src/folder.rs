@@ -14,9 +14,10 @@ use std::ffi::OsStr;
 use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The kernel may answer on its own for this long. Changes from elsewhere show
 /// up at once nevertheless, see `Shared::changed_elsewhere`. An old size could
@@ -599,6 +600,25 @@ impl Filesystem for Folder {
     }
 }
 
+/// If this program was killed, `fusermount3` should have removed the folder.
+/// Sometimes it doesn't, and then nobody could use the folder any more.
+fn remove_leftover(mountpoint: &Path) -> io::Result<()> {
+    let is_left = || rustix::fs::statvfs(mountpoint).is_err_and(|e| e == rustix::io::Errno::NOTCONN);
+    let start = Instant::now();
+    // It may be about to do so, and must not remove the new folder instead.
+    while is_left() {
+        if start.elapsed() > Duration::from_secs(2) {
+            let result = Command::new("fusermount3").args(["-u", "-z", "--"]).arg(mountpoint).status()?;
+            if !result.success() {
+                return Err(io::Error::other(format!("{} is still there from a crash", mountpoint.display())));
+            }
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
 /// Shows the folder until it is unmounted. `mounted` receives a function that
 /// does this from another thread.
 pub fn mount(shared: Arc<Shared>, mountpoint: &Path, mounted: impl FnOnce(Box<dyn FnMut() + Send>)) -> io::Result<()> {
@@ -618,6 +638,7 @@ pub fn mount(shared: Arc<Shared>, mountpoint: &Path, mounted: impl FnOnce(Box<dy
         gid: rustix::process::getgid().as_raw(),
         listings: Arc::default(),
     };
+    remove_leftover(mountpoint)?;
     let mut session = Session::new(folder, mountpoint, &config)?;
     shared.set_kernel(session.notifier());
     let mut unmounter = session.unmount_callable();
