@@ -660,10 +660,12 @@ impl<'a, L: ServerLists> Tx<'a, L> {
         if self.get(parent).is_none_or(|p| p.kind != Kind::Folder) {
             return Outcome::Refused(Refusal::UnknownNode);
         }
-        self.leaving.remove(&id);
         if node.deleted || node.place_version != base {
-            return Outcome::Done(node); // Someone else moved or deleted it first.
+            // Someone else moved or deleted it first.
+            self.stay(id);
+            return Outcome::Done(self.get(id).unwrap_or(node));
         }
+        self.leaving.remove(&id);
         // Two moves elsewhere can turn a valid move into a loop; then it stays.
         let (parent, name) = if self.inside(parent, id) { (node.parent, node.name.clone()) } else { (parent, name) };
         self.revive(parent);

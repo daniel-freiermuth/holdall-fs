@@ -1,0 +1,15 @@
+Test: simulator a_file_that_stays
+
+A manipulated client gives two files the same name, so one of them is hidden.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -662,7 +662,7 @@
+         }
+         if node.deleted || node.place_version != base {
+             // Someone else moved or deleted it first.
+-            self.stay(id);
++            self.leaving.remove(&id);
+             return Outcome::Done(self.get(id).unwrap_or(node));
+         }
+         self.leaving.remove(&id);

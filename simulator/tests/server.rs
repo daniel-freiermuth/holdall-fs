@@ -333,3 +333,23 @@ fn a_name_is_free_after_two_moves_at_once() {
     assert_eq!(world.node(id(1)).name, "c");
     assert_eq!(world.node(id(2)).name, "b", "the name in between still counts as taken");
 }
+
+/// Only a manipulated client moves a file twice at once. The name counts as free
+/// because of the second move, but the first one already leaves the file there.
+#[test]
+fn a_file_that_stays_after_all_shares_its_name_with_nobody() {
+    let mut world = World::new();
+    let file = world.file(1, ROOT, "a", "old");
+    let content = world.upload("new");
+    let actions = [
+        Action::SetContent { base: 0, content, attributes: ATTRIBUTES },
+        Action::Move { base: 0, parent: ROOT, name: "b".into() },
+        Action::Move { base: file.place_version, parent: id(9), name: "c".into() },
+    ];
+    let change = |(number, action)| Change { id: ChangeId { device: 1, number }, node: id(1), action };
+    world.handle(Request::Commit { changes: (100..).zip(actions).map(change).collect() });
+    let nodes = &world.server.disk.lists().nodes;
+    let names: Vec<&str> = nodes.values().filter(|n| n.id != ROOT).map(|n| n.name.as_str()).collect();
+    assert_eq!(names.len(), 2, "both versions stay");
+    assert_ne!(names[0], names[1]);
+}
