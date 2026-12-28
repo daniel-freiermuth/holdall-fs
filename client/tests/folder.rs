@@ -313,9 +313,10 @@ fn behaves_like_a_local_folder_despite_kills() {
     if !isolated("behaves_like_a_local_folder_despite_kills") {
         return;
     }
+    let number = |name, usual| std::env::var(name).map_or(usual, |n| n.parse::<u64>().unwrap());
     let seeds = match std::env::var("SEED") {
         Ok(seed) => vec![seed.parse().unwrap()],
-        Err(_) => (0..std::env::var("SEEDS").map_or(3, |n| n.parse().unwrap())).collect(),
+        Err(_) => (number("FROM", 0)..).take(number("SEEDS", 3) as usize).collect(),
     };
     for seed in seeds {
         println!("seed {seed}");

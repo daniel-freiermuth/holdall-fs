@@ -1,0 +1,32 @@
+name: Prepare
+description: Everything the tests need on an Ubuntu machine
+runs:
+  using: composite
+  steps:
+    - name: Rust
+      shell: bash
+      run: |
+        rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+        rustup default stable
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+    - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+      with:
+        tool: just,cargo-nextest,cargo-deny
+    - name: System
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install --yes --no-install-recommends fuse3 qemu-system-x86 btrfs-progs e2fsprogs cpio zstd
+        # The tests isolate themselves without being root.
+        sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+        # The virtual machine uses the same kernel.
+        sudo chmod a+r /boot/vmlinuz-*
+        sudo chmod a+rw /dev/kvm
+        mkdir -p target
+    - name: Caddy
+      shell: bash
+      run: |
+        curl --fail --silent --show-error --location --output "$RUNNER_TEMP/caddy.tar.gz" \
+          https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_amd64.tar.gz
+        echo "0e85544340290a16ce4bfb76fe7d65e9de1bf3a6e67f5ccfff30b30d27ea4c73e078077b7bf3e58ae60b6b12e44327705287059c775bca5782e8ee85ea7edd75  $RUNNER_TEMP/caddy.tar.gz" | sha512sum --check
+        sudo tar --extract --gzip --file "$RUNNER_TEMP/caddy.tar.gz" --directory /usr/local/bin caddy

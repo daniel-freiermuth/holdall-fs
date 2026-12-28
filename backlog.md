@@ -92,7 +92,6 @@ Nothing in progress.
 - **63. Several programs that write the same open file one after the other**, as in `(first; second) > file`. When the first one ends, the half-written state becomes a version on this device. It isn't uploaded before the file is closed, but a crash at that moment would leave it in place of the old one.
 - **35. Mutation testing for `storage`, `server` and `core/src/client.rs`.** Done for the rest of `core`. In `core/src/server.rs` it found 42 changes that no test noticed.
 - **54. Fuzzing guided by coverage** (`cargo-fuzz`) for everything that reads foreign bytes. Our random tests don't know which inputs reach new code.
-- **55. Run the checks automatically** once the project is hosted somewhere, and the long simulation every night.
 - **56. Check stored content regularly** against its checksums, so silent damage is noticed while there still is a backup. Belongs to 42.
 - **36. Profiling and multithreading.** Measure first where time is spent, e.g. for 18.
 - **69. Limit connections per device.** Each client keeps one open to wait for news. A compromised device could open thousands, and nothing stops it yet. Limits per address would need the header `X-Forwarded-For`, believed only from the reverse proxy.

@@ -96,7 +96,7 @@ cargo install --locked cargo-nextest cargo-deny cargo-mutants cargo-llvm-cov
 | `just mutants <file>` | Changes the code in small ways and shows what no test notices |
 | `just coverage` | Shows how much of the code the tests reach |
 
-No test needs special rights; those with a real folder use `unshare`. `SEEDS=1000` runs more random sequences, and `SEED=42` repeats one. How the simulator works and how to read its log is explained in `design.md`, section 7.
+No test needs special rights; those with a real folder use `unshare`. `SEEDS=1000` runs more random sequences, `FROM=5000` starts at another number, and `SEED=42` repeats one. GitHub runs all of them regularly, see `.github/workflows`. How the simulator works and how to read its log is explained in `design.md`, section 7.
 
 The measurements with 3 million files need 2 GB of free space:
 

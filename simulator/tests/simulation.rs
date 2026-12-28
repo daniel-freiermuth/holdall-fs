@@ -16,7 +16,8 @@ fn check(name: &str, config: Config) {
     let seeds = number("SEEDS").unwrap_or(1_000);
     let mut total = Stats::default();
     let mut failed = Vec::new();
-    for seed in 0..seeds {
+    let from = number("FROM").unwrap_or(0);
+    for seed in from..from + seeds {
         match catch_unwind(|| run(seed, config, false)) {
             Ok(stats) => total += stats,
             Err(_) => failed.push(seed),

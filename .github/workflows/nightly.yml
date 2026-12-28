@@ -1,0 +1,54 @@
+name: Nightly
+
+# Many random runs, each night with other numbers. A failure names the number;
+# `SEED=<number>` repeats it anywhere.
+on:
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  random:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: simulation
+            seeds: 500000
+            run: cargo nextest run --profile long --cargo-profile release -p fileserver-simulator --test simulation --test hostile
+          - name: restore
+            seeds: 300000
+            run: cargo nextest run --profile long --cargo-profile release -p fileserver-simulator --test restore
+          - name: real programs
+            seeds: 100
+            run: cargo nextest run --profile long -p fileserver-client behaves
+          - name: power cuts, ext4
+            seeds: 10
+            system: ext4
+            run: just power 10
+          - name: power cuts, btrfs
+            seeds: 3
+            system: btrfs
+            run: just power 3
+    name: ${{ matrix.name }}
+    env:
+      SEEDS: ${{ matrix.seeds }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - name: Run
+        env:
+          RUN: ${{ matrix.run }}
+          SYSTEM: ${{ matrix.system }}
+        run: |
+          export FROM=$((GITHUB_RUN_NUMBER * SEEDS)) TMPDIR=$PWD/target
+          [ -n "$SYSTEM" ] || unset SYSTEM
+          echo "from $FROM"
+          $RUN

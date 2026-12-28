@@ -226,7 +226,8 @@ fn a_hostile_client_breaks_nothing() {
         return run(seed);
     }
     let mut failed = Vec::new();
-    for seed in 0..number("SEEDS").unwrap_or(2_000) {
+    let from = number("FROM").unwrap_or(0);
+    for seed in from..from + number("SEEDS").unwrap_or(2_000) {
         if catch_unwind(|| run(seed)).is_err() {
             failed.push(seed);
         }

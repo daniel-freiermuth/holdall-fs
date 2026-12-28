@@ -430,7 +430,8 @@ fn check(name: &str, clients: u32) {
     let seeds = number("SEEDS").unwrap_or(1_000);
     let mut total = Stats::default();
     let mut failed = Vec::new();
-    for seed in 0..seeds {
+    let from = number("FROM").unwrap_or(0);
+    for seed in from..from + seeds {
         match catch_unwind(|| run(seed, clients, false)) {
             Ok(s) => {
                 total.restores += s.restores;

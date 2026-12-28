@@ -45,7 +45,7 @@ fn nothing_synced_is_ever_lost() {
     }
     let seeds = match std::env::var("SEED") {
         Ok(seed) => vec![seed.parse().unwrap()],
-        Err(_) => (0..number("SEEDS", 6)).collect(),
+        Err(_) => (number("FROM", 0)..).take(number("SEEDS", 6) as usize).collect(),
     };
     for seed in seeds {
         for system in ["ext4", "btrfs"] {

@@ -668,6 +668,9 @@ Still missing for this: permissions per user or device, storage limits and resto
 | After changes to anything that writes to a disk, before every milestone | `just power`: power cuts and failing disks in a virtual machine. Needs QEMU |
 | After changes to level 1 | `just mutants <file>`, and `just planted <names>` with the known bugs that belong to it |
 | Before every milestone | `just planted` with all known bugs. It also shows which test notices each one, so luck doesn't count |
+| Every push, on GitHub | `just check` and `just proxy` |
+| Every night, on GitHub | Hundreds of thousands of random runs with new numbers, the real programs, and power cuts |
+| Every Saturday, on GitHub | `just planted` with all known bugs |
 | Now and then | `just coverage`: lines no test reaches |
 
 This can't prove that there are no bugs. It makes them rare, and limits what one of them can damage.

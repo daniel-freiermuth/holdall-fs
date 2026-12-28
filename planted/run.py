@@ -4,7 +4,8 @@
 Each patch here is one bug. Its first line says which tests have to notice it:
 a key of TESTS and, if only some of these matter, part of their names.
 For example "Test: folder movies". Works on a copy of the project. With --fit,
-it only checks that all patches can still be applied.
+it only checks that all patches can still be applied. With --part=2/8, it does
+the second of eight parts.
 """
 
 import os
@@ -78,11 +79,16 @@ def check_fit(bugs):
 
 
 def main():
-    wanted = [w for w in sys.argv[1:] if w != "--fit"]
+    wanted = [w for w in sys.argv[1:] if not w.startswith("--")]
     bugs = sorted(p for p in here.glob("*.patch") if not wanted or any(w in p.name for w in wanted))
     tests = {p: re.match(r"Test: (.+)\n", p.read_text())[1] for p in bugs}
     if "--fit" in sys.argv:
         check_fit(bugs)
+    for part, parts in re.findall(r"--part=(\d+)/(\d+)", " ".join(sys.argv)):
+        # Those with the same tests stay together.
+        bugs.sort(key=lambda bug: tests[bug])
+        bugs = bugs[len(bugs) * (int(part) - 1) // int(parts):len(bugs) * int(part) // int(parts)]
+        tests = {bug: tests[bug] for bug in bugs}
     copy()
     for test in sorted(set(tests.values())):
         code, output = run_test(test)

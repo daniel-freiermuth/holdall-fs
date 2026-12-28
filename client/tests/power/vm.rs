@@ -11,6 +11,7 @@ use std::{env, fs};
 const INSIDE: &str = "FILESERVER_POWER_INSIDE";
 const PASSED: &str = "== the machine is done ==";
 pub(crate) const CLIENT: &str = "/fileserver-client";
+const DRIVERS: [&str; 4] = ["loop", "fuse", "ext4", "btrfs"];
 const TOOLS: [&str; 12] = [
     "bash",
     "mount",
@@ -32,14 +33,28 @@ fn output(command: &mut Command) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// A kernel image and its module for loop devices, preferably what runs now.
-fn kernel() -> (PathBuf, PathBuf) {
-    let modules = Path::new("/usr/lib/modules");
-    let running = modules.join(output(Command::new("uname").arg("-r")).trim());
-    let others = fs::read_dir(modules).unwrap().map(|e| e.unwrap().path());
-    let fits = |folder: PathBuf| {
-        let found = (folder.join("vmlinuz"), folder.join("kernel/drivers/block/loop.ko.zst"));
-        (found.0.exists() && found.1.exists()).then_some(found)
+/// A kernel image and the modules for `DRIVERS` in the order to load them,
+/// preferably what runs now.
+fn kernel() -> (PathBuf, Vec<PathBuf>) {
+    let running = output(Command::new("uname").arg("-r")).trim().to_owned();
+    let others = fs::read_dir("/usr/lib/modules").unwrap();
+    let others = others.map(|e| e.unwrap().file_name().into_string().unwrap());
+    let fits = |version: String| {
+        let places = [format!("/usr/lib/modules/{version}/vmlinuz"), format!("/boot/vmlinuz-{version}")];
+        let kernel = places.into_iter().map(PathBuf::from).find(|p| p.exists())?;
+        let mut modules = Vec::new();
+        for driver in DRIVERS {
+            // "insmod /lib/modules/../loop.ko.zst" or "builtin loop"
+            let out = Command::new("modprobe").args(["-S", &version, "--show-depends", driver]).output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            for line in String::from_utf8(out.stdout).ok()?.lines() {
+                let module = line.strip_prefix("insmod ").and_then(|l| l.split_whitespace().next());
+                modules.extend(module.map(PathBuf::from).filter(|m| !modules.contains(m)));
+            }
+        }
+        Some((kernel, modules))
     };
     std::iter::once(running).chain(others).find_map(fits).expect("there is no usable kernel")
 }
@@ -51,7 +66,7 @@ fn copy(from: &Path, root: &Path, to: &str) {
     fs::set_permissions(to, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn build(folder: &Path, module: &Path) {
+fn build(folder: &Path, modules: &[PathBuf]) {
     let root = folder.join("root");
     for name in ["usr/bin", "usr/lib", "proc", "sys", "dev", "tmp", "etc"] {
         fs::create_dir_all(root.join(name)).unwrap();
@@ -80,7 +95,9 @@ fn build(folder: &Path, module: &Path) {
     for library in libraries {
         copy(Path::new(&library), &root, &library);
     }
-    copy(module, &root, "/loop.ko.zst");
+    for module in modules {
+        copy(module, &root, module.to_str().unwrap());
+    }
 }
 
 /// Returns true inside of the machine. Outside it runs the test there.
@@ -91,13 +108,17 @@ pub(crate) fn inside(test: &str) -> bool {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("power-{}", std::process::id()));
     let _ = fs::remove_dir_all(&folder);
     fs::create_dir_all(&folder).unwrap();
-    let (kernel, module) = kernel();
-    build(&folder, &module);
+    let (kernel, modules) = kernel();
+    build(&folder, &modules);
     let mut set = String::new();
-    for name in ["SEED", "SEEDS", "ROUNDS", "SYSTEM"] {
+    for name in ["SEED", "SEEDS", "FROM", "ROUNDS", "SYSTEM"] {
         if let Ok(value) = env::var(name) {
             let _ = writeln!(set, "export {name}={value}");
         }
+    }
+    let mut load = String::new();
+    for module in &modules {
+        let _ = writeln!(load, "insmod {}", module.display());
     }
     let init = format!(
         "#!/usr/bin/bash
@@ -108,8 +129,7 @@ mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
 dmesg -n 1
 mount -t tmpfs -o size=100% tmp /tmp
-insmod /loop.ko.zst
-ip link set lo up
+{load}ip link set lo up
 if /test --exact {test} --nocapture --include-ignored; then echo '{PASSED}'; else dmesg; fi
 sleep 1
 echo o > /proc/sysrq-trigger
