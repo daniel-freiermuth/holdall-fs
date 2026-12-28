@@ -1,4 +1,4 @@
-Test: simulator
+Test: simulator deleted_folders_that_contain
 
 Deleted folders that contain each other are searched forever.
 

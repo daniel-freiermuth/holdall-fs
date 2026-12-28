@@ -166,6 +166,11 @@ impl Drop for World {
             let _ = child.wait();
         }
         if !std::thread::panicking() {
+            // Another world may use the same folder next.
+            for client in self.clients.keys() {
+                wait("the unmount", || !is_mounted(&self.mountpoint(client)));
+            }
+            // Some mount a small disk here, which ends with their namespace.
             let _ = fs::remove_dir_all(&self.root);
         }
     }

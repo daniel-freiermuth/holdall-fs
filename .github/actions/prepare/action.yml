@@ -20,6 +20,8 @@ runs:
         # The tests isolate themselves without being root.
         sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
         # Ubuntu's rules keep it from unmounting after a crash (number 74).
+        # They may be loaded again while the machine still starts.
+        sudo ln -s /etc/apparmor.d/fusermount3 /etc/apparmor.d/disable/
         sudo apparmor_parser --remove /etc/apparmor.d/fusermount3
         # The virtual machine uses the same kernel.
         sudo chmod a+r /boot/vmlinuz-*

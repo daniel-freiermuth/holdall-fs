@@ -15,6 +15,8 @@ use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
+/// Not our fault.
+pub(crate) const BROKEN: &str = "the file system itself is broken, see number 61 in the backlog";
 pub(crate) const SERVE: &str = "FILESERVER_TEST_SERVE";
 
 fn run(program: &str, args: &[&str]) -> Result<String, String> {
@@ -71,7 +73,7 @@ impl Machine {
 
     fn mount(&self) {
         run("mount", &["-t", self.system, &self.device, self.folder.to_str().unwrap()])
-            .unwrap_or_else(|e| panic!("the file system itself is broken, see number 61 in the backlog: {e}"));
+            .unwrap_or_else(|e| panic!("{BROKEN}: {e}"));
     }
 
     fn kill(&mut self) {

@@ -17,7 +17,7 @@ use fileserver_core::protocol::{Attributes, Content, Kind, Node, NodeId, ROOT};
 use fileserver_simulator::Rng;
 use fileserver_storage::{Contents, Db};
 use power::disk::Refuse;
-use power::machine::{Machine, World};
+use power::machine::{BROKEN, Machine, World};
 use power::vm;
 use std::fs;
 use std::path::Path;
@@ -47,14 +47,25 @@ fn nothing_synced_is_ever_lost() {
         Ok(seed) => vec![seed.parse().unwrap()],
         Err(_) => (number("FROM", 0)..).take(number("SEEDS", 6) as usize).collect(),
     };
+    let most = 1 + seeds.len() / 5;
+    let mut broken = 0;
     for seed in seeds {
         for system in ["ext4", "btrfs"] {
             if std::env::var("SYSTEM").is_ok_and(|only| only != system) {
                 continue;
             }
-            run(seed, system);
+            let Err(why) = std::panic::catch_unwind(|| run(seed, system)) else { continue };
+            // Rarely, Linux can't mount Btrfs any more. That says nothing about
+            // us, and the other runs still count.
+            let known = system == "btrfs" && why.downcast_ref::<String>().is_some_and(|w| w.starts_with(BROKEN));
+            if !known {
+                std::panic::resume_unwind(why);
+            }
+            println!("seed {seed} on {system}: {BROKEN}");
+            broken += 1;
         }
     }
+    assert!(broken <= most, "{BROKEN} {broken} times");
 }
 
 fn run(seed: u64, system: &'static str) {

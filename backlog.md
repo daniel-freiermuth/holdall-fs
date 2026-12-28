@@ -22,7 +22,7 @@ Order of importance: possible data loss, security, what the current milestone ne
 
 ## Inbox
 
-- Two planted bugs depend on timing and are only noticed sometimes: `parts-fetched-while-being-freed` in about one of three runs, `old-sizes-are-remembered` in most. A test should hit these moments every time.
+- Three planted bugs depend on timing and are only noticed sometimes: `parts-fetched-while-being-freed` in about one of three runs, `old-sizes-are-remembered` and `parts-vanish-while-reading` in most. A test should hit these moments every time.
 
 ## Now
 
@@ -92,7 +92,7 @@ Nothing in progress.
 - **57. Large uploads block everyone at the end.** The server checks the checksum of the complete file while nobody else is served. For 10 GB from a slow disk, that could be a minute.
 - **58. A full disk on the server** makes it forget which parts of all unfinished uploads it has, so they start again. Nothing is lost.
 - **59. Old answers are never removed.** The server keeps its answer to every change, to recognize repeated ones. Clients could say which they no longer need.
-- **61. Btrfs makes mistakes after a power cut**, both rarely. In about 1 of 300 test runs with many cuts each, it could not be mounted (`failed to recover log trees`, `Object already exists`). In others, it gave the name of one file to another. The client notices wrong names in its cache and fetches those files again. Find out whether these are known bugs, report them with a small example otherwise, and decide which file system to recommend for laptops.
+- **61. Btrfs makes mistakes after a power cut**, both rarely. In about 1 of 300 test runs with many cuts each, it could not be mounted (`failed to recover log trees`, `Object already exists`). In others, it gave the name of one file to another. The client notices wrong names in its cache and fetches those files again. On GitHub, `SYSTEM=btrfs SEED=74 just power` showed the first one (Ubuntu 26.04). Find out whether these are known bugs, report them with a small example otherwise, and decide which file system to recommend for laptops.
 - **62. Two power cuts in a row**, the second one while client or server still recover from the first. `just power` always lets them finish.
 - **63. Several programs that write the same open file one after the other**, as in `(first; second) > file`. When the first one ends, the half-written state becomes a version on this device. It isn't uploaded before the file is closed, but a crash at that moment would leave it in place of the old one.
 - **35. Mutation testing for `storage`, `server` and `core/src/client.rs`.** Done for the rest of `core`. In `core/src/server.rs` it found 42 changes that no test noticed.

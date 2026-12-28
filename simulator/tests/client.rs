@@ -38,12 +38,12 @@ fn feed(since: Seq, upto: Seq, nodes: Vec<Node>) -> Response {
 fn deleted_folders_that_contain_each_other_are_searched_once() {
     let (mut client, _) = Client::start(SimDisk::default(), 1, Limits::default()).unwrap();
     let folder = |number, parent, seq, deleted| node(number, parent, Kind::Folder, seq, deleted);
-    client.handle(feed(0, 2, vec![folder(1, ROOT, 1, false), folder(2, ROOT, 2, false)])).unwrap();
-    for number in [1, 2] {
-        client.set_attributes(id(number), Attributes { modified: 5, executable: false }).unwrap();
-    }
-    client.handle(feed(2, 4, vec![folder(1, id(2), 3, true), folder(2, id(1), 4, true)])).unwrap();
-    assert!(client.get(id(1)).is_none());
+    client.handle(feed(0, 3, (1..4).map(|n| folder(n, ROOT, n.into(), false)).collect())).unwrap();
+    client.create_file(id(1), "new", b"new".to_vec(), Attributes::default()).unwrap();
+    let deleted = vec![folder(1, id(2), 4, true), folder(2, id(1), 5, true), folder(3, ROOT, 6, true)];
+    client.handle(feed(3, 6, deleted)).unwrap();
+    // The search starts at the new file and never gets to the last folder.
+    assert_eq!([1, 2, 3].map(|n| client.get(id(n)).is_some()), [true, true, false]);
 }
 
 /// Otherwise files that haven't arrived yet would seem to be deleted.
