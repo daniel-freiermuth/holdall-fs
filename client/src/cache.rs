@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 const GRACE: Duration = Duration::from_secs(5);
 /// File systems may take this long to report space as free.
 const DELAY: Duration = Duration::from_secs(40);
-/// Counting files takes time, so not again soon if it didn't help.
+/// Counting files takes time, so not again soon if it didn't help. At most this.
 const PAUSE: Duration = Duration::from_secs(10);
 /// If a disk is full, make room for more than the current write.
 const AT_LEAST: u64 = 64 * 1024 * 1024;
@@ -112,6 +112,13 @@ impl Cache {
     }
 }
 
+/// How long not to try again. Only if something had to stay, not if more has
+/// arrived meanwhile. Files may be opened or closed at any time, so it is just
+/// long enough to not count a large cache all the time.
+fn pause(needed: u64, removed: u64, took: Duration) -> Option<Duration> {
+    (removed < needed).then(|| (took * 100).min(PAUSE))
+}
+
 impl State {
     fn is_open(&self, content: Content) -> bool {
         self.downloads.contains_key(&content) || self.has_open(content)
@@ -148,9 +155,12 @@ impl Shared {
         if pause_until.is_some_and(|t| Instant::now() < t) || self.cache.excess(size(), self.free_space()?) == 0 {
             return Ok(());
         }
-        self.remove_unused(GRACE, || Ok(self.cache.excess(size(), self.free_space()?)))?;
-        let enough = self.cache.excess(size(), self.free_space()?) == 0;
-        *pause_until = (!enough).then(|| Instant::now() + PAUSE);
+        let (start, mut needed) = (Instant::now(), 0);
+        let removed = self.remove_unused(GRACE, || {
+            needed = self.cache.excess(size(), self.free_space()?);
+            Ok(needed)
+        })?;
+        *pause_until = pause(needed, removed, start.elapsed()).map(|pause| Instant::now() + pause);
         Ok(())
     }
 
@@ -163,7 +173,7 @@ impl Shared {
     }
 
     /// Removes files unused for longest. `excess` is asked after counting.
-    fn remove_unused(&self, grace: Duration, excess: impl Fn() -> io::Result<u64>) -> io::Result<u64> {
+    fn remove_unused(&self, grace: Duration, excess: impl FnOnce() -> io::Result<u64>) -> io::Result<u64> {
         let _one = self.cache.cleaning.lock().unwrap_or_else(PoisonError::into_inner);
         if self.lock().client.state().recovery.is_some() {
             return Ok(0); // The server may not have these files any more.
@@ -211,6 +221,15 @@ mod tests {
         for wrong in ["", "G", "5X", "-1G", "1.5G", "99999999T"] {
             assert!(parse_size(wrong).is_err(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn cleaning_pauses_only_if_it_was_in_vain() {
+        let [short, long] = [3, 3000].map(Duration::from_millis);
+        assert_eq!(pause(19, 19, long), None);
+        assert_eq!(pause(19, 20, long), None);
+        assert_eq!(pause(19, 18, short), Some(Duration::from_millis(300)));
+        assert_eq!(pause(19, 0, long), Some(PAUSE));
     }
 
     #[test]

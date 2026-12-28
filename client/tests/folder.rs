@@ -1469,6 +1469,8 @@ fn a_movie_larger_than_the_cache_can_be_played() {
             drop(file);
             world.kill("two");
             two = world.start("two");
+            // Cleaning is in vain until the movie is opened, but not afterwards.
+            sleep(Duration::from_millis(2500));
             file = File::open(two.join("movie")).unwrap();
             file.seek(SeekFrom::Start((n * MB) as u64)).unwrap();
         }
@@ -1484,15 +1486,13 @@ fn a_movie_larger_than_the_cache_can_be_played() {
             assert!(bytes == movie[at..][..MB], "megabyte {n} - {back} differs");
         }
         largest = largest.max(cache_size(&world.data("two")));
-        // Cleaning pauses for 10 s if it couldn't help, which is half of this.
         sleep(Duration::from_millis(250));
     }
-    // The whole movie must never be there.
-    assert!(largest < 70 * MB as u64, "the cache took {largest} bytes");
+    // Cleaning comes once per second, so it may be a few times the limit.
+    assert!(largest < 50 * MB as u64, "the cache took {largest} bytes");
     drop(file);
     // Changing it needs all of it at once, whatever the limit says.
     let mut both = File::options().read(true).write(true).open(two.join("movie")).unwrap();
-    // Cleaning pauses for 10 s if it couldn't help.
     sleep(Duration::from_secs(17));
     let name = format!("{}.{}", blake3_name(&movie), movie.len());
     let complete = world.data("two").join("cache").join(&name[..2]).join(name);

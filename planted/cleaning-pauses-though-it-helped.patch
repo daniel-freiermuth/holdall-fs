@@ -1,0 +1,15 @@
+Test: folder cleaning_pauses
+
+The cache grows far above its limit if something arrives while it is cleaned.
+
+--- a/client/src/cache.rs
++++ b/client/src/cache.rs
+@@ -116,7 +116,7 @@
+ /// arrived meanwhile. Files may be opened or closed at any time, so it is just
+ /// long enough to not count a large cache all the time.
+ fn pause(needed: u64, removed: u64, took: Duration) -> Option<Duration> {
+-    (removed < needed).then(|| (took * 100).min(PAUSE))
++    (removed <= needed).then(|| (took * 100).min(PAUSE))
+ }
+ 
+ impl State {
