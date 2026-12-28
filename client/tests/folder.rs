@@ -126,7 +126,9 @@ impl World {
             // Enough to remove a leftover first: killed meanwhile, that could
             // still remove the next one.
             for _ in 0..1000 {
-                if is_mounted(&mountpoint) && rustix::fs::statvfs(&mountpoint).is_ok() {
+                // In this order: a leftover that is just being removed would
+                // count as the new folder otherwise.
+                if rustix::fs::statvfs(&mountpoint).is_ok() && is_mounted(&mountpoint) {
                     self.clients.insert(client.into(), child);
                     return mountpoint;
                 }
@@ -1441,10 +1443,10 @@ fn a_movie_larger_than_the_cache_can_be_played() {
             assert!(bytes == movie[at..][..MB], "megabyte {n} - {back} differs");
         }
         largest = largest.max(cache_size(&world.data("two")));
-        sleep(Duration::from_millis(100));
+        // Cleaning pauses for 10 s if it couldn't help, which is half of this.
+        sleep(Duration::from_millis(250));
     }
-    // Cleaning comes once per second, so it depends on the speed. But the whole
-    // movie must never be there.
+    // The whole movie must never be there.
     assert!(largest < 70 * MB as u64, "the cache took {largest} bytes");
     drop(file);
     // Changing it needs all of it at once, whatever the limit says.
