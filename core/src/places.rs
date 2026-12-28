@@ -26,3 +26,8 @@ impl Places {
         self.0.range((parent, String::new(), FIRST)..).take_while(move |(p, _, _)| *p == parent).map(|(_, _, id)| *id)
     }
 }
+
+/// Only for trying the checks of pull requests.
+pub fn trial(size: u64, limit: u64) -> bool {
+    size > limit
+}
