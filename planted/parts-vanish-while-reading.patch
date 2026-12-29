@@ -1,15 +1,15 @@
-Test: folder
+Test: folder dropped_just_before
 
 A part is dropped between fetching and reading it, so zeros are read.
 
 --- a/client/src/download.rs
 +++ b/client/src/download.rs
-@@ -325,7 +325,7 @@
-                 errno(e)
-             })?;
-             let reading = download.reading.read().expect("never held while failing");
--            if (first..=last).all(|part| download.has(part)) {
+@@ -134,7 +134,7 @@
+         loop {
+             parts.clone().try_for_each(&need)?;
+             let reading = self.reading.read().expect("never held while failing");
+-            if parts.clone().all(|part| self.has(part)) {
 +            if true {
-                 break reading;
+                 return Ok(reading);
              }
              // Dropped in between, so once more.

@@ -10,10 +10,11 @@ use rustix::fs::FallocateFlags;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::ops::RangeInclusive;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::thread;
 
 /// Parts fetched ahead when a program reads without skipping.
@@ -122,6 +123,22 @@ impl Download {
 
     pub fn has(&self, part: u64) -> bool {
         self.progress().parts.has(part)
+    }
+
+    /// Makes sure that these parts are here and stay as long as the result.
+    fn hold(
+        &self,
+        parts: RangeInclusive<u64>,
+        need: impl Fn(u64) -> io::Result<()>,
+    ) -> io::Result<RwLockReadGuard<'_, ()>> {
+        loop {
+            parts.clone().try_for_each(&need)?;
+            let reading = self.reading.read().expect("never held while failing");
+            if parts.clone().all(|part| self.has(part)) {
+                return Ok(reading);
+            }
+            // Dropped in between, so once more.
+        }
     }
 
     fn save(&self) -> io::Result<()> {
@@ -338,18 +355,10 @@ impl Shared {
         }
         let (first, last) = (offset / PART, (end - 1) / PART);
         let next = download.progress().note_read(first, last);
-        let _reading = loop {
-            let needed = (first..=last).try_for_each(|part| self.need(download, part));
-            needed.map_err(|e| {
-                eprintln!("download failed: {e}");
-                errno(e)
-            })?;
-            let reading = download.reading.read().expect("never held while failing");
-            if (first..=last).all(|part| download.has(part)) {
-                break reading;
-            }
-            // Dropped in between, so once more.
-        };
+        let _reading = download.hold(first..=last, |part| self.need(download, part)).map_err(|e| {
+            eprintln!("download failed: {e}");
+            errno(e)
+        })?;
         for part in next {
             let (shared, download) = (self.clone(), download.clone());
             // If this fails, reading the part tries again and reports it.
@@ -377,6 +386,7 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::time::Duration;
 
     const COUNT: u64 = 40;
@@ -439,11 +449,35 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(100));
             assert_eq!(first_byte(&download, 1), 7, "freed below the reader");
+            // Whatever arrived now would be freed as well.
+            assert!([1, 2, 3].iter().all(|p| download.progress().loading.contains(p)), "may be fetched too early");
             drop(reading);
             assert_eq!(dropping.join().unwrap(), 3 * PART);
         });
         assert_eq!([0, 1, 3, 4].map(|p| first_byte(&download, p)), [7, 0, 0, 7]);
         assert_eq!([0, 1, 3, 4].map(|p| download.has(p)), [true, false, false, true]);
+        assert!(download.progress().loading.is_empty(), "nobody can fetch them again");
+        fs::remove_file(&download.known).unwrap();
+    }
+
+    #[test]
+    fn parts_dropped_just_before_reading_are_fetched_again() {
+        let download = download("vanished");
+        let dropped = Cell::new(false);
+        let need = |part| {
+            if !download.has(part) {
+                download.file.write_all_at(&vec![8; PART as usize], part * PART)?;
+                download.progress().parts.add(part);
+            }
+            // The cache is cleaned when the last one has just been found.
+            if part == 3 && !dropped.replace(true) {
+                assert_eq!(download.drop_parts(3 * PART)?, 3 * PART);
+            }
+            Ok(())
+        };
+        let reading = download.hold(1..=3, need).unwrap();
+        assert_eq!([1, 2, 3].map(|p| first_byte(&download, p)), [8, 8, 8]);
+        drop(reading);
         fs::remove_file(&download.known).unwrap();
     }
 
