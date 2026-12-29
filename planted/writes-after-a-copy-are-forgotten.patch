@@ -1,0 +1,15 @@
+Test: folder during_a_copy
+
+What is written while an open file is uploaded counts as uploaded.
+
+--- a/client/src/files.rs
++++ b/client/src/files.rs
+@@ -583,7 +583,7 @@
+         f.content = Some(content);
+         f.early = Some((content, from.1));
+         f.waiting = Some(from.0);
+-        if f.writes == writes {
++        if f.writes >= writes {
+             // The working copy is the same and was synced, so it needs no name.
+             f.waiting = None;
+             f.dirty = false;

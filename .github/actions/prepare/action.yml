@@ -23,6 +23,17 @@ runs:
         sudo chmod a+r /boot/vmlinuz-*
         sudo chmod a+rw /dev/kvm
         mkdir -p target
+    # The machine's own file system can't.
+    - name: Disk with instant copies
+      shell: bash
+      run: |
+        truncate --size=8G "$RUNNER_TEMP/copies.img"
+        mkfs.btrfs --quiet "$RUNNER_TEMP/copies.img"
+        # `fusermount3` may only mount in some places, such as here.
+        mkdir "$HOME/copies"
+        sudo mount -o loop "$RUNNER_TEMP/copies.img" "$HOME/copies"
+        sudo chmod 777 "$HOME/copies"
+        echo "INSTANT_COPIES=$HOME/copies" >> "$GITHUB_ENV"
     - name: Caddy
       shell: bash
       run: |

@@ -1,0 +1,15 @@
+Test: folder during_a_copy
+
+A file that is deleted while it is copied comes back.
+
+--- a/client/src/files.rs
++++ b/client/src/files.rs
+@@ -540,7 +540,7 @@
+ 
+     /// An open file, if this is still its working copy with unsaved changes.
+     fn working_copy(&self, inode: u64, file: &Arc<File>) -> Option<&OpenFile> {
+-        self.files.get(&inode).filter(|f| Arc::ptr_eq(&f.file, file) && f.dirty && !f.damaged && !f.detached)
++        self.files.get(&inode).filter(|f| Arc::ptr_eq(&f.file, file) && f.dirty && !f.damaged)
+     }
+ 
+     /// Makes a copy of an open file its new content. `from` is when it was made,

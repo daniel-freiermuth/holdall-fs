@@ -122,6 +122,7 @@ fn failures_noticed_late_lose_nothing() {
     if !vm::inside("failures_noticed_late_lose_nothing") {
         return;
     }
+    World::new("btrfs", "copy".into()).copy_after_failure(&mut Rng::new(1));
     for system in ["ext4", "btrfs"] {
         journal_fails(system);
         database_fails(system);

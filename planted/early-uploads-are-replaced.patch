@@ -1,0 +1,16 @@
+Test: folder moment
+
+Saving again starts the upload of an open file over, so a program that saves
+all the time never gets it uploaded.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -1296,7 +1296,7 @@
+                 // An early one begins without its content, which the server then
+                 // asks for. Otherwise the next save would replace it, and a
+                 // program that saves all the time would never get it uploaded.
+-                if !early && !matches!(self.uploads.get(&content), Some(Upload::Complete)) {
++                if !matches!(self.uploads.get(&content), Some(Upload::Complete)) {
+                     found.wanted.extend(new.then_some(content));
+                     continue;
+                 }

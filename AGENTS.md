@@ -6,6 +6,7 @@
 - Delete a finished item in the same commit that finishes it, and name its number there.
 - Never lose saved data: the rules in `design.md`, section 2, come before everything else.
 - Use generated test data only, never real files.
+- The tests need a disk with instant copies (Btrfs or XFS). If `target` isn't on one, set `INSTANT_COPIES` to a folder that is.
 - **Quality comes before features.** `core`, `storage` and `server` must be flawless; the rules are under "Quality" in `design.md`. The server never trusts a client.
 - Run `just check` before every commit, `just simulate` after changes to `core`, `just proxy` after changes to the connection, and `just power` after changes to anything that writes to a disk. A few minutes each are enough here: GitHub runs the long versions every night and all planted bugs every Saturday (`gh run list`). Look at these results before starting something new.
 - Commits are small and self-contained, with [conventional](https://www.conventionalcommits.org) messages, e.g. `fix(client): keep pending files after a crash (52)`. Each one passes the checks on its own.

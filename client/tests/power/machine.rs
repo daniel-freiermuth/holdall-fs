@@ -6,6 +6,8 @@ use super::vm::CLIENT;
 use fuser::BackgroundSession;
 use holdall_simulator::Rng;
 use holdall_storage::{Contents, has_one_name, hash_file};
+use std::fs::File;
+use std::io::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -243,7 +245,7 @@ impl World {
         let _ = run("umount", &["-l", self.files.to_str().unwrap()]);
         let mut command = Command::new(CLIENT);
         command.arg("--data").arg(self.laptop.folder.join("data")).arg("mount");
-        command.args(["--server", "http://127.0.0.1:7070", "--keep-free", "0"]);
+        command.args(["--server", "http://127.0.0.1:7070", "--keep-free", "0", "--upload-open-after", "3"]);
         command.arg("--token-file").arg(format!("/tmp/{device}.token")).arg(&self.files);
         let mut child = command.spawn().unwrap();
         if wait(10, || is_mounted(&self.files) || child_ended(&child)) && is_mounted(&self.files) {
@@ -469,6 +471,31 @@ impl World {
                 self.fail("the client does not recover");
             }
             self.accept();
+        }
+    }
+
+    /// The disk loses a part of a file that stays open. What is uploaded
+    /// meanwhile must not contain the gap.
+    pub(crate) fn copy_after_failure(&mut self, rng: &mut Rng) {
+        for round in 0..5 {
+            let path = self.files.join(format!("log {round}"));
+            let (first, second) = (contents(rng, 5000), contents(rng, 50_000));
+            let mut file = File::create(&path).unwrap();
+            file.write_all(&first).unwrap();
+            file.sync_all().unwrap();
+            self.laptop.disk.refuse(Refuse::Contents);
+            file.write_all(&second).unwrap();
+            self.laptop.write_back();
+            self.laptop.disk.refuse(Refuse::Nothing);
+            sleep(Duration::from_secs(6));
+            self.laptop.disk.cut_everything();
+            self.laptop.power_on();
+            self.start_client("laptop");
+            drop(file);
+            let found = fs::read(&path).unwrap();
+            if found != first[..] && found != [&first[..], &second[..]].concat() {
+                self.fail(&format!("{} has {} wrong bytes", path.display(), found.len()));
+            }
         }
     }
 

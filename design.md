@@ -155,7 +155,16 @@ Programs can go on between all steps. What they save meanwhile belongs to the ne
 
 **Many programs save through a temporary file** and then rename it over the original. The client recognizes this as a new version of the original, so its history and conflict checks keep working.
 
-**Files that stay open for a long time**, such as logs, are normally uploaded on close. If the local file system supports instant copies (reflinks, e.g. Btrfs or XFS), an intermediate version can be uploaded every 10 minutes. The status shows them as "open, not uploaded".
+**Files that stay open for a long time**, such as logs and databases, would only be uploaded when they are closed. If the local file system supports instant copies (reflinks, e.g. Btrfs or XFS), a version is uploaded 10 minutes after the first change (`--upload-open-after`), and again 10 minutes after the next one:
+
+- **It is from one moment:** nobody can write while the copy is made. The file is synced before, so this takes only an instant. A program that recovers from a power cut can also recover from such a version.
+- **Larger files wait longer:** another 10 minutes for every 100 MB. The server keeps every version, and 5 GB every 10 minutes would be 700 GB per day.
+- **What is on its way arrives.** The change is sent first, and the server then asks for the content. If the program saves again meanwhile, that waits for the next time. Otherwise a database that syncs every second would start over forever.
+- **If someone else changes the file**, nothing more is uploaded until it is closed. That makes one conflict copy instead of one every 10 minutes.
+- **After a crash**, the last such version is in place, and the working copy with everything after it is in `recovered/`.
+- **Without instant copies**, the file waits until it is closed.
+
+The status always lists open files as "open, not uploaded", and says up to when the server has everything.
 
 **Very many changes go in portions.** The client keeps a queue of everything pending: first what was sent before, then moves, deletions and new folders, then content from small to large, and deleted folders last. One round looks at the first 10,000 changes.
 
@@ -169,7 +178,7 @@ Programs can go on between all steps. What they save meanwhile belongs to the ne
 The upload must not contain a mix of two versions:
 
 - **With reflinks:** the upload uses an instant copy, and editing continues separately.
-- **Without them:** the first new change cancels the upload, which restarts after the file is closed.
+- **Without them:** a file is only uploaded after it is closed, and every program that writes gets a new working copy.
 
 In both cases the server checks the complete content before accepting it. A mix would fail that check.
 

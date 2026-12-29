@@ -1,0 +1,15 @@
+Test: folder stay_open
+
+Someone else changes an open file. Every upload becomes another conflict copy.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -909,7 +909,7 @@
+         let id = self.resolve(id);
+         let Some(record) = self.state.records.get(&id) else { return };
+         let current = || self.synced(id).is_some_and(|n| n.content_version == record.base_content);
+-        if (record.created && record.inflight.is_none()) || (record.edited && current()) {
++        if (record.created && record.inflight.is_none()) || record.edited {
+             self.early.insert(id);
+         }
+     }

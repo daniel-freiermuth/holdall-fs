@@ -4,13 +4,16 @@
 //! moves that copy to the pending content; another write starts a new copy.
 
 use crate::cache::{Cache, LEFT_BY_PROGRAMS, Policy};
-use crate::disk::{Disk, Saved, Store, touch};
+use crate::disk::{Disk, INSTANT_COPY, Saved, Store, touch};
 use crate::download::Download;
 use crate::remote::Remote;
 use fuser::{Errno, INodeNo, Notifier};
 use holdall_core::client::{Client, Error, Handle, Limits, Unknown, View};
+use holdall_core::disk::{ClientLists, Database};
 use holdall_core::protocol::{Attributes, Content, Id, Kind, NodeId, ROOT, Request, Seq};
-use holdall_storage::hash_file;
+use holdall_storage::{create_new, hash_file};
+use rustix::fs::ioctl_ficlone;
+use rustix::io::Errno as RustixErrno;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Seek};
@@ -30,6 +33,9 @@ const FREE_INODES: u64 = 1 << 63;
 pub(crate) const LONGEST_TURN: Duration = Duration::from_millis(20);
 /// Without it, the lock would usually go to the same thread again.
 pub(crate) const BREAK: Duration = Duration::from_micros(200);
+/// Open files that are larger than this are uploaded less often. The server
+/// keeps every version, and the connection is needed for other things, too.
+const OFTEN: u64 = 100 * 1024 * 1024;
 
 pub struct OpenFile {
     pub node: NodeId,
@@ -53,6 +59,13 @@ pub struct OpenFile {
     dirty: bool,
     /// Counts writes, to notice one during a save.
     writes: u64,
+    /// Since when there is something new that won't be uploaded before the file
+    /// is closed.
+    waiting: Option<Instant>,
+    /// What is uploaded while the file stays open, and from when it is.
+    early: Option<(Content, SystemTime)>,
+    /// The server has what was in the file at this time.
+    uploaded: Option<SystemTime>,
     /// Set by a program after its last write.
     pub modified: Option<i64>,
     pub written: i64,
@@ -124,6 +137,8 @@ pub struct Shared {
     pub folder: PathBuf,
     pub store: Arc<Store>,
     pub cache: Arc<Cache>,
+    /// How long files may stay open before they are uploaded anyway.
+    pause: Duration,
     pub ended: AtomicBool,
 }
 
@@ -188,9 +203,40 @@ impl State {
     }
 
     /// Written, but not saved: programs have them open, or saving has failed.
-    pub fn unsaved(&self) -> Vec<NodeId> {
+    /// With the time up to which the server has everything, if any.
+    pub fn unsaved(&self) -> Vec<(NodeId, Option<SystemTime>)> {
         let files = self.files.values().filter(|f| (f.writers > 0 || f.dirty) && !f.detached);
-        files.map(|f| self.client.resolve(f.node)).collect()
+        files.map(|f| (self.client.resolve(f.node), f.uploaded)).collect()
+    }
+
+    /// Files that have been open for a while with something new in them. Also
+    /// notices what became of those uploaded before.
+    fn upload_early(&mut self, pause: Duration) -> Result<Vec<u64>, Errno> {
+        self.repair()?;
+        let mut due = Vec::new();
+        for (inode, f) in &mut self.files {
+            let node = self.client.resolve(f.node);
+            if let Some((content, from)) = f.early {
+                if let Some(sending) = self.client.sending(node) {
+                    // Perhaps something newer was saved just before.
+                    f.early = Some((sending, from));
+                    continue;
+                }
+                f.early = None;
+                if self.client.disk.lists().synced(node).is_some_and(|n| n.content == Some(content)) {
+                    f.uploaded = Some(from);
+                } else {
+                    // For example, the server was restored meanwhile.
+                    f.waiting.get_or_insert_with(Instant::now);
+                }
+            }
+            let size = f.file.metadata().map_err(errno)?.len();
+            let pause = pause.saturating_mul(u32::try_from(size / OFTEN + 1).unwrap_or(u32::MAX));
+            if f.waiting.is_some_and(|since| since.elapsed() >= pause) {
+                due.push(*inode);
+            }
+        }
+        Ok(due)
     }
 
     // ---- Inodes ----
@@ -339,6 +385,9 @@ impl State {
                 content: Some(content),
                 dirty: empty,
                 writes: 0,
+                waiting: empty.then(Instant::now),
+                early: None,
+                uploaded: None,
                 modified: None,
                 written: now(),
                 users: 0,
@@ -429,6 +478,7 @@ impl State {
         f.writes += 1;
         f.written = now();
         f.modified = None;
+        f.waiting.get_or_insert_with(Instant::now);
         f.file.write_all_at(data, offset).map_err(errno)
     }
 
@@ -439,6 +489,7 @@ impl State {
         f.writes += 1;
         f.written = now();
         f.modified = None;
+        f.waiting.get_or_insert_with(Instant::now);
         f.file.set_len(size).map_err(errno)
     }
 
@@ -484,6 +535,48 @@ impl State {
         f.proven = false;
         f.failed = None;
         f.dirty = false;
+        Ok(())
+    }
+
+    /// An open file, if this is still its working copy with unsaved changes.
+    fn working_copy(&self, inode: u64, file: &Arc<File>) -> Option<&OpenFile> {
+        self.files.get(&inode).filter(|f| Arc::ptr_eq(&f.file, file) && f.dirty && !f.damaged && !f.detached)
+    }
+
+    /// Makes a copy of an open file its new content. `from` is when it was made,
+    /// and `writes` belongs to that time.
+    fn store_copy(
+        &mut self,
+        inode: u64,
+        file: &Arc<File>,
+        copy: (PathBuf, Content, Attributes),
+        writes: u64,
+        from: (Instant, SystemTime),
+    ) -> Result<(), Errno> {
+        self.repair()?;
+        let (path, content, attributes) = copy;
+        let Some(f) = self.working_copy(inode, file) else {
+            // Saved or deleted meanwhile.
+            return fs::remove_file(path).map_err(errno);
+        };
+        let closed = self.client.close(f.handle.clone(), Saved::Copy(path, content), attributes);
+        let node = closed.map_err(|e| self.failed(e))?;
+        let handle = self.client.open(node).map_err(|e| self.failed(e))?;
+        self.client.send_early(node);
+        self.assign(node, inode);
+        let f = self.files.get_mut(&inode).expect("checked");
+        f.node = node;
+        f.handle = handle;
+        f.content = Some(content);
+        f.early = Some((content, from.1));
+        f.waiting = Some(from.0);
+        if f.writes == writes {
+            // The working copy is the same and was synced, so it needs no name.
+            f.waiting = None;
+            f.dirty = false;
+            f.proven = true;
+            let _ = f.copy.take().map(fs::remove_file);
+        }
         Ok(())
     }
 
@@ -552,7 +645,7 @@ impl State {
 }
 
 impl Shared {
-    pub fn open(folder: &Path, remote: Remote, policy: Policy) -> io::Result<Self> {
+    pub fn open(folder: &Path, remote: Remote, policy: Policy, pause: Duration) -> io::Result<Self> {
         let cache = Arc::new(Cache::new(policy));
         let started = Client::start(Disk::open(folder, cache.clone())?, remote.device(), Limits::default());
         let (mut client, unused) = started.map_err(|_| io::Error::other("the local database can't be read"))?;
@@ -586,6 +679,7 @@ impl Shared {
             folder: folder.to_owned(),
             store,
             cache,
+            pause,
             ended: AtomicBool::new(false),
         })
     }
@@ -788,6 +882,81 @@ impl Shared {
         }
     }
 
+    /// Syncs an open file. A failure is reported only once, so it is noted.
+    fn sync_open(&self, inode: u64, file: &Arc<File>) -> Result<(), Errno> {
+        file.sync_all().map_err(|e| {
+            // Untested: only a disk that fails gets here. `just power` has one.
+            eprintln!("an open file can't be written: {e}");
+            if let Some(f) = self.lock().files.get_mut(&inode).filter(|f| Arc::ptr_eq(&f.file, file)) {
+                f.damaged = true;
+            }
+            errno(e)
+        })
+    }
+
+    /// Uploads files that stay open for a long time.
+    pub fn upload_open_files(&self) {
+        let due = self.lock().upload_early(self.pause);
+        for inode in due.unwrap_or_default() {
+            if let Err(e) = self.upload_open(inode) {
+                eprintln!("an open file can't be uploaded yet: {}", io::Error::from_raw_os_error(e.into()));
+                let _ = fs::remove_file(self.folder.join(INSTANT_COPY));
+            }
+            // Whatever is still waiting tries again after the same time.
+            let mut state = self.lock();
+            if let Some(f) = state.files.get_mut(&inode)
+                && f.early.is_none()
+            {
+                f.waiting = f.waiting.map(|_| Instant::now());
+            }
+            drop(state);
+            self.changed.notify_all();
+        }
+    }
+
+    /// Makes what is in the file at this moment its new content, and sends it.
+    /// Programs go on writing to the working copy. Does nothing if the file
+    /// system can't make instant copies.
+    fn upload_open(&self, inode: u64) -> Result<(), Errno> {
+        let file = {
+            let mut state = self.lock();
+            state.repair()?;
+            let state = &mut *state;
+            let Some(f) = state.files.get_mut(&inode).filter(|f| f.failed.is_none()) else { return Ok(()) };
+            if !f.dirty {
+                // The program has made it durable, so it is saved already.
+                state.client.send_early(f.node);
+                f.early = f.content.map(|c| (c, SystemTime::now()));
+                f.waiting = None;
+                return Ok(());
+            }
+            f.file.clone()
+        };
+        // Nobody has to wait while most of it is written.
+        self.sync_open(inode, &file)?;
+        let path = self.folder.join(INSTANT_COPY);
+        let copy = create_new(&path).map_err(errno)?;
+        let (writes, from, attributes) = {
+            let state = self.lock();
+            let Some(f) = state.working_copy(inode, &file) else {
+                // Untested: saved or deleted in the instant since the sync.
+                return fs::remove_file(path).map_err(errno);
+            };
+            if let Err(e) = ioctl_ficlone(&copy, &*file) {
+                fs::remove_file(path).map_err(errno)?;
+                let unsupported = [RustixErrno::OPNOTSUPP, RustixErrno::NOTTY, RustixErrno::INVAL];
+                return if unsupported.contains(&e) { Ok(()) } else { Err(errno(e.into())) };
+            }
+            let executable = state.client.get(state.client.resolve(f.node)).is_some_and(|v| v.attributes.executable);
+            let attributes = Attributes { modified: f.modified.unwrap_or(f.written), executable };
+            (f.writes, (Instant::now(), SystemTime::now()), attributes)
+        };
+        // What couldn't be written may be missing in the copy as well.
+        self.sync_open(inode, &file)?;
+        let content = hash_file(&copy).map_err(errno)?;
+        self.lock().store_copy(inode, &file, (path, content, attributes), writes, from)
+    }
+
     /// Makes what was written so far the new content of the file.
     pub fn save(&self, inode: u64) -> Result<(), Errno> {
         for attempt in 0.. {
@@ -806,15 +975,8 @@ impl Shared {
                 return state.store(inode, content);
             }
             drop(state);
-            if since.elapsed() > MAY_BE_WRITTEN
-                && let Err(e) = file.sync_all()
-            {
-                eprintln!("an open file can't be written: {e}");
-                let mut state = self.lock();
-                if let Some(f) = state.files.get_mut(&inode).filter(|f| Arc::ptr_eq(&f.file, &file)) {
-                    f.damaged = true;
-                }
-                return Err(errno(e));
+            if since.elapsed() > MAY_BE_WRITTEN {
+                self.sync_open(inode, &file)?;
             }
             let content = hash_file(&file).map_err(errno)?;
             let mut state = self.lock();

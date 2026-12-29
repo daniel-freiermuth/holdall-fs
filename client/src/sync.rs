@@ -242,6 +242,13 @@ impl Shared {
                 }
             }
         });
+        let shared = self.clone();
+        thread::spawn(move || {
+            while !shared.ended.load(Ordering::Relaxed) {
+                thread::sleep(PAUSE);
+                shared.upload_open_files();
+            }
+        });
         // Like a normal file system, everything reaches the disk soon.
         let shared = self.clone();
         thread::spawn(move || {

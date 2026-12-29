@@ -7,7 +7,7 @@ use holdall_core::protocol::{Attributes, Content, Kind, Node, NodeId, PROTOCOL, 
 use holdall_core::server::ServerWrite;
 use holdall_simulator::Rng;
 use holdall_storage::Db;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -61,6 +61,8 @@ struct World {
     /// The only one that clients trust, instead of those of the system.
     certificate: Option<PathBuf>,
     cache_size: &'static str,
+    /// In seconds.
+    upload_open_after: &'static str,
     /// Where new clients run, if not in the network of the server.
     network: Option<Elsewhere>,
     clients: BTreeMap<String, Child>,
@@ -68,7 +70,22 @@ struct World {
 
 impl World {
     fn new(test: &str) -> Self {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
+        Self::inside(Path::new(env!("CARGO_TARGET_TMPDIR")), test)
+    }
+
+    /// Where files can be copied instantly.
+    fn with_instant_copies(test: &str) -> Self {
+        let folder = std::env::var_os("INSTANT_COPIES").map_or(env!("CARGO_TARGET_TMPDIR").into(), PathBuf::from);
+        let world = Self::inside(&folder, test);
+        let (from, to) = (world.root.join("from"), world.root.join("to"));
+        fs::write(&from, "x").unwrap();
+        let copied = rustix::fs::ioctl_ficlone(File::create(&to).unwrap(), File::open(&from).unwrap());
+        copied.expect("set INSTANT_COPIES to a folder on Btrfs or XFS");
+        world
+    }
+
+    fn inside(folder: &Path, test: &str) -> Self {
+        let root = folder.join(test);
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let mut world = Self {
@@ -78,6 +95,7 @@ impl World {
             url: "http://127.0.0.1:7070".into(),
             certificate: None,
             cache_size: "100G",
+            upload_open_after: "600",
             network: None,
             clients: BTreeMap::new(),
         };
@@ -117,6 +135,7 @@ impl World {
         }
         command.arg("--data").arg(self.data(client)).arg("mount");
         command.arg("--server").arg(&self.url).arg("--token-file").arg(token);
+        command.args(["--upload-open-after", self.upload_open_after]);
         command.args(["--cache-size", self.cache_size, "--keep-free", "0"]).arg(self.mountpoint(client));
         command
     }
@@ -768,6 +787,185 @@ fn a_kill_during_a_write_keeps_the_old_file_and_the_new_part() {
     drop(file);
     let one = world.start("one");
     assert_eq!(fs::read(one.join("report.txt")).unwrap(), b"new, complete");
+}
+
+#[test]
+fn files_that_stay_open_are_uploaded() {
+    if !isolated("files_that_stay_open_are_uploaded") {
+        return;
+    }
+    let mut world = World::with_instant_copies("stays-open");
+    world.upload_open_after = "1";
+    let (one, two) = (world.start("one"), world.start("two"));
+    let mut log = File::create(one.join("log")).unwrap();
+    let arrived = |text: &str| fs::read_to_string(two.join("log")).is_ok_and(|t| t == text);
+    log.write_all(b"first").unwrap();
+    wait_or("the open file", || arrived("first"), || world.status("one"));
+    let uploaded = "1 open, not uploaded\n  log: except for the last 1 min, the server has it\n";
+    wait_or("the status", || world.status("one").contains(uploaded), || world.status("one"));
+    log.write_all(b" second").unwrap();
+    wait_or("what was written later", || arrived("first second"), || world.status("one"));
+
+    // Someone else changes it. Only closing makes a conflict copy, not every
+    // upload.
+    fs::write(two.join("log"), "theirs").unwrap();
+    world.wait_until_safe("two");
+    sleep(Duration::from_secs(1));
+    let files = || fs::read_dir(&two).unwrap().count();
+    log.write_all(b" third").unwrap();
+    sleep(Duration::from_secs(4));
+    assert_eq!(files(), 1, "{}", world.status("one"));
+    log.write_all(b" fourth").unwrap();
+    log.sync_all().unwrap();
+    sleep(Duration::from_secs(4));
+    assert_eq!(files(), 1, "{}", world.status("one"));
+    drop(log);
+    wait_or("the conflict copy", || files() == 2, || world.status("one"));
+    assert_eq!(fs::read_to_string(two.join("log")).unwrap(), "theirs");
+    let copy = fs::read_dir(&two).unwrap().map(|e| e.unwrap().path()).find(|p| *p != two.join("log")).unwrap();
+    assert_eq!(fs::read_to_string(copy).unwrap(), "first second third fourth");
+
+    // A crash keeps the last version in place, and what came later aside.
+    let mut log = File::create(one.join("new log")).unwrap();
+    log.write_all(b"uploaded").unwrap();
+    wait("the new file", || fs::read_to_string(two.join("new log")).is_ok_and(|t| t == "uploaded"));
+    wait_or("the status", || world.status("one").contains("new log: except"), || world.status("one"));
+    log.write_all(b", not uploaded").unwrap();
+    world.kill("one");
+    drop(log);
+    let one = world.start("one");
+    assert_eq!(fs::read_to_string(one.join("new log")).unwrap(), "uploaded");
+    let recovered = fs::read_dir(world.data("one").join("recovered")).unwrap().next().unwrap().unwrap();
+    assert_eq!(fs::read_to_string(recovered.path()).unwrap(), "uploaded, not uploaded");
+    assert!(!world.data("one").join("instant copy").exists());
+}
+
+/// Like a database: it writes in several places, and syncs all the time.
+#[test]
+fn every_version_of_an_open_file_is_from_one_moment() {
+    const END: u64 = 8 << 20;
+    if !isolated("every_version_of_an_open_file_is_from_one_moment") {
+        return;
+    }
+    let mut world = World::with_instant_copies("moment");
+    world.upload_open_after = "1";
+    let (one, two) = (world.start("one"), world.start("two"));
+    for syncs in [false, true] {
+        let name = if syncs { "synced" } else { "not synced" };
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let file = File::create(one.join(name)).unwrap();
+                for n in 1_u64.. {
+                    // First the beginning, then the end.
+                    file.write_all_at(&n.to_le_bytes(), 0).unwrap();
+                    file.write_all_at(&n.to_le_bytes(), END).unwrap();
+                    if syncs {
+                        file.sync_all().unwrap();
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                }
+            });
+            let mut versions = BTreeSet::new();
+            let start = Instant::now();
+            while versions.len() < 2 && start.elapsed() < Duration::from_secs(60) {
+                sleep(Duration::from_millis(50));
+                let Ok(bytes) = fs::read(two.join(name)) else { continue };
+                if bytes.len() as u64 != END + 8 {
+                    continue; // From before the first write.
+                }
+                let number = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+                let (first, last) = (number(0), number(END as usize));
+                assert!(first == last || first == last + 1, "a mix of {first} and {last}");
+                versions.insert(first);
+            }
+            stop.store(true, Ordering::Relaxed);
+            assert_eq!(versions.len(), 2, "{name}: {versions:?} {}", world.status("one"));
+        });
+    }
+}
+
+#[test]
+fn what_is_written_during_a_copy_is_uploaded_later() {
+    if !isolated("what_is_written_during_a_copy_is_uploaded_later") {
+        return;
+    }
+    let mut world = World::with_instant_copies("during");
+    world.upload_open_after = "1";
+    let (one, two) = (world.start("one"), world.start("two"));
+    let copy = world.data("one").join("instant copy");
+    let copied = |name: &str| {
+        let file = File::create(one.join(name)).unwrap();
+        // Large enough that reading the copy takes a while.
+        file.set_len(90 << 20).unwrap();
+        file.write_all_at(b"early", 0).unwrap();
+        let start = Instant::now();
+        while fs::metadata(&copy).map_or(0, |m| m.len()) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(30), "no copy was made");
+        }
+        file
+    };
+    // What is deleted meanwhile stays deleted, also if the server knows it.
+    fs::write(one.join("deleted"), "old").unwrap();
+    wait("the old version", || two.join("deleted").exists());
+    let deleted = copied("deleted");
+    fs::remove_file(one.join("deleted")).unwrap();
+    wait("the end of the copy", || !copy.exists());
+    sleep(Duration::from_secs(1));
+    assert!(!one.join("deleted").exists() && !two.join("deleted").exists());
+    drop(deleted);
+
+    let file = copied("file");
+    file.write_all_at(b"later", 0).unwrap();
+    let begins_with = |text: &[u8]| {
+        let mut bytes = [0; 5];
+        File::open(two.join("file")).is_ok_and(|f| f.read_exact_at(&mut bytes, 0).is_ok()) && bytes == text
+    };
+    wait_or("the copy", || begins_with(b"early"), || world.status("one"));
+    wait_or("what came later", || begins_with(b"later"), || world.status("one"));
+
+    // Without the server, one version waits, and nothing counts as uploaded.
+    world.kill_server();
+    let mut log = File::create(one.join("log")).unwrap();
+    log.write_all(b"offline").unwrap();
+    sleep(Duration::from_secs(4));
+    let status = world.status("one");
+    assert!(status.contains("  log\n") && !status.contains("log: except"), "{status}");
+    world.start_server();
+    wait_or("the log", || world.status("one").contains("  log: except"), || world.status("one"));
+    assert_eq!(fs::read(two.join("log")).unwrap(), b"offline");
+
+    // If a copy can't be made, it is tried again.
+    fs::create_dir(&copy).unwrap();
+    log.write_all(b", again").unwrap();
+    sleep(Duration::from_secs(3));
+    assert_eq!(fs::read(two.join("log")).unwrap(), b"offline");
+    fs::remove_dir(&copy).unwrap();
+    wait("the next attempt", || fs::read(two.join("log")).is_ok_and(|b| b == b"offline, again"));
+}
+
+#[test]
+fn without_instant_copies_open_files_wait() {
+    if !isolated("without_instant_copies_open_files_wait") {
+        return;
+    }
+    let mut world = World::new("no-copies");
+    world.upload_open_after = "1";
+    fs::create_dir_all(world.data("one")).unwrap();
+    let mount = Command::new("mount").args(["-t", "tmpfs", "small"]).arg(world.data("one")).status().unwrap();
+    assert!(mount.success());
+    let (one, two) = (world.start("one"), world.start("two"));
+    let mut log = File::create(one.join("log")).unwrap();
+    log.write_all(b"text").unwrap();
+    sleep(Duration::from_secs(4));
+    assert!(!two.join("log").exists());
+    let status = world.status("one");
+    assert!(status.contains("1 open, not uploaded\n  log\n"), "{status}");
+    assert!(!world.data("one").join("instant copy").exists());
+    drop(log);
+    wait("the closed file", || fs::read_to_string(two.join("log")).is_ok_and(|t| t == "text"));
 }
 
 /// After a power cut, Btrfs sometimes gives the name of one file to another.

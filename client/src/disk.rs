@@ -14,6 +14,8 @@ use std::time::{Duration, SystemTime};
 
 /// The list of files that a restored server lacks and that aren't here either.
 const MISSING: &str = "missing files.txt";
+/// An open file as it was at one moment, until its content is known.
+pub(crate) const INSTANT_COPY: &str = "instant copy";
 
 /// New content for a file.
 pub enum Saved {
@@ -176,6 +178,8 @@ impl Disk {
             changes: 0,
         };
         disk.recover()?;
+        // Usually there is none. If one can't be removed, making the next says so.
+        let _ = fs::remove_file(folder.join(INSTANT_COPY));
         for content in disk.pending.list()? {
             if !disk.pending.separate(content)? {
                 disk.set_aside(&disk.pending.path(content))?;

@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 75.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 77.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -30,11 +30,6 @@ Nothing in progress.
 
 ## Next
 
-### 16. Upload files that stay open for a long time
-
-- **Why:** they wait until they are closed. What a program has written to a log or a database for days is only on this device.
-- **Done when:** a file that stays open is uploaded every 10 minutes from an instant copy, as described in `design.md`, section 3.3. Each version is what was in the file at one moment, not a mix. Without instant copies, the status says that it isn't uploaded, as today.
-
 ### 20. Bad connections with real processes
 
 - **Why:** delay, lost packets and 1 MB/s are normal on the road, but so far mostly simulated. Mistakes in how connections are used only show with the real programs.
@@ -42,8 +37,13 @@ Nothing in progress.
 
 ### 63. Several programs that write the same open file one after the other
 
-- **Why:** in `(first; second) > file`, the half-written state becomes a version on this device when the first program ends. It isn't uploaded before the file is closed, but a crash at that moment would leave it in place of the old version.
+- **Why:** in `(first; second) > file`, the half-written state becomes a version on this device when the first program ends. It isn't uploaded before the file is closed or open for 10 minutes, but a crash at that moment would leave it in place of the old version.
 - **Done when:** a crash at any moment leaves the old version or the finished one in place, and the half-written one is set aside as after other crashes. A test with real programs shows it, and a program that closes its file still knows that it is saved.
+
+### 75. Fast `fsync` for large open files
+
+- **Why:** each one reads the whole file to get its checksum, and the next write reads it again. With 40 MB, a test (debug build) reached 2 to 3 per second. A database of 1 GB would hardly be usable.
+- **Done when:** the time of an `fsync` depends on what was written since the last one, not on the size of the file. What it promises stays the same, also after a power cut. Measure first.
 
 ## Later
 
@@ -53,6 +53,7 @@ Nothing in progress.
 - **14. Priorities:** opened files before bulk transfers. Also for parts read ahead: at 1 MB/s, opening another file right after playing a movie took 2 s.
 - **19. Instant moving and copying inside the folder.** Moving already is, except between shared folders later. Copies could reuse the content instead of reading and storing it again.
 - **60. Full speed on a gigabit connection:** at least 80 MB/s for large files in both directions, as in the requirements. So far only measured on one machine, without a real network. Many small files are number 18.
+- **76. Deleted files are still uploaded** if their upload has begun while they were open. Nothing is wrong afterwards, but for a large file it wastes time and space.
 - **21. Config file and proper command line**, e.g. with `clap`.
 - **22. Symbolic links, hard links, extended attributes, permissions.** Decide what to support; at least symbolic links are common. Until then, `chmod 600` seems to succeed but has no effect.
 - **67. Date of the top folder.** It is always 1970.

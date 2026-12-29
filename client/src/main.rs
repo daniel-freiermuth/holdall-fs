@@ -35,6 +35,11 @@ enum Command {
         /// Remove downloaded content if less than this is free on the disk.
         #[arg(long, value_parser = parse_size, default_value = "5G")]
         keep_free: u64,
+        /// After how many seconds to upload changes to files that stay open,
+        /// such as logs. Longer for those above 100 MB. Needs a disk with
+        /// instant copies, such as Btrfs or XFS.
+        #[arg(long, default_value_t = 600)]
+        upload_open_after: u64,
         mountpoint: PathBuf,
     },
     /// Tell whether everything is safely on the server. Only then, the exit
@@ -42,8 +47,8 @@ enum Command {
     Status,
 }
 
-fn show(data: &Path, remote: Remote, policy: Policy, mountpoint: &Path) -> io::Result<()> {
-    let shared = Arc::new(Shared::open(data, remote, policy)?);
+fn show(data: &Path, remote: Remote, policy: Policy, pause: Duration, mountpoint: &Path) -> io::Result<()> {
+    let shared = Arc::new(Shared::open(data, remote, policy, pause)?);
     shared.check_first_start()?;
     shared.run_in_background();
     let ending = shared.clone();
@@ -69,10 +74,11 @@ fn show(data: &Path, remote: Remote, policy: Policy, mountpoint: &Path) -> io::R
 fn main() -> io::Result<ExitCode> {
     let args = Args::parse();
     match args.command {
-        Command::Mount { server, token_file, cache_size, keep_free, mountpoint } => {
+        Command::Mount { server, token_file, cache_size, keep_free, upload_open_after, mountpoint } => {
             let token = fs::read_to_string(token_file)?;
             let remote = Remote::new(&server, token.trim())?;
-            show(&args.data, remote, Policy { max_size: cache_size, keep_free }, &mountpoint)?;
+            let policy = Policy { max_size: cache_size, keep_free };
+            show(&args.data, remote, policy, Duration::from_secs(upload_open_after), &mountpoint)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Status => {

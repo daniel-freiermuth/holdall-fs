@@ -15,7 +15,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 const LISTED: usize = 50;
 const SOCKET: &str = "status.socket";
@@ -74,6 +74,17 @@ fn describe(client: &Client<Disk>, record: &Record) -> String {
     }
 }
 
+fn describe_open(client: &Client<Disk>, id: NodeId, uploaded: Option<SystemTime>) -> String {
+    let path = path(client, id);
+    match uploaded {
+        None => path,
+        Some(at) => {
+            let minutes = at.elapsed().unwrap_or_default().as_secs() / 60 + 1;
+            format!("{path}: except for the last {minutes} min, the server has it")
+        }
+    }
+}
+
 fn status(state: &mut State) -> Status {
     if state.repair().is_err() {
         // What is in memory may differ from what is on the disk.
@@ -123,7 +134,7 @@ fn status(state: &mut State) -> Status {
     };
     let file = |p: &PathBuf| one_line(&p.display().to_string());
     section("pending", pending, &mut waiting.by_ref().map(|r| describe(client, r)));
-    section("open, not uploaded", writing.len(), &mut writing.iter().map(|id| path(client, *id)));
+    section("open, not uploaded", writing.len(), &mut writing.iter().map(|(id, at)| describe_open(client, *id, *at)));
     section("need attention", refused, &mut attention.by_ref().map(|r| describe(client, r)));
     section("recovered after a crash", recovered.len(), &mut recovered.iter().map(file));
     let title = format!(

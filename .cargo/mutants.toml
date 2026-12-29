@@ -15,6 +15,9 @@ exclude_re = [
     'replace Disk::finish_sync -> Result<\(\)> with Ok',
     'replace Shared::(flush|end) -> .* with Ok',
     'delete ! in Shared::save_all',
+    # The same for a disk that fails: the planted bug `failed-writes-are-copied`.
+    'replace Shared::sync_open -> .* with Ok',
+    'replace > with .* in Shared::save$',
     # How long something waits or works before others get their turn. Everything
     # still happens, a bit earlier or later.
     'replace > with .* in Shared::try_send',

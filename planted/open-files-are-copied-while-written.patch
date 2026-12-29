@@ -1,0 +1,14 @@
+Test: folder moment
+
+An open file is uploaded as a mix of several moments.
+
+--- a/client/src/files.rs
++++ b/client/src/files.rs
+@@ -964,6 +964,7 @@
+         };
+         // What couldn't be written may be missing in the copy as well.
+         self.sync_open(inode, &file)?;
++        io::copy(&mut &*file, &mut &copy).map_err(errno)?;
+         let content = hash_file(&copy).map_err(errno)?;
+         self.lock().store_copy(inode, &file, (path, content, attributes), writes, from)
+     }
