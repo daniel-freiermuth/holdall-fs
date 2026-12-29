@@ -48,7 +48,6 @@ impl Store {
             let _ = fs::remove_file(path);
             return None;
         }
-        touch(&file);
         Some(file)
     }
 
@@ -123,8 +122,9 @@ impl Store {
     }
 }
 
-/// Remembers that a file was used, for `Item::used`.
-fn touch(file: &File) {
+/// Remembers that a file was used, for `Item::used`. Open ones stay anyway, so
+/// this is for closed ones.
+pub(crate) fn touch(file: &File) {
     let now = SystemTime::now();
     let recent = file
         .metadata()

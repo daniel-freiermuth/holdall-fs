@@ -2,13 +2,14 @@ Test: folder cache
 
 Using a cached file doesn't protect it.
 
---- a/client/src/disk.rs
-+++ b/client/src/disk.rs
-@@ -39,7 +39,6 @@
-             let _ = fs::remove_file(path);
-             return None;
+--- a/client/src/files.rs
++++ b/client/src/files.rs
+@@ -850,7 +850,7 @@
+                     state.client.disk.set_aside(&copy).map_err(errno)?;
+                 }
+             } else {
+-                touch(&f.file);
++                let _ = (&f.file, touch);
+             }
          }
--        touch(&file);
-         Some(file)
-     }
- 
+         self.changed.notify_all();

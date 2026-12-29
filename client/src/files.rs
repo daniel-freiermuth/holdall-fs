@@ -4,7 +4,7 @@
 //! moves that copy to the pending content; another write starts a new copy.
 
 use crate::cache::{Cache, LEFT_BY_PROGRAMS, Policy};
-use crate::disk::{Disk, Saved, Store};
+use crate::disk::{Disk, Saved, Store, touch};
 use crate::download::Download;
 use crate::remote::Remote;
 use fileserver_core::client::{Client, Error, Handle, Limits, Unknown, View};
@@ -844,6 +844,8 @@ impl Shared {
                     // It could not be saved, so at least keep it.
                     state.client.disk.set_aside(&copy).map_err(errno)?;
                 }
+            } else {
+                touch(&f.file);
             }
         }
         self.changed.notify_all();

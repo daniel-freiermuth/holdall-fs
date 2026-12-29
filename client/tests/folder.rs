@@ -382,13 +382,23 @@ fn edits_on_two_devices_keep_both_versions() {
     fs::write(one.join("report.txt"), "first").unwrap();
     wait("the file", || fs::read(two.join("report.txt")).is_ok_and(|b| b == b"first"));
 
-    // A program that has the old version open keeps it.
-    let mut open = File::open(two.join("report.txt")).unwrap();
-    fs::write(one.join("report.txt"), "second").unwrap();
-    wait("the new version", || fs::read(two.join("report.txt")).is_ok_and(|b| b == b"second"));
-    let mut old = String::new();
-    open.read_to_string(&mut old).unwrap();
-    assert_eq!(old, "first");
+    // Programs that have old versions open keep them, and new ones aren't mixed up.
+    let names = ["report.txt", "a", "b"];
+    names[1..].iter().for_each(|name| fs::write(one.join(name), "first").unwrap());
+    let is = |name: &str, text: &str| fs::read_to_string(two.join(name)).is_ok_and(|found| found == text);
+    wait("the files", || names.iter().all(|name| is(name, "first")));
+    let open = names.map(|name| File::open(two.join(name)).unwrap());
+    names.iter().for_each(|name| fs::write(one.join(name), format!("new {name}")).unwrap());
+    wait("the new versions", || names.iter().all(|name| is(name, &format!("new {name}"))));
+    let inodes = names.map(|name| fs::metadata(two.join(name)).unwrap().ino());
+    assert!(inodes[0] != inodes[1] && inodes[1] != inodes[2] && inodes[0] != inodes[2], "{inodes:?}");
+    for mut file in open {
+        let mut old = String::new();
+        file.read_to_string(&mut old).unwrap();
+        assert_eq!(old, "first");
+    }
+    names[1..].iter().for_each(|name| fs::remove_file(one.join(name)).unwrap());
+    wait("the deletions", || fs::read_dir(&two).unwrap().count() == 1);
 
     world.kill_server();
     fs::write(one.join("report.txt"), "from one").unwrap();
@@ -424,6 +434,48 @@ fn a_removed_device_keeps_its_changes() {
     assert_eq!(fs::read(one.join("mine")).unwrap(), b"important");
     fs::write(&devices, allowed).unwrap();
     world.wait_until_safe("one");
+}
+
+#[test]
+fn files_that_need_attention_do_not_count_as_pending() {
+    if !isolated("files_that_need_attention_do_not_count_as_pending") {
+        return;
+    }
+    let mut world = World::new("attention");
+    let one = world.start("one");
+    world.wait_until_safe("one");
+    world.kill_server();
+    fs::write(one.join("damaged"), "content").unwrap();
+    wait("the pending file", || world.status("one").contains("1 pending\n  damaged\n"));
+    let name = blake3_name(b"content");
+    fs::write(world.data("one").join("pending").join(&name[..2]).join(format!("{name}.7")), "CONTENT").unwrap();
+    world.start_server();
+    let expected = "Connected\n1 need attention\n  damaged: the pending content on this device is damaged\n";
+    wait_or("the message", || world.status("one") == expected, || world.status("one"));
+}
+
+/// Neither asks the server all the time nor keeps a processor busy.
+#[test]
+fn an_idle_client_rests() {
+    if !isolated("an_idle_client_rests") {
+        return;
+    }
+    let mut world = World::new("idle");
+    let one = world.start("one");
+    fs::write(one.join("file"), "content").unwrap();
+    world.wait_until_safe("one");
+    // User and system time, in hundredths of a second.
+    let used = || -> u64 {
+        let stat = fs::read_to_string(format!("/proc/{}/stat", world.clients["one"].id())).unwrap();
+        let fields = stat.rsplit_once(')').unwrap().1.split_whitespace();
+        fields.skip(11).take(2).map(|n| n.parse::<u64>().unwrap()).sum()
+    };
+    sleep(Duration::from_secs(1));
+    let before = used();
+    sleep(Duration::from_secs(3));
+    let busy = used() - before;
+    println!("busy for {busy}0 ms of 3 s");
+    assert!(busy < 30, "busy for {busy}0 ms of 3 s");
 }
 
 #[test]
@@ -1391,7 +1443,9 @@ fn cache_size(data: &Path) -> u64 {
         });
         files.sum()
     }
-    size(&data.join("cache")) + size(&data.join("partial"))
+    // In this order: finished downloads move from one to the other meanwhile,
+    // and would be missing in both otherwise.
+    size(&data.join("partial")) + size(&data.join("cache"))
 }
 
 #[test]
@@ -1416,14 +1470,19 @@ fn the_cache_keeps_its_limit_and_what_was_used_last() {
         let name = blake3_name(&contents[n]);
         world.data("two").join("cache").join(&name[..2]).join(format!("{name}.{MB}")).exists()
     };
+    // Opened first, but closed last, like a long film.
+    let mut film = File::open(two.join("1")).unwrap();
+    film.read_exact(&mut [0]).unwrap();
     (0..9).for_each(read);
     sleep(Duration::from_millis(1100));
     read(0);
+    drop(film);
     sleep(Duration::from_secs(6));
     (9..12).for_each(read);
-    wait("old files to go", || cache_size(&world.data("two")) <= 10 * MB as u64);
-    assert!(cached(0) && cached(11), "used last");
-    assert!(!cached(1), "unused for longest");
+    // The last download may take a moment to finish.
+    wait("old files to go", || cached(11) && cache_size(&world.data("two")) <= 10 * MB as u64);
+    assert!(cached(0) && cached(1) && cached(11), "used last");
+    assert!(!cached(2), "unused for longest");
     (0..12).for_each(read);
 
     // What is there from before counts after a start with a lower limit.
@@ -1826,8 +1885,11 @@ fn a_folder_left_behind_by_a_crash_can_be_used_again() {
     assert!(Command::new("pkill").args(["-KILL", "fusermount3"]).status().unwrap().success());
     world.kill("one");
     assert!(is_mounted(&one) && fs::read(one.join("file")).is_err(), "it is left behind");
-    world.start("one");
-    assert_eq!(fs::read(one.join("file")).unwrap(), b"content");
+    // `start` would try again.
+    let mut client = world.command("one").spawn().unwrap();
+    wait("the folder", || fs::read(one.join("file")).is_ok_and(|b| b == b"content"));
+    assert!(client.try_wait().unwrap().is_none());
+    world.clients.insert("one".into(), client);
     world.wait_until_safe("one");
 }
 
