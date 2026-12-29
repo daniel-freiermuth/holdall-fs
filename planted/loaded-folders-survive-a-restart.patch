@@ -4,10 +4,10 @@ Folders count as loaded although their list was lost.
 
 --- a/core/src/client.rs
 +++ b/core/src/client.rs
-@@ -334,9 +334,6 @@
-         self.merged.clear();
+@@ -523,9 +523,6 @@
          self.absorbed.clear();
          self.held.clear();
+         self.early.clear();
 -        self.loaded.clear();
 -        self.loading.clear();
 -        self.names.clear();

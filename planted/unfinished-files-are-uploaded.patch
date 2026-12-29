@@ -4,11 +4,11 @@ A file is uploaded while a program is still writing to it.
 
 --- a/core/src/client.rs
 +++ b/core/src/client.rs
-@@ -1219,7 +1219,7 @@
+@@ -1282,7 +1282,7 @@
                  Some(change) => change.action.clone(),
                  None if r.unsynced => continue,
                  None => match Self::next_action(r) {
--                    Some(action) if action.content().is_none() || !self.held.contains(id) => action,
+-                    Some(action) if action.content().is_none() || early || !self.held.contains(id) => action,
 +                    Some(action) => action,
                      _ => continue,
                  },

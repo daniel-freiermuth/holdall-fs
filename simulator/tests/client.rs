@@ -214,6 +214,40 @@ fn sent(client: &mut Client<SimDisk<ClientTables>>) -> Option<Change> {
     })
 }
 
+/// A database is saved again and again while it is open. What is on its way
+/// must arrive, not start over with every new version.
+#[test]
+fn what_is_sent_early_is_not_replaced() {
+    let (mut client, _) = Client::start(SimDisk::default(), 1, Limits::default()).unwrap();
+    client.handle(feed(0, 0, Vec::new())).unwrap();
+    let file = client.create_file(ROOT, "file", b"early".to_vec(), Attributes::default()).unwrap();
+    client.set_held(BTreeSet::from([file]));
+    assert_eq!(sent(&mut client), None, "it is still open");
+    assert_eq!(client.sending(file), None);
+    client.send_early(file);
+    let early = Content::of(b"early");
+    assert_eq!(client.sending(file), Some(early));
+    let change = sent(&mut client).unwrap();
+    assert_eq!(change.action.content(), Some(early));
+
+    let handle = client.open(file).unwrap();
+    client.close(handle, b"later".to_vec(), Attributes::default()).unwrap();
+    assert_eq!(client.sending(file), Some(early));
+    client.handle(Response::Results(vec![(change.id, Outcome::NeedContent)])).unwrap();
+    let offered: Vec<_> = client.poll().unwrap().into_iter().filter(|r| matches!(r, Request::Offer { .. })).collect();
+    assert_eq!(offered, [Request::Offer { content: early }]);
+    client.handle(Response::Missing { content: early, offsets: Vec::new() }).unwrap();
+    assert_eq!(sent(&mut client), Some(change.clone()));
+    let node = Node { id: file, name: "file".into(), content: Some(early), ..node(1, ROOT, Kind::File, 1, false) };
+    client.handle(Response::Results(vec![(change.id, Outcome::Done(node))])).unwrap();
+
+    assert_eq!(sent(&mut client), None, "the later one waits until the file is closed");
+    client.set_held(BTreeSet::new());
+    client.poll().unwrap();
+    client.handle(Response::Missing { content: Content::of(b"later"), offsets: Vec::new() }).unwrap();
+    assert_eq!(sent(&mut client).unwrap().action.content(), Some(Content::of(b"later")));
+}
+
 /// Many files are renamed, each to the old name of another. However they depend
 /// on each other, a message has at most `at_once` changes, unless they only
 /// work together.

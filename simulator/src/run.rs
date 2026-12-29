@@ -300,7 +300,13 @@ impl World {
                 let held: BTreeSet<NodeId> =
                     (0..self.rng.below(3)).filter_map(|_| self.any_node(i)).map(|v| v.id).collect();
                 self.log(|| format!("laptop {}: {} files are open for writing now", i + 1, held.len()));
-                self.machines[i].client.set_held(held);
+                self.machines[i].client.set_held(held.clone());
+                // Those that stay open for long are sent anyway.
+                for id in held {
+                    if self.rng.percent(50) {
+                        self.machines[i].client.send_early(id);
+                    }
+                }
             }
             88..91 => {
                 self.log(|| format!("laptop {}: makes everything durable", i + 1));

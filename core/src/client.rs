@@ -465,6 +465,8 @@ pub struct Client<D> {
     absorbed: BTreeSet<NodeId>,
     /// Files being written. Their content is sent when they are closed.
     held: BTreeSet<NodeId>,
+    /// Those of them whose content is sent once anyway.
+    early: BTreeSet<NodeId>,
     /// Folders whose content was received before the complete list.
     loaded: BTreeSet<NodeId>,
     /// Folders of which only a part was received, and the last name in it.
@@ -497,6 +499,7 @@ impl<D: ClientDisk> Client<D> {
             merged: BTreeMap::new(),
             absorbed: BTreeSet::new(),
             held: BTreeSet::new(),
+            early: BTreeSet::new(),
             loaded: BTreeSet::new(),
             loading: BTreeMap::new(),
             names: BTreeMap::new(),
@@ -519,6 +522,7 @@ impl<D: ClientDisk> Client<D> {
         self.merged.clear();
         self.absorbed.clear();
         self.held.clear();
+        self.early.clear();
         self.loaded.clear();
         self.loading.clear();
         self.names.clear();
@@ -891,7 +895,30 @@ impl<D: ClientDisk> Client<D> {
 
     /// The content of these files isn't sent for now.
     pub fn set_held(&mut self, held: BTreeSet<NodeId>) {
+        let early = std::mem::take(&mut self.early);
+        self.early = early.into_iter().map(|id| self.resolve(id)).filter(|id| held.contains(id)).collect();
         self.held = held;
+    }
+
+    /// Sends the content this file has now or a newer one, although it is held.
+    /// Whatever is saved while it is uploaded waits again.
+    ///
+    /// Does nothing if someone else has changed the file: a program that keeps
+    /// it open would get another conflict copy every time, not only one.
+    pub fn send_early(&mut self, id: NodeId) {
+        let id = self.resolve(id);
+        let Some(record) = self.state.records.get(&id) else { return };
+        let current = || self.synced(id).is_some_and(|n| n.content_version == record.base_content);
+        if (record.created && record.inflight.is_none()) || (record.edited && current()) {
+            self.early.insert(id);
+        }
+    }
+
+    /// The content of this file that is on its way to the server, or about to
+    /// be because of `send_early`.
+    pub fn sending(&self, id: NodeId) -> Option<Content> {
+        let record = self.state.records.get(&id)?;
+        if self.early.contains(&id) { record.content } else { record.inflight.as_ref()?.action.content() }
     }
 
     pub fn open(&self, id: NodeId) -> Result<Handle, Error> {
@@ -1224,6 +1251,9 @@ impl<D: ClientDisk> Client<D> {
             }
             let change = Change { id: ChangeId { device: self.device, number }, node, action };
             number += 1;
+            if change.action.content().is_some() {
+                self.early.remove(&node);
+            }
             record.inflight = Some(Box::new(change.clone()));
             changes.push(change);
             writes.push(ClientWrite::Record(record));
@@ -1249,11 +1279,12 @@ impl<D: ClientDisk> Client<D> {
         let mut left = count;
         for (_, _, id) in &self.state.queue {
             let r = self.pending(*id);
+            let early = r.inflight.is_none() && self.early.contains(id);
             let action = match &r.inflight {
                 Some(change) => change.action.clone(),
                 None if r.unsynced => continue,
                 None => match Self::next_action(r) {
-                    Some(action) if action.content().is_none() || !self.held.contains(id) => action,
+                    Some(action) if action.content().is_none() || early || !self.held.contains(id) => action,
                     _ => continue,
                 },
             };
@@ -1264,7 +1295,10 @@ impl<D: ClientDisk> Client<D> {
             left -= 1;
             if let Some(content) = action.content() {
                 let new = found.needed.insert(content);
-                if !matches!(self.uploads.get(&content), Some(Upload::Complete)) {
+                // An early one begins without its content, which the server then
+                // asks for. Otherwise the next save would replace it, and a
+                // program that saves all the time would never get it uploaded.
+                if !early && !matches!(self.uploads.get(&content), Some(Upload::Complete)) {
                     found.wanted.extend(new.then_some(content));
                     continue;
                 }
