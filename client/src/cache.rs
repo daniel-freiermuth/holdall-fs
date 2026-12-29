@@ -233,6 +233,16 @@ mod tests {
     }
 
     #[test]
+    fn removed_files_count_as_free_space_at_once() {
+        let cache = Cache::new(Policy { max_size: 1000, keep_free: 100 });
+        cache.added(900);
+        cache.removed(300);
+        cache.moved_away(50);
+        assert_eq!(cache.size.load(Ordering::Relaxed), 550);
+        assert_eq!(cache.soon_free(), 300);
+    }
+
+    #[test]
     fn both_limits_count() {
         let cache = Cache::new(Policy { max_size: 1000, keep_free: 100 });
         assert_eq!(cache.excess(1000, 100), 0);

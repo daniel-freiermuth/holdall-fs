@@ -56,7 +56,7 @@ coverage *options="--summary-only":
         cargo llvm-cov nextest --workspace {{ options }}
 
 # What GitHub asks of every pull request: tests that reach all changed lines and
-# notice small mistakes in those of `core`, `storage` and `server`.
+# notice small mistakes in them. Needs Caddy.
 changes base="origin/master":
     python3 changes.py coverage {{ base }}
     python3 changes.py mutants {{ base }}

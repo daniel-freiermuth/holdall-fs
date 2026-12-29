@@ -4,14 +4,13 @@ Nobody learns which files a restore has lost.
 
 --- a/client/src/disk.rs
 +++ b/client/src/disk.rs
-@@ -420,6 +420,7 @@
+@@ -423,7 +423,8 @@
              lines.extend(files.iter().map(|(path, content)| format!("{}\t{}", one_line(path), content_name(*content))));
              self.write_missing(&lines)
          });
 -        noted.map_err(|e| self.stop(e))
--    }
--}
 +        let _ = noted;
 +        fs::remove_file(self.missing_file()).map_err(|e| self.stop(e))
-+    }
-+}
+     }
+ }
+ 

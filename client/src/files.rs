@@ -203,12 +203,17 @@ impl State {
                 // Replaced elsewhere. Programs that have it open keep the old
                 // version, others get the new one.
                 f.detached = true;
-                self.next_inode += 1;
-                self.assign(view.id, self.next_inode);
-                self.next_inode
+                let free = self.free_inode();
+                self.assign(view.id, free);
+                free
             }
             _ => inode,
         }
+    }
+
+    fn free_inode(&mut self) -> u64 {
+        self.next_inode += 1;
+        self.next_inode
     }
 
     fn assign(&mut self, node: NodeId, inode: u64) {
@@ -272,8 +277,8 @@ impl State {
     /// The node has a new ID now. A restored server may give the old one to
     /// another file, which then needs another inode.
     pub fn move_inode(&mut self, old: NodeId, new: NodeId, inode: u64) {
-        self.next_inode += 1;
-        self.assign(old, self.next_inode);
+        let free = self.free_inode();
+        self.assign(old, free);
         self.assign(new, inode);
     }
 

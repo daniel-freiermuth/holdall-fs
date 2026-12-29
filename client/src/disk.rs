@@ -426,3 +426,42 @@ impl ClientDisk for Disk {
         noted.map_err(|e| self.stop(e))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::Policy;
+
+    fn disk(test: &str) -> (PathBuf, Disk) {
+        let folder = std::env::temp_dir().join(format!("fileserver-{test}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        let cache = Arc::new(Cache::new(Policy { max_size: 1000, keep_free: 0 }));
+        let disk = Disk::open(&folder, cache).unwrap();
+        (folder, disk)
+    }
+
+    #[test]
+    fn what_vanished_from_the_cache_is_missing_but_errors_are_not_hidden() {
+        let (folder, mut disk) = disk("vanished");
+        let content = Content::of(b"content");
+        assert!(!disk.move_from_cache(content).unwrap());
+        let cached = disk.store.whole.path(content);
+        fs::write(&cached, "content").unwrap();
+        assert!(disk.move_from_cache(content).unwrap());
+        assert!(disk.pending.is_intact(content).unwrap() && !cached.exists());
+        // This can't be read as a file.
+        fs::create_dir(&cached).unwrap();
+        assert!(disk.move_from_cache(content).is_err());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_list_of_missing_files_is_not_an_empty_one() {
+        let (folder, disk) = disk("unreadable");
+        assert_eq!(disk.still_missing(), Vec::<String>::new());
+        fs::create_dir(disk.missing_file()).unwrap();
+        let named = disk.still_missing();
+        assert!(named.len() == 1 && named[0].contains("can't be used"), "{named:?}");
+        fs::remove_dir_all(folder).unwrap();
+    }
+}

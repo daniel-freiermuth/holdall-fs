@@ -12,3 +12,28 @@ exclude_globs = [
     # `just power`, which takes too long here.
     "server/src/main.rs",
 ]
+exclude_re = [
+    # Only a power cut shows that something wasn't synced. `just power` and the
+    # planted bugs `client-content-never-synced` and `journal-never-synced` do.
+    'replace Disk::finish_sync -> Result<\(\)> with Ok',
+    'replace Shared::(flush|end) -> .* with Ok',
+    'delete ! in Shared::save_all',
+    # How long something waits or works before others get their turn. Everything
+    # still happens, a bit earlier or later.
+    'replace > with .* in Shared::try_send',
+    'replace && with \|\| in Shared::try_send',
+    'replace \* with / in Shared::exchange',
+    'replace (\|\||<|>) with .* in Shared::exchange',
+    'replace < with <= in Shared::clean_up',
+    'replace \+ with - in Shared::clean_cache',
+    'replace > with (<|>=) in remove_leftover',
+    # The same result: flags without common bits, parts freed one by one, an
+    # empty list searched, a file copied that is cut to nothing next, numbers
+    # that count down, and connections replaced twice.
+    'replace \| with \^ in <impl PartsDisk for Download>::free',
+    'replace \+ with \* in <impl PartsDisk for Download>::free',
+    'replace > with >= in (Disk::still_missing|State::own_copy)',
+    'replace && with \|\| in State::own_copy',
+    'replace \+= with -= in State::free_inode',
+    'replace \+ with \* in Remote::forget_connections',
+]

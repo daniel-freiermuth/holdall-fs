@@ -39,6 +39,21 @@ fn in_portions(response: Response) -> Vec<Response> {
     std::iter::from_fn(portion).map(Response::Results).collect()
 }
 
+/// Splits what doesn't fit into one message.
+fn in_messages(requests: Vec<Request>) -> Vec<Vec<Request>> {
+    let (mut messages, mut last, mut bytes) = (Vec::new(), Vec::new(), 0);
+    for request in requests {
+        if bytes + size(&request) > MAX_BODY && !last.is_empty() {
+            messages.push(std::mem::take(&mut last));
+            bytes = 0;
+        }
+        bytes += size(&request);
+        last.push(request);
+    }
+    messages.push(last);
+    messages
+}
+
 impl Shared {
     fn send(&self, requests: Vec<Request>) -> Result<Seq, String> {
         let sent = self.try_send(requests);
@@ -87,24 +102,21 @@ impl Shared {
             state.server = Some(server);
         }
         state.repair().map_err(|_| "local storage failed")?;
-        let mut before = state.changes();
-        let mut changed = false;
+        let before = state.changes();
         let mut handled = state.client.reach(position);
         let mut since = Instant::now();
         for portion in responses.into_iter().flat_map(in_portions) {
             if handled.is_ok() && since.elapsed() > LONGEST_TURN {
-                changed |= state.changes() != before;
                 drop(state);
                 thread::sleep(BREAK);
                 state = self.lock();
                 state.repair().map_err(|_| "local storage failed")?;
-                before = state.changes();
                 since = Instant::now();
             }
             handled = handled.and_then(|()| state.client.handle(portion));
         }
-        changed |= state.changes() != before;
-        state.broken |= handled.is_err();
+        let changed = state.changes() != before;
+        state.broken = handled.is_err();
         drop(state);
         if changed {
             self.changed_elsewhere();
@@ -128,17 +140,10 @@ impl Shared {
             return Ok(None);
         }
         let busy = requests.len() > 1;
-        let mut body = Vec::new();
-        let mut bytes = 0;
-        for request in requests {
-            if bytes + size(&request) > MAX_BODY && !body.is_empty() {
-                self.send(std::mem::take(&mut body))?;
-                bytes = 0;
-            }
-            bytes += size(&request);
-            body.push(request);
+        let mut seq = 0;
+        for message in in_messages(requests) {
+            seq = self.send(message)?;
         }
-        let seq = self.send(body)?;
         let client = &self.lock().client;
         Ok((busy || client.can_finish_recovery() || client.cursor() < seq).then_some(pause))
     }
@@ -251,5 +256,30 @@ impl Shared {
                 cleaned = result;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fileserver_core::protocol::{Action, Change, ChangeId, Content, ROOT};
+
+    #[test]
+    fn messages_have_a_limited_size() {
+        let part = |size| Request::Part { content: Content::of(b""), offset: 0, bytes: vec![0; size] };
+        let commit = |count| {
+            let change =
+                |_| Change { id: ChangeId { device: 1, number: 1 }, node: ROOT, action: Action::Delete { base: 0 } };
+            Request::Commit { changes: (0..count).map(change).collect() }
+        };
+        let counts = |requests| in_messages(requests).iter().map(Vec::len).collect::<Vec<_>>();
+        let half = MAX_BODY / 2;
+        assert_eq!(counts(vec![part(half - 64), part(half - 64)]), [2]);
+        assert_eq!(counts(vec![part(half - 64), part(half - 63)]), [1, 1]);
+        assert_eq!(counts(vec![part(half), part(half), part(10)]), [1, 2]);
+        assert_eq!(counts(vec![part(half - 64), commit(half / 256)]), [2]);
+        assert_eq!(counts(vec![part(half - 64), commit(half / 256 + 1)]), [1, 1]);
+        // Too large for any message, so it is sent alone.
+        assert_eq!(counts(vec![part(2 * MAX_BODY), part(10)]), [1, 1]);
     }
 }

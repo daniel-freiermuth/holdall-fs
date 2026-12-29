@@ -672,7 +672,7 @@ Still missing for this: permissions per user or device, storage limits and resto
 | After changes to level 1 | `just mutants <file>`, and `just planted <names>` with the known bugs that belong to it |
 | Before every milestone | `just planted` with all known bugs. It also shows which test notices each one, so luck doesn't count |
 | Every push, on GitHub | `just check` and `just proxy` |
-| Every pull request, on GitHub | `just changes` as well: tests reach every changed line, also in the client, and notice small mistakes in the changed lines of level 1. There is no percentage to reach: an exception needs a reason, for a line as a comment `// Untested: …` directly before it, for a mistake in `.cargo/mutants.toml` |
+| Every pull request, on GitHub | `just changes` as well: tests reach every changed line, and notice small mistakes in them. There is no percentage to reach: an exception needs a reason, for a line as a comment `// Untested: …` directly before it, for a mistake in `.cargo/mutants.toml` |
 | Every night, on GitHub | Hundreds of thousands of random runs with new numbers, the real programs, and power cuts |
 | Every Saturday, on GitHub | `just planted` with all known bugs |
 | Now and then | `just coverage`: lines no test reaches |
