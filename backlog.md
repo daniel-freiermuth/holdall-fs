@@ -22,7 +22,6 @@ Order of importance: possible data loss, security, what the current milestone ne
 
 ## Inbox
 
-- Pull requests must now show that tests notice small mistakes in changed lines, but nobody has checked all old lines of `storage` and `server` that way. On 2026-12-28, 35 of about 100 tried mistakes were not noticed there, though without the tests of the client, which use the server's folder with all its parts. Repeat it with all tests; it takes hours.
 - Three planted bugs depend on timing and are only noticed sometimes: `parts-fetched-while-being-freed` in about one of three runs, `old-sizes-are-remembered` and `parts-vanish-while-reading` in most. A test should hit these moments every time.
 
 ## Now
@@ -92,7 +91,7 @@ Nothing in progress.
 - **74. Report to Ubuntu** that the AppArmor profile of `fusermount3` in 26.04 lacks `mount options=(rw, rprivate) -> /`, unless somebody has. Without it, no FUSE folder disappears after a crash. Our client removes its own when it starts.
 - **62. Two power cuts in a row**, the second one while client or server still recover from the first. `just power` always lets them finish.
 - **63. Several programs that write the same open file one after the other**, as in `(first; second) > file`. When the first one ends, the half-written state becomes a version on this device. It isn't uploaded before the file is closed, but a crash at that moment would leave it in place of the old one.
-- **35. Mutation testing for `storage`, `server` and `core/src/client.rs`.** Done for the rest of `core`. In `core/src/server.rs` it found 42 changes that no test noticed.
+- **35. Mutation testing for all older code** of `storage`, `server`, `client` and `core/src/client.rs`. Pull requests only look at changed lines. In `core/src/server.rs` it found 42 changes that no test noticed. On 2026-12-28, 35 of about 100 were not noticed in `storage` and `server`, though without the tests of the client. The recent part of the client is done (177 of its 828). Everything takes hours, so run it on GitHub, like `changes.yml` but for whole files.
 - **54. Fuzzing guided by coverage** (`cargo-fuzz`) for everything that reads foreign bytes. Our random tests don't know which inputs reach new code.
 - **56. Check stored content regularly** against its checksums, so silent damage is noticed while there still is a backup. Belongs to 42.
 - **36. Profiling and multithreading.** Measure first where time is spent, e.g. for 18.
