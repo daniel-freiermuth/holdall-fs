@@ -658,7 +658,7 @@ Still missing for this: permissions per user or device, storage limits and resto
 3. **No unexplained crash.** `unwrap`, indexing and similar are refused by the checks. Where something can't happen, `expect` says why. If a request crashes anyway, the server reads its state from the disk again and goes on.
 4. **Stop rather than guess.** Damaged data, unknown versions and unreadable databases are errors, never "empty" or "not found".
 5. **No `unsafe` code** of our own, in any level.
-6. **Few dependencies**, checked for known security problems with every `just check`.
+6. **Few dependencies**, checked for known security problems with every `just check` and every night.
 7. **What is stored and sent has a version** and samples of old ones.
 
 **When to run what:**
@@ -673,7 +673,7 @@ Still missing for this: permissions per user or device, storage limits and resto
 | Before every milestone | `just planted` with all known bugs. It also shows which test notices each one, so luck doesn't count |
 | Every push, on GitHub | `just check` and `just proxy` |
 | Every pull request, on GitHub | `just changes` as well: tests reach every changed line, and notice small mistakes in them. There is no percentage to reach: an exception needs a reason, for a line as a comment `// Untested: …` directly before it, for a mistake in `.cargo/mutants.toml` |
-| Every night, on GitHub | Hundreds of thousands of random runs with new numbers, the real programs, and power cuts |
+| Every night, on GitHub | Millions of random runs with new numbers, the real programs, power cuts, and newly known security problems of dependencies |
 | Every Saturday, on GitHub | `just planted` with all known bugs |
 | Now and then | `just coverage`: lines no test reaches |
 
