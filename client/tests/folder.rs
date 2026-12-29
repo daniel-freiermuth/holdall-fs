@@ -963,24 +963,32 @@ fn changes_from_other_devices_appear_at_once() {
     let bytes = slow_proxy(7171, 1_000_000, Duration::from_millis(50));
     world.url = "http://127.0.0.1:7171".into();
     let reader = world.start("reader");
-    let mut times = Vec::new();
+    let [mut times, mut gone] = [Vec::new(), Vec::new()];
     for n in 0..20 {
         // Not always at the same moment of whatever happens regularly.
         sleep(Duration::from_millis(150 + 37 * n));
         let (from, to) = (writer.join(format!("file {n}")), reader.join(format!("file {n}")));
-        fs::write(from, "new").unwrap();
-        world.wait_until_safe("writer");
-        let safe = Instant::now();
-        while !to.exists() {
-            assert!(safe.elapsed() < Duration::from_secs(5), "file {n} doesn't appear");
-            sleep(Duration::from_millis(5));
-        }
-        times.push(safe.elapsed().as_millis());
+        let until = |there: bool| {
+            world.wait_until_safe("writer");
+            let safe = Instant::now();
+            while to.exists() != there {
+                assert!(safe.elapsed() < Duration::from_secs(5), "file {n} should change to {there}");
+                sleep(Duration::from_millis(5));
+            }
+            safe.elapsed().as_millis()
+        };
+        fs::write(&from, "new").unwrap();
+        times.push(until(true));
+        // The kernel remembers this one for a second, unless it is told.
+        fs::remove_file(&from).unwrap();
+        gone.push(until(false));
     }
-    times.sort_unstable();
-    println!("until a change appears: median {} ms, longest {} ms", times[10], times[19]);
-    // Once asking for news, once fetching them, and what the machine needs.
-    assert!(times[10] < 200, "{times:?}");
+    for (what, limit, times) in [("appears", 200, &mut times), ("disappears", 500, &mut gone)] {
+        times.sort_unstable();
+        println!("until a file {what}: median {} ms, longest {} ms", times[10], times[19]);
+        // Once asking for news, once fetching them, and what the machine needs.
+        assert!(times[10] < limit, "{what}: {times:?}");
+    }
 
     sleep(Duration::from_secs(2));
     let before = bytes.load(Ordering::Relaxed);
