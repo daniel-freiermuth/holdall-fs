@@ -1,0 +1,15 @@
+Test: proxy a_new_network
+
+Requests that are under way in the old network go on waiting.
+
+--- a/client/src/remote.rs
++++ b/client/src/remote.rs
+@@ -187,7 +187,7 @@
+         let answer = self.runtime.block_on(async {
+             tokio::select! {
+                 answer = self.answer(request, used) => answer,
+-                _ = network.changed() => Err(Failure { text: "the network has changed".into(), temporary: true }),
++                _ = network.wait_for(|()| false) => Err(Failure { text: "the network has changed".into(), temporary: true }),
+             }
+         });
+         self.note(!answer.as_ref().is_err_and(|e| e.temporary));

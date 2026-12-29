@@ -4,11 +4,11 @@ The client believes to be connected after waiting has failed.
 
 --- a/client/src/sync.rs
 +++ b/client/src/sync.rs
-@@ -151,7 +151,6 @@
-                     GATHER
-                 }
-                 Err(_) => {
--                    state.announced = None;
-                     PAUSE
-                 }
-             };
+@@ -195,7 +195,6 @@
+                 self.changed.notify_all();
+                 thread::sleep(GATHER);
+             } else {
+-                state.announced = None;
+                 drop(state);
+                 self.changed.notify_all();
+                 self.remote.rest(&mut retry);

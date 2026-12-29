@@ -1,14 +1,16 @@
+use crate::network::Network;
 use fileserver_core::protocol::{
     Envelope, LONGEST_WAIT, PROTOCOL, PROTOCOL_HEADER, Part, ReadRequest, Reply, Seq, WaitRequest,
 };
-use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
-use reqwest::{StatusCode, Url};
+use reqwest::{Client, RequestBuilder, StatusCode, Url};
 use std::error::Error;
 use std::io::{self, Read};
 use std::net::IpAddr;
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::runtime::{self, Runtime};
+use tokio::sync::watch;
 
 /// Uncompressed. Real ones have a few MB.
 const MAX_REPLY: u64 = 256 * 1024 * 1024;
@@ -20,6 +22,13 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 const SILENCE: Duration = Duration::from_secs(10);
 const TEST_AGAIN: Duration = Duration::from_secs(3);
 const NO_ANSWER: Duration = Duration::from_secs(6);
+/// Reading goes on if the connection comes back within this time, e.g. in a
+/// tunnel or while the server restarts. Afterwards it fails at once, or every
+/// file of a folder would take that long.
+const PATIENCE: Duration = Duration::from_secs(30);
+/// After losing the connection or finding a new network. Then more and more.
+pub(crate) const FIRST_REST: Duration = Duration::from_millis(100);
+const LONGEST_REST: Duration = Duration::from_secs(1);
 
 /// Whoever reads the token on its way can use it. So it's only sent encrypted,
 /// or to this machine.
@@ -42,6 +51,26 @@ fn explain(error: &reqwest::Error) -> String {
     if error.is_connect() { "offline".into() } else { error.to_string() }
 }
 
+struct Failure {
+    text: String,
+    /// Whether the server wasn't reached, which may change at any time.
+    temporary: bool,
+}
+
+impl From<&str> for Failure {
+    fn from(text: &str) -> Self {
+        Self { text: text.into(), temporary: false }
+    }
+}
+
+/// How long to wait before trying again.
+pub(crate) struct Retry {
+    network: watch::Receiver<()>,
+    pause: Duration,
+    first: Duration,
+    longest: Duration,
+}
+
 /// The server, as reached over HTTP.
 pub struct Remote {
     url: String,
@@ -49,6 +78,13 @@ pub struct Remote {
     device: u32,
     /// Counts how often the connections were replaced.
     http: Mutex<(u64, Client)>,
+    /// Only for the connections. Everything else runs in normal threads.
+    runtime: Runtime,
+    network: Network,
+    /// Tells about every new network. Whoever waits for an answer gives up.
+    networks: watch::Sender<()>,
+    /// Without a connection: how long reading waits for one.
+    patient_until: Mutex<Option<Instant>>,
 }
 
 /// `Client` keeps unused connections and uses them again.
@@ -80,7 +116,46 @@ impl Remote {
             token: token.to_owned(),
             device: device.ok_or_else(|| io::Error::other("this is not a device token"))?,
             http: Mutex::new((0, new_client(address.scheme() == "https")?)),
+            runtime: runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?,
+            network: Network::new(),
+            networks: watch::Sender::new(()),
+            // Nobody knows yet whether there is a connection at all.
+            patient_until: Mutex::new(Some(Instant::now())),
         })
+    }
+
+    /// Replaces all connections as soon as this machine changes to another
+    /// network. They would be tried for seconds otherwise.
+    pub(crate) fn watch_network(&self) -> io::Error {
+        self.network.watch(|| {
+            self.forget_connections(self.client().0);
+            self.networks.send_replace(());
+        })
+    }
+
+    pub(crate) fn retry(&self, first: Duration, longest: Duration) -> Retry {
+        Retry { network: self.networks.subscribe(), pause: first, first, longest }
+    }
+
+    /// Returns at once if the network has changed since the last attempt.
+    pub(crate) fn rest(&self, retry: &mut Retry) {
+        let changed = async { tokio::time::timeout(retry.pause, retry.network.changed()).await.is_ok() };
+        let changed = self.runtime.block_on(changed);
+        retry.pause = if changed { retry.first } else { (retry.pause * 2).min(retry.longest) };
+    }
+
+    /// Remembers since when there is no connection.
+    fn note(&self, reached: bool) {
+        let mut until = self.patient_until.lock().unwrap_or_else(PoisonError::into_inner);
+        if reached {
+            *until = None;
+        } else {
+            until.get_or_insert_with(|| Instant::now() + PATIENCE);
+        }
+    }
+
+    fn is_patient(&self) -> bool {
+        self.patient_until.lock().unwrap_or_else(PoisonError::into_inner).is_none_or(|until| Instant::now() < until)
     }
 
     fn client(&self) -> (u64, Client) {
@@ -103,52 +178,103 @@ impl Remote {
         self.device
     }
 
-    fn post(&self, path: &str, body: Vec<u8>, timeout: Duration) -> Result<Vec<u8>, String> {
+    fn post(&self, path: &str, body: Vec<u8>, timeout: Duration) -> Result<Vec<u8>, Failure> {
+        // In this order: what changes in between is noticed.
+        let mut network = self.networks.subscribe();
         let (used, http) = self.client();
+        let request = http.post(format!("{}/{path}", self.url)).bearer_auth(&self.token);
+        let request = request.header(PROTOCOL_HEADER, PROTOCOL).body(body).timeout(timeout);
+        let answer = self.runtime.block_on(async {
+            tokio::select! {
+                answer = self.answer(request, used) => answer,
+                _ = network.changed() => Err(Failure { text: "the network has changed".into(), temporary: true }),
+            }
+        });
+        self.note(!answer.as_ref().is_err_and(|e| e.temporary));
+        answer
+    }
+
+    async fn answer(&self, request: RequestBuilder, used: u64) -> Result<Vec<u8>, Failure> {
         let failed = |e: reqwest::Error| {
             if !e.is_connect() {
                 self.forget_connections(used);
             }
-            explain(&e)
+            Failure { text: explain(&e), temporary: true }
         };
-        let request = http.post(format!("{}/{path}", self.url)).bearer_auth(&self.token);
-        let request = request.header(PROTOCOL_HEADER, PROTOCOL).body(body).timeout(timeout);
-        let response = request.send().map_err(failed)?;
+        let response = request.send().await.map_err(failed)?;
+        if let Some(server) = response.remote_addr() {
+            self.network.reached(server);
+        }
         let version = response.headers().get(PROTOCOL_HEADER).and_then(|v| v.to_str().ok()?.parse::<u32>().ok());
         match version {
             Some(PROTOCOL) => {}
             Some(newer) if newer > PROTOCOL => return Err("the server is newer; please update this client".into()),
             Some(_) => return Err("the server is older than this client; please update the server".into()),
             None if matches!(response.status().as_u16(), 502..=504) => {
-                return Err("the reverse proxy doesn't reach the server".into());
+                return Err(Failure { text: "the reverse proxy doesn't reach the server".into(), temporary: true });
             }
             None => return Err("this address doesn't answer like a file server".into()),
         }
         match response.status() {
-            StatusCode::OK => Ok(response.bytes().map_err(failed)?.into()),
+            StatusCode::OK => Ok(response.bytes().await.map_err(failed)?.into()),
             StatusCode::UNAUTHORIZED => Err("the server doesn't accept this device".into()),
-            status => Err(format!("the server answered {status}")),
+            status => Err(format!("the server answered {status}").as_str().into()),
         }
     }
 
     pub fn exchange(&self, envelope: &Envelope) -> Result<Reply, String> {
         let body = postcard::to_stdvec(envelope).map_err(|e| e.to_string())?;
-        let answer = self.post("exchange", body, TIMEOUT)?;
+        let answer = self.post("exchange", body, TIMEOUT).map_err(|e| e.text)?;
         let mut bytes = Vec::new();
         let reader = zstd::Decoder::with_buffer(&answer[..]).map_err(|e| e.to_string())?;
         reader.take(MAX_REPLY).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         postcard::from_bytes(&bytes).map_err(|e| e.to_string())
     }
 
-    /// The part still has to be checked.
+    /// Waits for a connection if it was lost just now. The part still has to be
+    /// checked.
     pub fn read(&self, request: ReadRequest) -> Result<Part, String> {
         let body = postcard::to_stdvec(&request).map_err(|e| e.to_string())?;
-        postcard::from_bytes(&self.post("read", body, TIMEOUT)?).map_err(|e| e.to_string())
+        let mut retry = self.retry(FIRST_REST, LONGEST_REST);
+        let answer = loop {
+            match self.post("read", body.clone(), TIMEOUT) {
+                Err(e) if e.temporary && self.is_patient() => self.rest(&mut retry),
+                answer => break answer.map_err(|e| e.text)?,
+            }
+        };
+        postcard::from_bytes(&answer).map_err(|e| e.to_string())
     }
 
     /// Returns the number of the last change, usually once it isn't `known`.
     pub fn wait(&self, known: Seq) -> Result<Seq, String> {
         let body = postcard::to_stdvec(&WaitRequest { known }).map_err(|e| e.to_string())?;
-        postcard::from_bytes(&self.post("wait", body, LONGEST_WAIT + NO_ANSWER)?).map_err(|e| e.to_string())
+        let answer = self.post("wait", body, LONGEST_WAIT + NO_ANSWER).map_err(|e| e.text)?;
+        postcard::from_bytes(&answer).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attempts_get_rarer_until_the_network_changes() {
+        let [first, longest] = [20, 70].map(Duration::from_millis);
+        let remote = Remote::new("http://127.0.0.1:7070", "1:abc").unwrap();
+        let mut retry = remote.retry(first, longest);
+        let start = Instant::now();
+        let pauses = [(); 4].map(|()| {
+            remote.rest(&mut retry);
+            retry.pause.as_millis()
+        });
+        assert_eq!(pauses, [40, 70, 70, 70]);
+        assert!(start.elapsed() >= Duration::from_millis(20 + 40 + 70 + 70), "the server is asked without a break");
+
+        // Also if it has changed during the last attempt.
+        retry.pause = Duration::from_secs(60);
+        remote.networks.send_replace(());
+        remote.rest(&mut retry);
+        assert_eq!(retry.pause, first);
+        assert!(start.elapsed() < Duration::from_secs(30), "a new network isn't used at once");
     }
 }

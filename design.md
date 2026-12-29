@@ -364,7 +364,8 @@ The server doesn't need a separate change log. Every file and folder, including 
 - **A reverse proxy (Caddy) encrypts the connection** and takes care of the certificates. The server itself only listens on its own machine, without encryption. It needs no headers from the proxy yet; once it needs the address of a client, it may only believe them from the proxy.
 - **The client only sends its token over HTTPS, or to its own machine.** It accepts the certificates the system accepts and never follows redirects.
 - **There is one address, at home and elsewhere.** At home the router sends the requests straight back, so nothing has to be switched, and login and permissions are the same.
-- Changing networks only interrupts single requests, which are repeated on a new connection. If one connection breaks, the client replaces all of them. A movie goes on after about 7 seconds.
+- **A new network is noticed at once.** Linux tells about every change of addresses and routes. Many don't matter, e.g. those of containers, so the client then asks which of its own addresses leads to the server. If it is another one, or there was none in between, the client gives up everything under way and starts again on new connections. A movie goes on after about 0.1 s, and changes from others arrive as fast. Not noticed is another network with the same address and no gap in between; then the time limits below help.
+- **Reading waits for a lost connection**, for up to 30 seconds since the loss. So a tunnel or a restart of the server only pauses a movie. Afterwards it fails at once: opening a folder with 100 photos while offline must not take 100 times as long. The same applies if the client has started without a connection.
 - **Priority:** opened files, then file list and small changes, then large uploads, then prefetching and public links.
 - Lower priorities may use unused bandwidth, but not block higher ones.
 
@@ -390,7 +391,7 @@ Our own messages, sent over HTTP/1.1 as `POST`. HTTP only transports them; it ne
 
 HTTP/2 sends everything over one connection, where a lost packet stops all requests, and a request has to wait behind the others. HTTP/3 solves the first and may be worth it for phones.
 
-Connections can break without a sign, e.g. after changing networks. One in use is replaced if nothing sent arrives for 6 seconds. An unused one is tested after 10 seconds and replaced a few seconds later. The status can say "Connected" that long although the server is gone; "All safe" stays true.
+Connections can also break without a sign, e.g. if the router restarts. If one breaks, the client replaces all of them. One in use is replaced if nothing sent arrives for 6 seconds. An unused one is tested after 10 seconds and replaced a few seconds later. The status can say "Connected" that long although the server is gone; "All safe" stays true.
 
 Every request carries the protocol number and the device's token. An exchange also names both databases and the last change the client has heard of, so that a reset or restored side is noticed (section 3.9).
 

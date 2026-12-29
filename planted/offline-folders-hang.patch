@@ -1,0 +1,15 @@
+Test: proxy a_new_network
+
+Every single file is waited for, however long there has been no connection.
+
+--- a/client/src/remote.rs
++++ b/client/src/remote.rs
+@@ -151,7 +151,7 @@
+         if reached {
+             *until = None;
+         } else {
+-            until.get_or_insert_with(|| Instant::now() + PATIENCE);
++            *until = Some(Instant::now() + Duration::from_secs(12));
+         }
+     }
+ 

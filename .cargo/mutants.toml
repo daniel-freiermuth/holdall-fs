@@ -27,13 +27,21 @@ exclude_re = [
     'replace < with <= in Shared::clean_up',
     'replace \+ with - in Shared::clean_cache',
     'replace > with (<|>=) in remove_leftover',
+    # Every new network causes several of these messages, so one kind may be
+    # missing, and the flags have no common bits.
+    'replace \| with (&|\^) in Network::watch',
+    # Only shows after a minute without any news: the client gives up shortly
+    # before the server answers, and asks again.
+    'replace \+ with - in Remote::wait$',
     # The same result: flags without common bits, parts freed one by one, an
     # empty list searched, a file copied that is cut to nothing next, numbers
-    # that count down, and connections replaced twice.
+    # that count down, connections replaced twice, and a moment that is never
+    # met exactly.
     'replace \| with \^ in <impl PartsDisk for Download>::free',
     'replace \+ with \* in <impl PartsDisk for Download>::free',
     'replace > with >= in (Disk::still_missing|State::own_copy)',
     'replace && with \|\| in State::own_copy',
     'replace \+= with -= in State::free_inode',
     'replace \+ with \* in Remote::forget_connections',
+    'replace < with <= in Remote::is_patient',
 ]

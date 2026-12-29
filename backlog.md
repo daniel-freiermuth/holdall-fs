@@ -30,11 +30,6 @@ Nothing in progress.
 
 ## Next
 
-### 9. Notice a new network at once
-
-- **Why:** a router that sends requests straight back makes one address enough at home and elsewhere. But when the laptop changes networks, a movie stops for about 7 seconds, and changes from others need up to 16 seconds. Without any connection for longer than about 10 seconds, reading fails with an error.
-- **Done when:** the client hears from Linux that the network has changed and connects again within a second. Reading waits a sensible time for a connection before it fails. Both are tested through Caddy.
-
 ### 16. Upload files that stay open for a long time
 
 - **Why:** they wait until they are closed. What a program has written to a log or a database for days is only on this device.
@@ -44,6 +39,11 @@ Nothing in progress.
 
 - **Why:** delay, lost packets and 1 MB/s are normal on the road, but so far mostly simulated. Mistakes in how connections are used only show with the real programs.
 - **Done when:** a test runs server and client with such a connection between them, also one that breaks again and again. Nothing is lost, everything arrives, and programs never hang without an error.
+
+### 63. Several programs that write the same open file one after the other
+
+- **Why:** in `(first; second) > file`, the half-written state becomes a version on this device when the first program ends. It isn't uploaded before the file is closed, but a crash at that moment would leave it in place of the old version.
+- **Done when:** a crash at any moment leaves the old version or the finished one in place, and the half-written one is set aside as after other crashes. A test with real programs shows it, and a program that closes its file still knows that it is saved.
 
 ## Later
 
@@ -90,7 +90,6 @@ Nothing in progress.
 - **61. Btrfs makes mistakes after a power cut**, both rarely. In about 1 of 300 test runs with many cuts each, it could not be mounted (`failed to recover log trees`, `Object already exists`). In others, it gave the name of one file to another. The client notices wrong names in its cache and fetches those files again. On GitHub, `SYSTEM=btrfs SEED=74 just power` showed the first one (Ubuntu 26.04). Find out whether these are known bugs, report them with a small example otherwise, and decide which file system to recommend for laptops.
 - **74. Report to Ubuntu** that the AppArmor profile of `fusermount3` in 26.04 lacks `mount options=(rw, rprivate) -> /`, unless somebody has. Without it, no FUSE folder disappears after a crash. Our client removes its own when it starts.
 - **62. Two power cuts in a row**, the second one while client or server still recover from the first. `just power` always lets them finish.
-- **63. Several programs that write the same open file one after the other**, as in `(first; second) > file`. When the first one ends, the half-written state becomes a version on this device. It isn't uploaded before the file is closed, but a crash at that moment would leave it in place of the old one.
 - **35. Mutation testing for all older code** of `storage`, `server`, `client` and `core/src/client.rs`. Pull requests only look at changed lines. In `core/src/server.rs` it found 42 changes that no test noticed. On 2026-12-28, 35 of about 100 were not noticed in `storage` and `server`, though without the tests of the client. The recent part of the client is done (177 of its 828). Everything takes hours, so use the workflow Mutants on GitHub.
 - **54. Fuzzing guided by coverage** (`cargo-fuzz`) for everything that reads foreign bytes. Our random tests don't know which inputs reach new code.
 - **56. Check stored content regularly** against its checksums, so silent damage is noticed while there still is a backup. Belongs to 42.

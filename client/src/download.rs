@@ -256,7 +256,7 @@ impl Shared {
             let correct = is_part(request.content, request.part, &part.bytes, &part.proof);
             if correct { Ok(part.bytes) } else { Err("the received content is damaged".into()) }
         };
-        // One more attempt, in case only this connection broke.
+        // One more attempt, in case it was only damaged on its way.
         let bytes = get().or_else(|_: String| get()).map_err(io::Error::other)?;
         let write = || {
             self.check_space(bytes.len() as u64, LEFT_BY_DOWNLOADS)?;

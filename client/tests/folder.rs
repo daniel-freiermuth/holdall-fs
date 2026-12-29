@@ -12,7 +12,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -61,6 +61,8 @@ struct World {
     /// The only one that clients trust, instead of those of the system.
     certificate: Option<PathBuf>,
     cache_size: &'static str,
+    /// Where new clients run, if not in the network of the server.
+    network: Option<Elsewhere>,
     clients: BTreeMap<String, Child>,
 }
 
@@ -76,6 +78,7 @@ impl World {
             url: "http://127.0.0.1:7070".into(),
             certificate: None,
             cache_size: "100G",
+            network: None,
             clients: BTreeMap::new(),
         };
         world.start_server();
@@ -107,7 +110,8 @@ impl World {
         if !token.exists() {
             fs::write(&token, fileserver_server::devices::add(&self.root.join("server"), client).unwrap()).unwrap();
         }
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fileserver-client"));
+        let program = env!("CARGO_BIN_EXE_fileserver-client");
+        let mut command = self.network.as_ref().map_or_else(|| Command::new(program), |n| n.command(program));
         if let Some(certificate) = &self.certificate {
             command.env("SSL_CERT_FILE", certificate);
         }
@@ -2221,9 +2225,10 @@ fn copying_small_files() {
 impl World {
     /// Starts a real Caddy in front of the server. `authority` is the folder
     /// with the keys for its certificates.
-    fn start_proxy(&mut self, authority: &str) {
+    fn start_proxy(&mut self, authority: &str, host: &str) {
         let caddyfile = self.root.join("Caddyfile");
         let (authority, log) = (self.root.join(authority), self.root.join("proxy.log"));
+        let address = if host == "localhost" { "127.0.0.1" } else { host };
         let config = format!(
             "{{
                 admin off
@@ -2231,8 +2236,8 @@ impl World {
                 auto_https disable_redirects
                 storage file_system {}
             }}
-            https://localhost:7443 {{
-                bind 127.0.0.1
+            https://{host}:7443 {{
+                bind {address}
                 tls internal
                 log {{
                     output file {}
@@ -2246,8 +2251,8 @@ impl World {
         let mut command = Command::new(std::env::var_os("CADDY").unwrap_or("caddy".into()));
         command.args(["run", "--adapter", "caddyfile", "--config"]).arg(caddyfile).stderr(Stdio::null());
         self.proxy = Some(command.spawn().expect("Caddy is installed, or its path is in CADDY"));
-        self.url = "https://localhost:7443".into();
-        wait("Caddy", || TcpStream::connect("127.0.0.1:7443").is_ok());
+        self.url = format!("https://{host}:7443");
+        wait("Caddy", || TcpStream::connect((address, 7443)).is_ok());
     }
 
     fn kill_proxy(&mut self) {
@@ -2276,7 +2281,7 @@ fn works_behind_a_reverse_proxy() {
     }
     let mut world = World::new("proxy");
     let writer = world.start("writer");
-    world.start_proxy("authority");
+    world.start_proxy("authority", "localhost");
 
     // Nothing vouches for this server, so the client must not talk to it.
     let output = world.command("reader").output().unwrap();
@@ -2331,11 +2336,142 @@ fn works_behind_a_reverse_proxy() {
     world.kill_proxy();
     save_while(&world, "offline");
     // Somebody else answers at this address.
-    world.start_proxy("other-authority");
+    world.start_proxy("other-authority", "localhost");
     world.start_server();
     save_while(&world, "no secure connection");
     world.kill_proxy();
-    world.start_proxy("authority");
+    world.start_proxy("authority", "localhost");
     world.wait_until_safe("reader");
     wait("all changes", || (1..=3).all(|n| writer.join(format!("pending {n}")).exists()));
+}
+
+/// Another machine, which can change between networks.
+struct Elsewhere(Child);
+
+impl Elsewhere {
+    fn new() -> Self {
+        // Its network exists as long as this program.
+        let child = Command::new("unshare").args(["--net", "sleep", "infinity"]).spawn().unwrap();
+        let network = |pid: &str| fs::read_link(format!("/proc/{pid}/ns/net")).unwrap();
+        wait("the other machine", || network(&child.id().to_string()) != network("self"));
+        let this = Self(child);
+        let pid = this.0.id().to_string();
+        run(Command::new("ip").args(["link", "add", "road", "type", "veth", "peer", "name", "wifi", "netns", &pid]));
+        run(Command::new("ip").args(["addr", "add", "203.0.113.1/32", "dev", "road"]));
+        for network in 1..10 {
+            run(Command::new("ip").args(["addr", "add", &format!("10.{network}.0.1/24"), "dev", "road"]));
+        }
+        run(Command::new("ip").args(["link", "set", "road", "up"]));
+        for device in ["lo", "wifi"] {
+            run(this.command("ip").args(["link", "set", device, "up"]));
+        }
+        this
+    }
+
+    fn command(&self, program: &str) -> Command {
+        let mut command = Command::new("nsenter");
+        command.arg(format!("--net=/proc/{}/ns/net", self.0.id())).arg(program);
+        command
+    }
+
+    fn leave(&self) {
+        run(self.command("ip").args(["-4", "addr", "flush", "dev", "wifi"]));
+    }
+
+    fn join(&self, network: u8) {
+        run(self.command("ip").args(["addr", "add", &format!("10.{network}.0.2/24"), "dev", "wifi"]));
+        run(self.command("ip").args(["route", "add", "default", "via", &format!("10.{network}.0.1")]));
+    }
+}
+
+impl Drop for Elsewhere {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn run(command: &mut Command) {
+    assert!(command.status().unwrap().success(), "{command:?}");
+}
+
+#[test]
+#[ignore = "needs Caddy, see `just proxy`"]
+fn a_new_network_behind_a_reverse_proxy_is_used_at_once() {
+    if !isolated("a_new_network_behind_a_reverse_proxy_is_used_at_once") {
+        return;
+    }
+    let mut world = World::new("networks");
+    let writer = world.start("writer");
+    let movie = noise(1, 60_000_000);
+    fs::write(writer.join("movie"), &movie).unwrap();
+    world.wait_until_safe("writer");
+    world.network = Some(Elsewhere::new());
+    world.start_proxy("authority", "203.0.113.1");
+    world.certificate = Some(world.root.join("authority/pki/authorities/local/root.crt"));
+    let network = world.network.as_ref().unwrap();
+    network.join(1);
+    let reader = world.start("reader");
+    let network = world.network.as_ref().unwrap();
+    wait("the movie", || reader.join("movie").exists());
+
+    let mut file = File::open(reader.join("movie")).unwrap();
+    let mut at = 0;
+    let mut play = |bytes: usize| {
+        let start = Instant::now();
+        let mut part = vec![0; bytes];
+        file.read_exact(&mut part).unwrap();
+        assert!(part == movie[at..][..bytes], "wrong bytes at {at}");
+        at += bytes;
+        start.elapsed().as_secs_f64()
+    };
+    play(5_000_000);
+
+    // While playing, and while someone else saves. Never back to the same
+    // network, because old connections would work again there.
+    let mut slowest = [0.0_f64; 2];
+    let mut networks = 2..;
+    let mut change = || {
+        sleep(Duration::from_secs(2));
+        network.leave();
+        network.join(networks.next().unwrap());
+    };
+    for n in 0..3 {
+        change();
+        slowest[0] = slowest[0].max(play(10_000_000));
+        change();
+        let start = Instant::now();
+        fs::write(writer.join(format!("news {n}")), "new").unwrap();
+        wait("the news", || reader.join(format!("news {n}")).exists());
+        slowest[1] = slowest[1].max(start.elapsed().as_secs_f64());
+    }
+    println!("after changing networks: playing went on after {:.1} s, news took {:.1} s", slowest[0], slowest[1]);
+    // Without noticing the network, it takes 6 s and longer.
+    assert!(slowest.iter().all(|s| *s < 3.0), "{slowest:?}");
+
+    // A tunnel: longer than any attempt to connect takes, but not for ever.
+    network.leave();
+    std::thread::scope(|scope| {
+        let playing = scope.spawn(|| play(10_000_000));
+        sleep(Duration::from_secs(15));
+        assert!(!playing.is_finished(), "nobody waits for the connection");
+        let back = Instant::now();
+        network.join(8);
+        let waited = playing.join().unwrap();
+        println!("went on {:.1} s after the tunnel, {waited:.1} s in total", back.elapsed().as_secs_f64());
+        assert!(back.elapsed() < Duration::from_secs(3), "the end of the tunnel isn't noticed");
+    });
+
+    network.leave();
+    let start = Instant::now();
+    let far = File::open(reader.join("movie")).unwrap();
+    assert!(far.read_exact_at(&mut [0], 59_000_000).is_err(), "there is no connection");
+    let waited = start.elapsed().as_secs_f64();
+    assert!((20.0..45.0).contains(&waited), "failed after {waited} s");
+    // Now everybody knows, so a folder with many files doesn't take for ever.
+    let start = Instant::now();
+    assert!(far.read_exact_at(&mut [0], 55_000_000).is_err());
+    assert!(start.elapsed() < Duration::from_secs(10), "waits again although it has been offline for long");
+    network.join(9);
+    wait("the connection", || far.read_exact_at(&mut [0], 55_000_000).is_ok());
 }

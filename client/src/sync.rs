@@ -1,6 +1,7 @@
 //! Exchanges changes with the server in the background.
 
 use crate::files::{BREAK, LONGEST_TURN, Shared};
+use crate::remote::FIRST_REST;
 use crate::status::{self, halted};
 use fileserver_core::client::Unknown;
 use fileserver_core::protocol::{Envelope, Halt, LONGEST_WAIT, Reply, Request, Response, Seq};
@@ -184,23 +185,21 @@ impl Shared {
                 continue;
             };
             drop(state);
+            let mut retry = self.remote.retry(PAUSE, PAUSE);
             let news = self.remote.wait(known);
             let mut state = self.lock();
-            let pause = match news {
-                Ok(seq) if seq == known => continue,
-                Ok(seq) => {
-                    // Without a connection, only an exchange may say that there is one.
-                    state.announced = state.announced.and(Some(seq));
-                    GATHER
-                }
-                Err(_) => {
-                    state.announced = None;
-                    PAUSE
-                }
-            };
-            drop(state);
-            self.changed.notify_all();
-            thread::sleep(pause);
+            if let Ok(seq) = news {
+                // Without a connection, only an exchange may say that there is one.
+                state.announced = state.announced.and(Some(seq));
+                drop(state);
+                self.changed.notify_all();
+                thread::sleep(GATHER);
+            } else {
+                state.announced = None;
+                drop(state);
+                self.changed.notify_all();
+                self.remote.rest(&mut retry);
+            }
         }
     }
 
@@ -213,7 +212,12 @@ impl Shared {
         thread::spawn(move || shared.wait_for_news());
         let shared = self.clone();
         thread::spawn(move || {
-            let mut pause = PAUSE;
+            // Broken connections are noticed anyway, only later.
+            eprintln!("can't hear about new networks: {}", shared.remote.watch_network());
+        });
+        let shared = self.clone();
+        thread::spawn(move || {
+            let mut retry = shared.remote.retry(FIRST_REST, MAX_PAUSE);
             let mut asked = Instant::now();
             while !shared.ended.load(Ordering::Relaxed) {
                 if asked.elapsed() > LONGEST_WAIT {
@@ -224,20 +228,17 @@ impl Shared {
                 let result = shared.exchange();
                 let mut state = shared.lock();
                 state.problem = result.as_ref().err().cloned();
-                pause = match result {
-                    Ok(Some(pause)) => {
-                        drop(state);
-                        thread::sleep(pause);
-                        continue;
-                    }
-                    Ok(None) => PAUSE,
-                    Err(_) => (pause * 2).min(MAX_PAUSE),
+                let Ok(more) = result else {
+                    drop(state);
+                    shared.remote.rest(&mut retry);
+                    continue;
                 };
-                if state.problem.is_some() {
+                retry = shared.remote.retry(FIRST_REST, MAX_PAUSE);
+                if let Some(pause) = more {
                     drop(state);
                     thread::sleep(pause);
                 } else if state.announced == Some(state.client.cursor()) {
-                    drop(shared.changed.wait_timeout(state, pause));
+                    drop(shared.changed.wait_timeout(state, PAUSE));
                 }
             }
         });

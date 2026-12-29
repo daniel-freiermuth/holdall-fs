@@ -1,0 +1,15 @@
+Test: proxy a_new_network
+
+After changing networks, the old connections are tried for seconds.
+
+--- a/client/src/network.rs
++++ b/client/src/network.rs
+@@ -68,7 +68,7 @@
+             {
+                 let mut route = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+                 let now = source(route.server);
+-                if route.update(now) {
++                if route.update(now) && now.is_none() {
+                     drop(route);
+                     changed();
+                 }
