@@ -7,8 +7,8 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
-fileserver-core = { path = "core" }
-fileserver-storage = { path = "storage" }
+holdall-core = { path = "core" }
+holdall-storage = { path = "storage" }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 blake3 = "1.8"
 clap = { version = "4.6", features = ["derive"] }

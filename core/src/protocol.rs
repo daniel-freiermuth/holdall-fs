@@ -8,7 +8,7 @@ use std::time::Duration;
 /// with every change to the messages; `server/tests/protocol.rs` notices them.
 pub const PROTOCOL: u32 = 6;
 /// The HTTP header that carries it, in every request and every answer.
-pub const PROTOCOL_HEADER: &str = "fileserver-protocol";
+pub const PROTOCOL_HEADER: &str = "holdall-protocol";
 
 /// Position in the server's order of changes.
 pub type Seq = u64;

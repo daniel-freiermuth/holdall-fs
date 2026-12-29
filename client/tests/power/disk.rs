@@ -3,11 +3,11 @@
 //! Like a real one it may keep written blocks in its memory until it is told to
 //! flush them. A power cut keeps any selection of those, in no order.
 
-use fileserver_simulator::Rng;
 use fuser::{
     BackgroundSession, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
     LockOwner, OpenFlags, ReplyAttr, ReplyData, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite, Request, WriteFlags,
 };
+use holdall_simulator::Rng;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::ops::Range;

@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::{env, fs};
 
-const INSIDE: &str = "FILESERVER_POWER_INSIDE";
+const INSIDE: &str = "HOLDALL_POWER_INSIDE";
 const PASSED: &str = "== the machine is done ==";
-pub(crate) const CLIENT: &str = "/fileserver-client";
+pub(crate) const CLIENT: &str = "/holdall-client";
 const DRIVERS: [&str; 4] = ["loop", "fuse", "ext4", "btrfs"];
 const TOOLS: [&str; 12] = [
     "bash",
@@ -78,7 +78,7 @@ fn build(folder: &Path, modules: &[PathBuf]) {
 
     let mut programs: Vec<(PathBuf, String)> = vec![
         (env::current_exe().unwrap(), "/test".into()),
-        (env!("CARGO_BIN_EXE_fileserver-client").into(), CLIENT.into()),
+        (env!("CARGO_BIN_EXE_holdall-client").into(), CLIENT.into()),
     ];
     for tool in TOOLS {
         let path = output(Command::new("sh").args(["-c", &format!("command -v {tool}")]));

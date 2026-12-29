@@ -18,13 +18,13 @@ from pathlib import Path
 
 NEXTEST = "cargo nextest run --cargo-quiet --fail-fast"
 TESTS = {
-    "core": f"{NEXTEST} -p fileserver-core",
-    "folder": f"{NEXTEST} -p fileserver-client",
-    "power": f"SYSTEM=ext4 SEEDS=10 {NEXTEST} --profile long --run-ignored only -p fileserver-client --test power",
-    "proxy": f"{NEXTEST} --run-ignored only -p fileserver-client --test folder",
-    "server": f"{NEXTEST} -p fileserver-server",
-    "simulator": f"SEEDS=5000 {NEXTEST} -p fileserver-simulator",
-    "storage": f"{NEXTEST} -p fileserver-storage",
+    "core": f"{NEXTEST} -p holdall-core",
+    "folder": f"{NEXTEST} -p holdall-client",
+    "power": f"SYSTEM=ext4 SEEDS=10 {NEXTEST} --profile long --run-ignored only -p holdall-client --test power",
+    "proxy": f"{NEXTEST} --run-ignored only -p holdall-client --test folder",
+    "server": f"{NEXTEST} -p holdall-server",
+    "simulator": f"SEEDS=5000 {NEXTEST} -p holdall-simulator",
+    "storage": f"{NEXTEST} -p holdall-storage",
 }
 HANGS = {"power": 1800}
 

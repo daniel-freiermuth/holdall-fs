@@ -1,9 +1,9 @@
 use crate::cache::{Cache, Item, Place};
 use crate::status::one_line;
-use fileserver_core::client::{ClientState, ClientWrite};
-use fileserver_core::disk::{ClientDisk, Database, Result, Stopped};
-use fileserver_core::protocol::{Content, Id};
-use fileserver_storage::{Contents, Db, Journal, content_name, has_one_name, parse_name};
+use holdall_core::client::{ClientState, ClientWrite};
+use holdall_core::disk::{ClientDisk, Database, Result, Stopped};
+use holdall_core::protocol::{Content, Id};
+use holdall_storage::{Contents, Db, Journal, content_name, has_one_name, parse_name};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
@@ -433,7 +433,7 @@ mod tests {
     use crate::cache::Policy;
 
     fn disk(test: &str) -> (PathBuf, Disk) {
-        let folder = std::env::temp_dir().join(format!("fileserver-{test}-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("holdall-{test}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         let cache = Arc::new(Cache::new(Policy { max_size: 1000, keep_free: 0 }));
         let disk = Disk::open(&folder, cache).unwrap();

@@ -1,7 +1,7 @@
 //! Lists of nodes must arrive exactly as they were sent.
 
-use fileserver_core::protocol::*;
-use fileserver_simulator::Rng;
+use holdall_core::protocol::*;
+use holdall_simulator::Rng;
 
 fn node(rng: &mut Rng) -> Node {
     fn any(rng: &mut Rng) -> u64 {

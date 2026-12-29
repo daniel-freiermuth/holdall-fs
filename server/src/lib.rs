@@ -30,12 +30,12 @@ use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use disk::Disk;
-use fileserver_core::disk::{Database, ServerLists};
-use fileserver_core::parts;
-use fileserver_core::protocol::{
+use holdall_core::disk::{Database, ServerLists};
+use holdall_core::parts;
+use holdall_core::protocol::{
     self as protocol, Envelope, Id, LONGEST_WAIT, PROTOCOL, PROTOCOL_HEADER, ReadRequest, Reply, Seq, WaitRequest,
 };
-use fileserver_core::server::{Limits, Server};
+use holdall_core::server::{Limits, Server};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -189,7 +189,7 @@ mod tests {
 
     #[test]
     fn a_crashed_request_does_not_stop_the_others() {
-        let folder = std::env::temp_dir().join(format!("fileserver-crash-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("holdall-crash-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         let mut disk = Disk::open(&folder).unwrap();
         let id = disk.identity().unwrap();

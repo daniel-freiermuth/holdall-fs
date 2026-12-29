@@ -1,10 +1,10 @@
 //! The databases in memory: simple enough to be obviously right.
 
-use fileserver_core::client::{ClientState, ClientWrite};
-use fileserver_core::disk::{ClientLists, ServerLists};
-use fileserver_core::places::Places;
-use fileserver_core::protocol::{ChangeId, Content, Node, NodeId, Outcome, Seq};
-use fileserver_core::server::{ServerState, ServerWrite};
+use holdall_core::client::{ClientState, ClientWrite};
+use holdall_core::disk::{ClientLists, ServerLists};
+use holdall_core::places::Places;
+use holdall_core::protocol::{ChangeId, Content, Node, NodeId, Outcome, Seq};
+use holdall_core::server::{ServerState, ServerWrite};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub trait Tables: Clone + Default {

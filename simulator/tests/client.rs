@@ -1,11 +1,11 @@
 //! Situations that are too rare to rely on random runs.
 
-use fileserver_core::client::{Client, Limits, Recovered};
-use fileserver_core::disk::Database;
-use fileserver_core::protocol::{
+use holdall_core::client::{Client, Limits, Recovered};
+use holdall_core::disk::Database;
+use holdall_core::protocol::{
     Action, Attributes, Change, Content, Kind, Node, NodeId, Outcome, ROOT, Request, Response, Seq,
 };
-use fileserver_simulator::{ClientTables, Crash, Rng, SimDisk};
+use holdall_simulator::{ClientTables, Crash, Rng, SimDisk};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 

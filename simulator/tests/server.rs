@@ -1,9 +1,9 @@
 //! Exact rules of the server that random sequences rarely or never reach.
 
-use fileserver_core::disk::{Database, ServerLists};
-use fileserver_core::protocol::*;
-use fileserver_core::server::{Limits, Server};
-use fileserver_simulator::{ServerTables, SimDisk};
+use holdall_core::disk::{Database, ServerLists};
+use holdall_core::protocol::*;
+use holdall_core::server::{Limits, Server};
+use holdall_simulator::{ServerTables, SimDisk};
 
 const PART: u64 = 5;
 const SERVER: Id = [9; 16];

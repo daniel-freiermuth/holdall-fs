@@ -3,14 +3,14 @@
 //! `formats/` contains a sample of each format, written by the version that
 //! introduced it. They are never changed. If a test fails here, the stored data
 //! has changed: add a step to `UPGRADES`, then write samples of the new format
-//! with `cargo test -p fileserver-storage --test formats write -- --ignored`.
+//! with `cargo test -p holdall-storage --test formats write -- --ignored`.
 
-use fileserver_core::client::{ClientWrite, Record, Recovery};
-use fileserver_core::disk::{ClientLists, ServerLists};
-use fileserver_core::protocol::*;
-use fileserver_core::server::ServerWrite;
-use fileserver_simulator::{ClientTables, ServerTables, Tables};
-use fileserver_storage::Db;
+use holdall_core::client::{ClientWrite, Record, Recovery};
+use holdall_core::disk::{ClientLists, ServerLists};
+use holdall_core::protocol::*;
+use holdall_core::server::ServerWrite;
+use holdall_simulator::{ClientTables, ServerTables, Tables};
+use holdall_storage::Db;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -180,7 +180,7 @@ fn schema(path: &Path) -> Vec<String> {
     all
 }
 
-fn new_schema<W: fileserver_storage::Write>(side: &str) -> Vec<String> {
+fn new_schema<W: holdall_storage::Write>(side: &str) -> Vec<String> {
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{side}-schema.db"));
     let _ = fs::remove_file(&path);
     drop(Db::<W>::open(&path).unwrap());

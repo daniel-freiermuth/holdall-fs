@@ -5,8 +5,8 @@
 
 use crate::disk::Disk;
 use crate::files::{Shared, State};
-use fileserver_core::client::{Client, Record};
-use fileserver_core::protocol::{Halt, NodeId, ROOT, Refusal};
+use holdall_core::client::{Client, Record};
+use holdall_core::protocol::{Halt, NodeId, ROOT, Refusal};
 use std::fmt::Write;
 use std::fs::{self, File};
 use std::io::{self, Read, Write as _};

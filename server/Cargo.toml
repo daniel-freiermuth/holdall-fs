@@ -1,5 +1,5 @@
 [package]
-name = "fileserver-server"
+name = "holdall-server"
 version.workspace = true
 edition.workspace = true
 publish = false
@@ -8,8 +8,8 @@ publish = false
 workspace = true
 
 [dependencies]
-fileserver-core = { workspace = true }
-fileserver-storage = { workspace = true }
+holdall-core = { workspace = true }
+holdall-storage = { workspace = true }
 axum = { workspace = true }
 blake3 = { workspace = true }
 clap = { workspace = true }
@@ -19,4 +19,4 @@ tokio = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]
-fileserver-simulator = { path = "../simulator" }
+holdall-simulator = { path = "../simulator" }

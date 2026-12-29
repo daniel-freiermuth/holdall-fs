@@ -1,12 +1,12 @@
 //! Partly downloaded content through crashes and power cuts.
 
-use fileserver_core::parts::{Parts, PartsDisk, save, save_and_free};
-use fileserver_simulator::Rng;
+use holdall_core::parts::{Parts, PartsDisk, save, save_and_free};
+use holdall_simulator::Rng;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 const COUNT: u64 = 20;
-const SIZE: u64 = COUNT * fileserver_core::parts::PART;
+const SIZE: u64 = COUNT * holdall_core::parts::PART;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Error {

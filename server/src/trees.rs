@@ -2,9 +2,9 @@
 //!
 //! They only save time: a missing or damaged one is calculated again.
 
-use fileserver_core::parts::{Hash, PART, is_part, part_len, proof};
-use fileserver_core::protocol::{Content, Part};
-use fileserver_storage::{create_new, hash_tree};
+use holdall_core::parts::{Hash, PART, is_part, part_len, proof};
+use holdall_core::protocol::{Content, Part};
+use holdall_storage::{create_new, hash_tree};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
@@ -80,7 +80,7 @@ mod tests {
 
     #[test]
     fn hashes_that_cannot_be_saved_are_still_used() {
-        let folder = std::env::temp_dir().join(format!("fileserver-trees-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("holdall-trees-{}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         let trees = Trees::open(folder.join("trees")).unwrap();
         let bytes: Vec<u8> = (0..PART * 2 + 7).map(|n| (n % 251) as u8).collect();

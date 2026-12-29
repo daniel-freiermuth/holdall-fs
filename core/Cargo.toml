@@ -1,5 +1,5 @@
 [package]
-name = "fileserver-core"
+name = "holdall-core"
 version.workspace = true
 edition.workspace = true
 publish = false

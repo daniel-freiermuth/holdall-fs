@@ -2,7 +2,7 @@
 //! request, so removing a line takes effect at once.
 
 use crate::disk::create_folder;
-use fileserver_storage::create_new;
+use holdall_storage::create_new;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -75,7 +75,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn folder(name: &str) -> PathBuf {
-        let folder = std::env::temp_dir().join(format!("fileserver-{name}-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("holdall-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         folder
     }

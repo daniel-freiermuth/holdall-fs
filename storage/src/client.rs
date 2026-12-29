@@ -1,8 +1,8 @@
 use crate::database::{Db, Upgrade, Write, put, remove};
 use crate::nodes;
-use fileserver_core::client::{ClientState, ClientWrite};
-use fileserver_core::disk::ClientLists;
-use fileserver_core::protocol::{Content, Node, NodeId};
+use holdall_core::client::{ClientState, ClientWrite};
+use holdall_core::disk::ClientLists;
+use holdall_core::protocol::{Content, Node, NodeId};
 use rusqlite::Connection;
 use std::collections::BTreeSet;
 

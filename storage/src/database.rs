@@ -1,6 +1,6 @@
 use crate::contents::create_new;
 use crate::nodes;
-use fileserver_core::protocol::Id;
+use holdall_core::protocol::Id;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Serialize, de::DeserializeOwned};
 use std::fs::{self, File};
@@ -407,7 +407,7 @@ mod tests {
     stored!(Failing, String, &[to_text, |db| db.execute_batch("this is not SQL")]);
 
     fn old(name: &str) -> PathBuf {
-        let folder = std::env::temp_dir().join(format!("fileserver-{name}-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("holdall-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir(&folder).unwrap();
         let path = folder.join("test.db");

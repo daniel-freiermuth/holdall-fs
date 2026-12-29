@@ -1,7 +1,7 @@
 use crate::Rng;
 use crate::tables::{ClientTables, ServerTables, Tables};
-use fileserver_core::disk::{ClientDisk, Database, Result, ServerDisk, Stopped};
-use fileserver_core::protocol::Content;
+use holdall_core::disk::{ClientDisk, Database, Result, ServerDisk, Stopped};
+use holdall_core::protocol::Content;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

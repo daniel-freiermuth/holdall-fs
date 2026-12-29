@@ -20,13 +20,13 @@ test:
 
 # Before every milestone and after changes to `core`: many random sequences.
 simulate seeds="100000" real="50":
-    SEEDS={{ seeds }} cargo nextest run --profile long -p fileserver-simulator
-    SEEDS={{ real }} cargo nextest run --profile long -p fileserver-client behaves
+    SEEDS={{ seeds }} cargo nextest run --profile long -p holdall-simulator
+    SEEDS={{ real }} cargo nextest run --profile long -p holdall-client behaves
 
 # Looks for the shortest failing runs, which are the easiest to understand, on all
 # processors. After a failure in the simulator, e.g. `just shortest several`.
 shortest test seeds="100000":
-    SEARCH=1 SEEDS={{ seeds }} cargo test --release -p fileserver-simulator --no-fail-fast {{ test }} -- --nocapture
+    SEARCH=1 SEEDS={{ seeds }} cargo test --release -p holdall-simulator --no-fail-fast {{ test }} -- --nocapture
 
 # Finds tests that only fail sometimes, and shows whether one is reliable now,
 # e.g. `just repeat 50 cache`. On GitHub: the workflow "Repeat".
@@ -37,12 +37,12 @@ repeat times="10" *filter:
 # failing disks in a virtual machine. Needs QEMU (package `qemu-system-x86`) or
 # its path in the variable QEMU.
 power seeds="20":
-    SEEDS={{ seeds }} cargo nextest run --profile long --run-ignored only -p fileserver-client --test power --no-capture
+    SEEDS={{ seeds }} cargo nextest run --profile long --run-ignored only -p holdall-client --test power --no-capture
 
 # Before every milestone and after changes to the connection: behind a real
 # reverse proxy. Needs Caddy or its path in the variable CADDY.
 proxy:
-    cargo nextest run --run-ignored only -p fileserver-client -E 'test(proxy)'
+    cargo nextest run --run-ignored only -p holdall-client -E 'test(proxy)'
 
 # Whether they can still be put in. Takes a second.
 planted-fit:
@@ -63,7 +63,7 @@ mutants file seeds="500":
 # Which lines no test reaches. The tests kill programs on purpose, so these
 # count while they run, not only at their end.
 coverage *options="--summary-only":
-    LLVM_PROFILE_FILE_NAME='fileserver-%c%8m.profraw' RUSTFLAGS='-C llvm-args=-runtime-counter-relocation' \
+    LLVM_PROFILE_FILE_NAME='holdall-%c%8m.profraw' RUSTFLAGS='-C llvm-args=-runtime-counter-relocation' \
         cargo llvm-cov nextest --workspace {{ options }}
 
 # What GitHub asks of every pull request: tests that reach all changed lines and

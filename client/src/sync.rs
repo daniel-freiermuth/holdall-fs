@@ -3,8 +3,8 @@
 use crate::files::{BREAK, LONGEST_TURN, Shared};
 use crate::remote::FIRST_REST;
 use crate::status::{self, halted};
-use fileserver_core::client::Unknown;
-use fileserver_core::protocol::{Envelope, Halt, LONGEST_WAIT, Reply, Request, Response, Seq};
+use holdall_core::client::Unknown;
+use holdall_core::protocol::{Envelope, Halt, LONGEST_WAIT, Reply, Request, Response, Seq};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -263,7 +263,7 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fileserver_core::protocol::{Action, Change, ChangeId, Content, ROOT};
+    use holdall_core::protocol::{Action, Change, ChangeId, Content, ROOT};
 
     #[test]
     fn messages_have_a_limited_size() {

@@ -1,8 +1,8 @@
 //! Sends nonsense over a real connection. The server may refuse it, but must
 //! neither fail itself nor stop serving others.
 
-use fileserver_core::protocol::*;
-use fileserver_simulator::Rng;
+use holdall_core::protocol::*;
+use holdall_simulator::Rng;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
@@ -57,7 +57,7 @@ fn requests(rng: &mut Rng) -> Vec<Request> {
 fn nonsense_never_makes_the_server_fail() {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("hostile");
     let _ = std::fs::remove_dir_all(&folder);
-    let token = fileserver_server::devices::add(&folder, "hostile").unwrap();
+    let token = holdall_server::devices::add(&folder, "hostile").unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -65,7 +65,7 @@ fn nonsense_never_makes_the_server_fail() {
     let served = folder.clone();
     runtime.spawn(async move {
         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-        fileserver_server::serve(&served, listener).await.unwrap();
+        holdall_server::serve(&served, listener).await.unwrap();
     });
 
     let mut rng = Rng::new(1);

@@ -1,8 +1,8 @@
 use crate::trees::Trees;
-use fileserver_core::disk::{Database, Result, ServerDisk, Stopped};
-use fileserver_core::protocol::{Content, Id};
-use fileserver_core::server::{ServerState, ServerWrite};
-use fileserver_storage::{Contents, Db, hash_tree};
+use holdall_core::disk::{Database, Result, ServerDisk, Stopped};
+use holdall_core::protocol::{Content, Id};
+use holdall_core::server::{ServerState, ServerWrite};
+use holdall_storage::{Contents, Db, hash_tree};
 use std::fs::{self, DirBuilder, File, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileExt, PermissionsExt};
@@ -122,7 +122,7 @@ mod tests {
 
     #[test]
     fn only_intact_uploads_are_stored() {
-        let folder = std::env::temp_dir().join(format!("fileserver-uploads-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("holdall-uploads-{}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         let mut disk = Disk::open(&folder).unwrap();
         let content = Content::of(b"0123456789");

@@ -3,11 +3,11 @@
 //!
 //! `SEEDS=100000` runs more sequences, `SEED=42` repeats one.
 
-use fileserver_core::client::Client;
-use fileserver_core::disk::{Database, ServerLists};
-use fileserver_core::protocol::*;
-use fileserver_core::server::{Limits, Server};
-use fileserver_simulator::{ClientTables, Rng, ServerTables, SimDisk, client_limits, for_each_seed};
+use holdall_core::client::Client;
+use holdall_core::disk::{Database, ServerLists};
+use holdall_core::protocol::*;
+use holdall_core::server::{Limits, Server};
+use holdall_simulator::{ClientTables, Rng, ServerTables, SimDisk, client_limits, for_each_seed};
 use std::collections::{BTreeMap, BTreeSet};
 
 const HONEST: u32 = 1;

@@ -3,9 +3,9 @@
 use super::disk::{BLOCK, Disk, Refuse};
 use super::model::{Item, Model, Op, Tree, contents, differences, read_tree};
 use super::vm::CLIENT;
-use fileserver_simulator::Rng;
-use fileserver_storage::{Contents, has_one_name, hash_file};
 use fuser::BackgroundSession;
+use holdall_simulator::Rng;
+use holdall_storage::{Contents, has_one_name, hash_file};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -17,7 +17,7 @@ use std::{fs, io};
 
 /// Not our fault.
 pub(crate) const BROKEN: &str = "the file system itself is broken, see number 61 in the backlog";
-pub(crate) const SERVE: &str = "FILESERVER_TEST_SERVE";
+pub(crate) const SERVE: &str = "HOLDALL_TEST_SERVE";
 
 fn run(program: &str, args: &[&str]) -> Result<String, String> {
     let out = Command::new(program).args(args).output().unwrap_or_else(|e| panic!("{program}: {e}"));
@@ -163,7 +163,7 @@ impl World {
         let server = Machine::new("server", system);
         let laptop = Machine::new("laptop", system);
         for device in ["laptop", "other"] {
-            let token = fileserver_server::devices::add(&server.folder.join("data"), device).unwrap();
+            let token = holdall_server::devices::add(&server.folder.join("data"), device).unwrap();
             fs::write(format!("/tmp/{device}.token"), token).unwrap();
         }
         let files = PathBuf::from("/tmp/files");
@@ -196,11 +196,11 @@ impl World {
     }
 
     fn print_records(&self) -> io::Result<()> {
-        use fileserver_core::disk::ClientLists;
+        use holdall_core::disk::ClientLists;
         for name in ["client.db", "client.db-wal"] {
             fs::copy(self.laptop.folder.join("data").join(name), Path::new("/tmp").join(name))?;
         }
-        let db = fileserver_storage::Db::<fileserver_core::client::ClientWrite>::open(Path::new("/tmp/client.db"))?;
+        let db = holdall_storage::Db::<holdall_core::client::ClientWrite>::open(Path::new("/tmp/client.db"))?;
         let state = db.load()?;
         println!("--- records, position {:?}, recovery {:?}", state.reached, state.recovery);
         for (id, record) in &state.records {

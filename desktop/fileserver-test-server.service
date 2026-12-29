@@ -2,7 +2,7 @@
 Description=File server, test version
 
 [Service]
-ExecStart=%h/.local/share/fileserver-test/bin/fileserver-server --data %h/.local/share/fileserver-test/server serve --listen 127.0.0.1:7071
+ExecStart=%h/.local/share/fileserver-test/bin/holdall-server --data %h/.local/share/fileserver-test/server serve --listen 127.0.0.1:7071
 Restart=on-failure
 RestartSec=2
 

@@ -1,7 +1,7 @@
 //! Files and folders as rows with columns, so that SQLite can search them.
 
 use crate::database::must;
-use fileserver_core::protocol::{Attributes, Content, Kind, Node, NodeId};
+use holdall_core::protocol::{Attributes, Content, Kind, Node, NodeId};
 use rusqlite::{Connection, Params, Row, params};
 use std::collections::BTreeSet;
 

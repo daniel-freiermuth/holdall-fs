@@ -28,11 +28,11 @@ enum Command {
 async fn main() -> io::Result<()> {
     let args = Args::parse();
     match args.command {
-        Command::AddDevice { name } => println!("{}", fileserver_server::devices::add(&args.data, &name)?),
+        Command::AddDevice { name } => println!("{}", holdall_server::devices::add(&args.data, &name)?),
         Command::Serve { listen } => {
             let listener = tokio::net::TcpListener::bind(listen).await?;
             eprintln!("listening on {}", listener.local_addr()?);
-            fileserver_server::serve(&args.data, listener).await?;
+            holdall_server::serve(&args.data, listener).await?;
         }
     }
     Ok(())

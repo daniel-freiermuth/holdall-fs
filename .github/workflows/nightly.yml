@@ -31,13 +31,13 @@ jobs:
         include:
           - name: simulation
             seeds: 1500000
-            run: cargo nextest run --profile long --cargo-profile release -p fileserver-simulator --test simulation --test hostile
+            run: cargo nextest run --profile long --cargo-profile release -p holdall-simulator --test simulation --test hostile
           - name: restore
             seeds: 1500000
-            run: cargo nextest run --profile long --cargo-profile release -p fileserver-simulator --test restore
+            run: cargo nextest run --profile long --cargo-profile release -p holdall-simulator --test restore
           - name: real programs
             seeds: 150
-            run: cargo nextest run --profile long -p fileserver-client behaves
+            run: cargo nextest run --profile long -p holdall-client behaves
           - name: power cuts, ext4
             seeds: 40
             system: ext4

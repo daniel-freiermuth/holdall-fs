@@ -332,7 +332,7 @@ Asking the client separately about every file made `ls -l` slow. Listing a folde
 | `ls -l`, 10,000 files | 823 ms | 56 ms |
 | `find -size`, 400 folders with 10,000 files | 1,090 ms | 118 ms |
 
-`cargo test --release -p fileserver-client --test folder listing -- --ignored --nocapture --exact` measures it again.
+`cargo test --release -p holdall-client --test folder listing -- --ignored --nocapture --exact` measures it again.
 
 ### Millions of files
 
@@ -616,9 +616,9 @@ This is also how we check the tests themselves: a mistake planted on purpose mus
 #### Working with it
 
 ```sh
-cargo test -p fileserver-simulator                      # 1,000 runs of each kind
-SEEDS=100000 cargo test -p fileserver-simulator         # more of them
-SEED=42 cargo test -p fileserver-simulator --test simulation three -- --nocapture
+cargo test -p holdall-simulator                      # 1,000 runs of each kind
+SEEDS=100000 cargo test -p holdall-simulator         # more of them
+SEED=42 cargo test -p holdall-simulator --test simulation three -- --nocapture
 ```
 
 The last command repeats one run of the test whose name contains `three`, and prints every step. A failing test names its seeds, the shortest runs first. `just shortest three` tries 100,000 on all processors to find an even shorter one, which saves the most time. The usual way to a fix: read the log backwards from the failure, find the first step where something is wrong, correct it, and run many seeds again.

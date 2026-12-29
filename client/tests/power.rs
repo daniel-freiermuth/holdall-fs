@@ -11,11 +11,11 @@ mod power {
     pub(crate) mod vm;
 }
 
-use fileserver_core::client::ClientWrite;
-use fileserver_core::disk::ClientLists;
-use fileserver_core::protocol::{Attributes, Content, Kind, Node, NodeId, ROOT};
-use fileserver_simulator::Rng;
-use fileserver_storage::{Contents, Db};
+use holdall_core::client::ClientWrite;
+use holdall_core::disk::ClientLists;
+use holdall_core::protocol::{Attributes, Content, Kind, Node, NodeId, ROOT};
+use holdall_simulator::Rng;
+use holdall_storage::{Contents, Db};
 use power::disk::Refuse;
 use power::machine::{BROKEN, Machine, World};
 use power::vm;
@@ -29,7 +29,7 @@ fn server_process() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:7070").await.unwrap();
-        fileserver_server::serve(Path::new(&folder), listener).await.unwrap();
+        holdall_server::serve(Path::new(&folder), listener).await.unwrap();
     });
 }
 

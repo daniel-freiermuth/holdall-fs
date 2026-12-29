@@ -1,5 +1,5 @@
 [package]
-name = "fileserver-simulator"
+name = "holdall-simulator"
 version.workspace = true
 edition.workspace = true
 publish = false
@@ -8,4 +8,4 @@ publish = false
 workspace = true
 
 [dependencies]
-fileserver-core = { workspace = true }
+holdall-core = { workspace = true }

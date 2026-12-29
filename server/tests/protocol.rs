@@ -1,6 +1,6 @@
 //! Notices changes to the messages between client and server.
 
-use fileserver_core::protocol::*;
+use holdall_core::protocol::*;
 
 const NODE: NodeId = NodeId { device: 300, number: 7 };
 const CONTENT: Content = Content { hash: [5; 32], size: 1_000 };

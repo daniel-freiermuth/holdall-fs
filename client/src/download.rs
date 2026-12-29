@@ -2,10 +2,10 @@
 
 use crate::cache::LEFT_BY_DOWNLOADS;
 use crate::files::{Shared, State, errno};
-use fileserver_core::parts::{PART, Parts, PartsDisk, count, is_part, save, save_and_free};
-use fileserver_core::protocol::{Content, NodeId, ReadRequest};
-use fileserver_storage::create_new;
 use fuser::Errno;
+use holdall_core::parts::{PART, Parts, PartsDisk, count, is_part, save, save_and_free};
+use holdall_core::protocol::{Content, NodeId, ReadRequest};
+use holdall_storage::create_new;
 use rustix::fs::FallocateFlags;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -393,7 +393,7 @@ mod tests {
 
     /// The first half is here.
     fn download(test: &str) -> Download {
-        let path = std::env::temp_dir().join(format!("fileserver-{test}-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("holdall-{test}-{}", std::process::id()));
         let file = File::options().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
         file.set_len(COUNT * PART).unwrap();
         fs::remove_file(&path).unwrap();

@@ -422,72 +422,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
-name = "fileserver-client"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "clap",
- "ctrlc",
- "fileserver-core",
- "fileserver-server",
- "fileserver-simulator",
- "fileserver-storage",
- "fuser",
- "libc",
- "postcard",
- "reqwest",
- "rustix",
- "rustls",
- "tokio",
- "zstd",
-]
-
-[[package]]
-name = "fileserver-core"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "serde",
-]
-
-[[package]]
-name = "fileserver-server"
-version = "0.1.0"
-dependencies = [
- "axum",
- "blake3",
- "clap",
- "fileserver-core",
- "fileserver-simulator",
- "fileserver-storage",
- "getrandom 0.4.4",
- "postcard",
- "tokio",
- "zstd",
-]
-
-[[package]]
-name = "fileserver-simulator"
-version = "0.1.0"
-dependencies = [
- "fileserver-core",
-]
-
-[[package]]
-name = "fileserver-storage"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "fileserver-core",
- "fileserver-simulator",
- "getrandom 0.4.4",
- "postcard",
- "rusqlite",
- "rustix",
- "serde",
-]
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -629,6 +563,72 @@ name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
+
+[[package]]
+name = "holdall-client"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "ctrlc",
+ "fuser",
+ "holdall-core",
+ "holdall-server",
+ "holdall-simulator",
+ "holdall-storage",
+ "libc",
+ "postcard",
+ "reqwest",
+ "rustix",
+ "rustls",
+ "tokio",
+ "zstd",
+]
+
+[[package]]
+name = "holdall-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
+]
+
+[[package]]
+name = "holdall-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "blake3",
+ "clap",
+ "getrandom 0.4.4",
+ "holdall-core",
+ "holdall-simulator",
+ "holdall-storage",
+ "postcard",
+ "tokio",
+ "zstd",
+]
+
+[[package]]
+name = "holdall-simulator"
+version = "0.1.0"
+dependencies = [
+ "holdall-core",
+]
+
+[[package]]
+name = "holdall-storage"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "getrandom 0.4.4",
+ "holdall-core",
+ "holdall-simulator",
+ "postcard",
+ "rusqlite",
+ "rustix",
+ "serde",
+]
 
 [[package]]
 name = "http"

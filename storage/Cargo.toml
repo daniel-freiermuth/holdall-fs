@@ -1,5 +1,5 @@
 [package]
-name = "fileserver-storage"
+name = "holdall-storage"
 version.workspace = true
 edition.workspace = true
 publish = false
@@ -8,7 +8,7 @@ publish = false
 workspace = true
 
 [dependencies]
-fileserver-core = { workspace = true }
+holdall-core = { workspace = true }
 blake3 = { workspace = true }
 getrandom = { workspace = true }
 postcard = { workspace = true }
@@ -17,4 +17,4 @@ rustix = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]
-fileserver-simulator = { path = "../simulator" }
+holdall-simulator = { path = "../simulator" }

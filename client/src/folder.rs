@@ -1,14 +1,14 @@
 //! Connects the kernel to `Shared`. The only place that uses `fuser`.
 
 use crate::files::{OpenFile, Shared, State, errno, now};
-use fileserver_core::client::View;
-use fileserver_core::protocol::{Attributes, Kind, ROOT};
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, InitFlags, KernelConfig,
     LockOwner, Mode, MountOption, OpenAccMode, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
     ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
     SecurityContext, Session, SetAttr, TimeOrNow, WriteFlags,
 };
+use holdall_core::client::View;
+use holdall_core::protocol::{Attributes, Kind, ROOT};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::io;
@@ -624,8 +624,8 @@ fn remove_leftover(mountpoint: &Path) -> io::Result<()> {
 pub fn mount(shared: Arc<Shared>, mountpoint: &Path, mounted: impl FnOnce(Box<dyn FnMut() + Send>)) -> io::Result<()> {
     let mut config = fuser::Config::default();
     config.mount_options = vec![
-        MountOption::FSName("fileserver".into()),
-        MountOption::Subtype("fileserver".into()),
+        MountOption::FSName("holdall".into()),
+        MountOption::Subtype("holdall".into()),
         MountOption::DefaultPermissions,
         MountOption::AutoUnmount,
         MountOption::NoDev,

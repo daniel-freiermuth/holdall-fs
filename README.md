@@ -1,4 +1,6 @@
-# File server
+# holdall-fs
+
+**All your files on your server, as if they were on your disk.** Like Hilbert's hotel: always full, always room for one more.
 
 A central file server for a small group of people. On Linux, its files appear as a normal folder: everything is visible, content is downloaded when a program reads it, and changes are uploaded in the background.
 
@@ -28,22 +30,22 @@ cargo build --release
 Start the server. It only listens on this machine unless told otherwise with `--listen`.
 
 ```sh
-target/release/fileserver-server --data /tmp/fileserver/server add-device laptop > /tmp/fileserver-token
-target/release/fileserver-server --data /tmp/fileserver/server serve
+target/release/holdall-server --data /tmp/holdall/server add-device laptop > /tmp/holdall-token
+target/release/holdall-server --data /tmp/holdall/server serve
 ```
 
 Then the client, in another terminal:
 
 ```sh
-mkdir -p /tmp/fileserver/files
-target/release/fileserver-client --data /tmp/fileserver/laptop mount --server http://127.0.0.1:7070 --token-file /tmp/fileserver-token /tmp/fileserver/files
+mkdir -p /tmp/holdall/files
+target/release/holdall-client --data /tmp/holdall/laptop mount --server http://127.0.0.1:7070 --token-file /tmp/holdall-token /tmp/holdall/files
 ```
 
-`/tmp/fileserver/files` is the folder to work with. In a third terminal:
+`/tmp/holdall/files` is the folder to work with. In a third terminal:
 
 ```sh
-echo hello > /tmp/fileserver/files/hello.txt
-target/release/fileserver-client --data /tmp/fileserver/laptop status
+echo hello > /tmp/holdall/files/hello.txt
+target/release/holdall-client --data /tmp/holdall/laptop status
 ```
 
 The status says whether everything is safely on the server. If so, its exit code is 0, for use in scripts. Ctrl+C ends client and server; pending changes are kept and continue with the next start.
@@ -104,13 +106,13 @@ No test needs special rights; those with a real folder use `unshare`. `SEEDS=100
 The measurements with 3 million files need 2 GB of free space:
 
 ```sh
-cargo test --release -p fileserver-client --test folder millions -- --ignored --nocapture
+cargo test --release -p holdall-client --test folder millions -- --ignored --nocapture
 ```
 
 Copying in, uploading and deleting a million files needs about 5 GB and an hour. `FILES=100000` in front takes a few minutes:
 
 ```sh
-cargo test --release -p fileserver-client --test folder a_million -- --ignored --nocapture
+cargo test --release -p holdall-client --test folder a_million -- --ignored --nocapture
 ```
 
 ## Where things are

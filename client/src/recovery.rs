@@ -4,8 +4,8 @@
 //! from the cache back to the pending content.
 
 use crate::files::{Shared, State};
-use fileserver_core::client::Recovered;
-use fileserver_core::protocol::{Content, NodeId};
+use holdall_core::client::Recovered;
+use holdall_core::protocol::{Content, NodeId};
 use std::collections::BTreeMap;
 use std::io;
 

@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use fileserver_client::{Policy, Remote, Shared, ask_status, mount, parse_size};
+use holdall_client::{Policy, Remote, Shared, ask_status, mount, parse_size};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;

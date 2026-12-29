@@ -5,7 +5,7 @@ After=fileserver-test-server.service
 StartLimitIntervalSec=0
 
 [Service]
-ExecStart=%h/.local/share/fileserver-test/bin/fileserver-client --data %h/.local/share/fileserver-test/laptop mount --server http://127.0.0.1:7071 --token-file %h/.local/share/fileserver-test/token --cache-size 300M --keep-free 1G %h/Fileserver-Test
+ExecStart=%h/.local/share/fileserver-test/bin/holdall-client --data %h/.local/share/fileserver-test/laptop mount --server http://127.0.0.1:7071 --token-file %h/.local/share/fileserver-test/token --cache-size 300M --keep-free 1G %h/Fileserver-Test
 Restart=on-failure
 RestartSec=2
 

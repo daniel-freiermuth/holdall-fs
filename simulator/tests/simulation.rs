@@ -1,7 +1,7 @@
 //! `SEEDS=100000 cargo test` runs more sequences, `SEED=42` repeats one and
 //! prints every step. How this works: "The simulator" in design.md.
 
-use fileserver_simulator::{Config, Stats, for_each_seed, run};
+use holdall_simulator::{Config, Stats, for_each_seed, run};
 
 fn check(name: &str, config: Config) {
     let mut total = Stats::default();

@@ -1,7 +1,7 @@
 test_tool = "nextest"
 # The simulator checks the decisions in `core`. Only the real programs use the
 # server's folder with all its parts, so the client's tests are needed as well.
-test_package = ["fileserver-core", "fileserver-storage", "fileserver-server", "fileserver-simulator", "fileserver-client"]
+test_package = ["holdall-core", "holdall-storage", "holdall-server", "holdall-simulator", "holdall-client"]
 # The first test that notices it is enough.
 additional_cargo_test_args = ["--max-fail=1:immediate"]
 # All tests take a minute, but `cargo mutants` only measures a few of them.

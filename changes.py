@@ -118,7 +118,7 @@ def in_changes(base):
 
 def mutants(where, shard=None):
     folder, output = copy(), TARGET / "mutants"
-    chosen = [*where, *(f"--package=fileserver-{package}" for package in TRIED)]
+    chosen = [*where, *(f"--package=holdall-{package}" for package in TRIED)]
     chosen += ["--shard", shard] if shard else []
     listed = subprocess.run(["cargo", "mutants", "--list", *chosen], cwd=folder, check=True, capture_output=True, text=True)
     if not listed.stdout.strip():

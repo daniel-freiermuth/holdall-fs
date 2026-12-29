@@ -1,11 +1,11 @@
 //! SQLite must answer exactly like the simple tables that the simulator uses.
 
-use fileserver_core::client::ClientWrite;
-use fileserver_core::disk::{ClientLists, ServerLists};
-use fileserver_core::protocol::*;
-use fileserver_core::server::ServerWrite;
-use fileserver_simulator::{ClientTables, Rng, ServerTables, Tables};
-use fileserver_storage::Db;
+use holdall_core::client::ClientWrite;
+use holdall_core::disk::{ClientLists, ServerLists};
+use holdall_core::protocol::*;
+use holdall_core::server::ServerWrite;
+use holdall_simulator::{ClientTables, Rng, ServerTables, Tables};
+use holdall_storage::Db;
 use std::path::{Path, PathBuf};
 
 /// SQLite has its own ideas about some of these.

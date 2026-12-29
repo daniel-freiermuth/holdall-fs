@@ -4,7 +4,7 @@
 //! the server has. Pending changes are elsewhere and can't be reached from here.
 
 use crate::files::{Shared, State};
-use fileserver_core::protocol::Content;
+use holdall_core::protocol::Content;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicI64, Ordering};

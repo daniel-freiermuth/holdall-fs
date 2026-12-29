@@ -1,5 +1,5 @@
 use crate::network::Network;
-use fileserver_core::protocol::{
+use holdall_core::protocol::{
     Envelope, LONGEST_WAIT, PROTOCOL, PROTOCOL_HEADER, Part, ReadRequest, Reply, Seq, WaitRequest,
 };
 use reqwest::redirect::Policy;

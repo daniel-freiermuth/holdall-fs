@@ -3,10 +3,10 @@
 //! Every test runs in its own namespace, so it needs no special rights and
 //! leaves no mounts behind. `SEED=42` repeats one random run.
 
-use fileserver_core::protocol::{Attributes, Content, Kind, Node, NodeId, PROTOCOL, PROTOCOL_HEADER, ROOT};
-use fileserver_core::server::ServerWrite;
-use fileserver_simulator::Rng;
-use fileserver_storage::Db;
+use holdall_core::protocol::{Attributes, Content, Kind, Node, NodeId, PROTOCOL, PROTOCOL_HEADER, ROOT};
+use holdall_core::server::ServerWrite;
+use holdall_simulator::Rng;
+use holdall_storage::Db;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -21,8 +21,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-const INSIDE: &str = "FILESERVER_TEST_INSIDE";
-const SERVE: &str = "FILESERVER_TEST_SERVE";
+const INSIDE: &str = "HOLDALL_TEST_INSIDE";
+const SERVE: &str = "HOLDALL_TEST_SERVE";
 
 /// Runs the calling test again inside a namespace. Returns true there.
 fn isolated(test: &str) -> bool {
@@ -48,7 +48,7 @@ fn server_process() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:7070").await.unwrap();
-        fileserver_server::serve(Path::new(&folder), listener).await.unwrap();
+        holdall_server::serve(Path::new(&folder), listener).await.unwrap();
     });
 }
 
@@ -108,9 +108,9 @@ impl World {
     fn command(&self, client: &str) -> Command {
         let token = self.root.join(format!("{client}.token"));
         if !token.exists() {
-            fs::write(&token, fileserver_server::devices::add(&self.root.join("server"), client).unwrap()).unwrap();
+            fs::write(&token, holdall_server::devices::add(&self.root.join("server"), client).unwrap()).unwrap();
         }
-        let program = env!("CARGO_BIN_EXE_fileserver-client");
+        let program = env!("CARGO_BIN_EXE_holdall-client");
         let mut command = self.network.as_ref().map_or_else(|| Command::new(program), |n| n.command(program));
         if let Some(certificate) = &self.certificate {
             command.env("SSL_CERT_FILE", certificate);
@@ -161,7 +161,7 @@ impl World {
     }
 
     fn status(&self, client: &str) -> String {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fileserver-client"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_holdall-client"));
         let output = command.arg("--data").arg(self.data(client)).arg("status").output().unwrap();
         let text = String::from_utf8(output.stdout).unwrap();
         assert_eq!(output.status.success(), text.ends_with("All safe\n"), "{text}");
@@ -1148,7 +1148,7 @@ fn millions_of_files_over_the_internet() {
     println!("complete list after {seconds:.0} s, {} MB", bytes.load(Ordering::Relaxed) / 1_000_000);
 }
 
-/// Measures instead of testing. `cargo test --release -p fileserver-client
+/// Measures instead of testing. `cargo test --release -p holdall-client
 /// --test folder millions -- --ignored --nocapture`
 #[test]
 #[ignore = "takes minutes and only measures"]
@@ -2035,7 +2035,7 @@ fn other_versions_say_so_and_change_nothing() {
     world.wait_until_safe("one");
 
     // The server refuses other clients, whatever they send.
-    for header in ["", "fileserver-protocol: 999\r\n", "fileserver-protocol: x\r\n"] {
+    for header in ["", "holdall-protocol: 999\r\n", "holdall-protocol: x\r\n"] {
         let mut connection = TcpStream::connect("127.0.0.1:7070").unwrap();
         let request =
             format!("POST /exchange HTTP/1.1\r\nHost: x\r\n{header}Content-Length: 3\r\nConnection: close\r\n\r\nabc");
@@ -2265,11 +2265,11 @@ impl World {
 #[test]
 fn the_token_is_never_sent_unencrypted() {
     for url in ["http://192.0.2.1", "http://127.0.0.1.example.com", "http://localhost@example.com", "ftp://localhost"] {
-        let error = fileserver_client::Remote::new(url, "1:abc").err().expect(url);
+        let error = holdall_client::Remote::new(url, "1:abc").err().expect(url);
         assert!(error.to_string().contains("https://"), "{url}: {error}");
     }
     for url in ["https://example.com", "http://127.0.0.1:7070", "http://[::1]:7070", "http://localhost:7070"] {
-        assert!(fileserver_client::Remote::new(url, "1:abc").is_ok(), "{url}");
+        assert!(holdall_client::Remote::new(url, "1:abc").is_ok(), "{url}");
     }
 }
 

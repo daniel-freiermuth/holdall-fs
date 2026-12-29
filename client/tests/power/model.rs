@@ -1,7 +1,7 @@
 //! What a folder must contain, also after a power cut.
 
 use super::disk::{BLOCK, MARK};
-use fileserver_simulator::Rng;
+use holdall_simulator::Rng;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{self, File};

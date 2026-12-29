@@ -1,5 +1,5 @@
-use fileserver_core::parts::{Hash, PART, TreeBuilder};
-use fileserver_core::protocol::Content;
+use holdall_core::parts::{Hash, PART, TreeBuilder};
+use holdall_core::protocol::Content;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
@@ -274,7 +274,7 @@ mod tests {
 
     #[test]
     fn doubtful_content_gets_a_new_file() {
-        let folder = std::env::temp_dir().join(format!("fileserver-contents-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("holdall-contents-{}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         let contents = Contents::open(folder.join("contents")).unwrap();
         let content = Content::of(b"important");
