@@ -22,7 +22,7 @@ Order of importance: possible data loss, security, what the current milestone ne
 
 ## Inbox
 
-- Three planted bugs depend on timing and are only noticed sometimes: `parts-fetched-while-being-freed` in about one of three runs, `old-sizes-are-remembered` and `parts-vanish-while-reading` in most. A test should hit these moments every time.
+Empty.
 
 ## Now
 

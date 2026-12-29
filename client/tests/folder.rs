@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -623,6 +624,24 @@ fn files_changed_elsewhere_are_never_cut_off() {
             assert!(found == content(round - 1), "round {round}: {} bytes are neither old nor new", found.len());
             assert!(start.elapsed() < Duration::from_secs(20), "the change does not arrive");
         }
+    }
+    // It changes after the kernel has found the file, but before it opens it.
+    // An already found file makes this moment as long as needed.
+    let found = File::options().read(true).custom_flags(libc::O_PATH).open(two.join("file")).unwrap();
+    for round in 13..=15 {
+        // The kernel remembers the size for a second, so it asks now.
+        sleep(Duration::from_millis(1100));
+        assert_eq!(found.metadata().unwrap().len() as usize, content(round - 1).len());
+        save(round);
+        world.wait_until_safe("one");
+        fs::write(one.join(format!("after {round}")), b"").unwrap();
+        wait("the next file", || two.join(format!("after {round}")).exists());
+        let mut file = File::open(format!("/proc/self/fd/{}", found.as_raw_fd())).unwrap();
+        let size = file.metadata().unwrap().len() as usize;
+        let mut bytes = String::new();
+        file.read_to_string(&mut bytes).unwrap();
+        assert!(bytes == content(round), "round {round}: {} bytes are not the new content", bytes.len());
+        assert_eq!(size, bytes.len(), "round {round}: an old size after opening");
     }
     // Also if the file has just been listed and only its details change.
     fs::set_permissions(one.join("file"), fs::Permissions::from_mode(0o755)).unwrap();
