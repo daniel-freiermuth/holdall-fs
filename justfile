@@ -28,6 +28,11 @@ simulate seeds="100000" real="50":
 shortest test seeds="100000":
     SEARCH=1 SEEDS={{ seeds }} cargo test --release -p fileserver-simulator --no-fail-fast {{ test }} -- --nocapture
 
+# Finds tests that only fail sometimes, and shows whether one is reliable now,
+# e.g. `just repeat 50 cache`. On GitHub: the workflow "Repeat".
+repeat times="10" *filter:
+    cargo nextest run --workspace --profile changes --run-ignored all --stress-count {{ times }} {{ filter }}
+
 # Before every milestone and after changes to storage: real power cuts and
 # failing disks in a virtual machine. Needs QEMU (package `qemu-system-x86`) or
 # its path in the variable QEMU.
@@ -50,7 +55,8 @@ planted *names:
     python3 planted/run.py {{ names }}
 
 # Changes the code in many small ways and shows which changes no test notices.
-# Try those again with more seeds before writing a test for them.
+# Try those again with more seeds before writing a test for them. With the tests
+# of all parts, on many machines: the workflow "Mutants" on GitHub.
 mutants file seeds="500":
     SEEDS={{ seeds }} cargo mutants --file {{ file }} --jobs 4 --output target/mutants
 

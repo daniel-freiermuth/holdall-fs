@@ -1,0 +1,36 @@
+name: Repeat
+
+# Finds tests that only fail sometimes, and shows whether one is reliable now.
+# Started by hand:
+# `gh workflow run repeat.yml --ref <branch> -f times=10 -f filter=cache`
+on:
+  workflow_dispatch:
+    inputs:
+      times:
+        description: How often on each of the 8 machines
+        default: "6"
+      filter:
+        description: Part of the names of the tests, empty for all
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  repeat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4, 5, 6, 7, 8]
+    name: machine ${{ matrix.machine }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - env:
+          TIMES: ${{ inputs.times }}
+          FILTER: ${{ inputs.filter }}
+        run: just repeat "$TIMES" "$FILTER"

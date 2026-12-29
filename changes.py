@@ -3,6 +3,8 @@
     changes.py coverage <base>          fails if no test reaches a changed line
     changes.py mutants <base> [<k>/<n>] fails if no test notices a small mistake
                                         in a changed line; <k> starts at 0
+    changes.py file <glob> [<k>/<n>]    the same for all lines of these files,
+                                        however old
 
 Exceptions need a reason. For lines: a comment `Untested: <reason>` directly
 before them. For mistakes: a commented entry in `.cargo/mutants.toml`.
@@ -108,11 +110,15 @@ def copy():
     return folder
 
 
-def mutants(base, shard=None):
-    folder, output = copy(), TARGET / "mutants"
+def in_changes(base):
     changes = TARGET / "changes.diff"
     changes.write_text(diff(base))
-    chosen = ["--in-diff", changes, *(f"--package=fileserver-{package}" for package in TRIED)]
+    return ["--in-diff", changes]
+
+
+def mutants(where, shard=None):
+    folder, output = copy(), TARGET / "mutants"
+    chosen = [*where, *(f"--package=fileserver-{package}" for package in TRIED)]
     chosen += ["--shard", shard] if shard else []
     listed = subprocess.run(["cargo", "mutants", "--list", *chosen], cwd=folder, check=True, capture_output=True, text=True)
     if not listed.stdout.strip():
@@ -149,7 +155,9 @@ if __name__ == "__main__":
         case ["coverage", base]:
             good = coverage(base)
         case ["mutants", base, *shard] if len(shard) < 2:
-            good = mutants(base, *shard)
+            good = mutants(in_changes(base), *shard)
+        case ["file", glob, *shard] if len(shard) < 2:
+            good = mutants(["--file", glob], *shard)
         case _:
             sys.exit(__doc__)
     sys.exit(not good)

@@ -1,0 +1,32 @@
+name: Mutants
+
+# Which small mistakes in whole files no test notices, however old the lines
+# are. Pull requests only look at changed lines. Started by hand:
+# `gh workflow run mutants.yml --ref <branch> -f files='storage/src/*.rs'`
+on:
+  workflow_dispatch:
+    inputs:
+      files:
+        description: Which files, e.g. storage/src/*.rs
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    name: part ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - env:
+          FILES: ${{ inputs.files }}
+        run: python3 changes.py file "$FILES" ${{ matrix.part }}/16

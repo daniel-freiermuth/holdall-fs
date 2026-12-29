@@ -675,7 +675,8 @@ Still missing for this: permissions per user or device, storage limits and resto
 | Every pull request, on GitHub | `just changes` as well: tests reach every changed line, and notice small mistakes in them. There is no percentage to reach: an exception needs a reason, for a line as a comment `// Untested: …` directly before it, for a mistake in `.cargo/mutants.toml` |
 | Every night, on GitHub | Millions of random runs with new numbers, the real programs, power cuts, and newly known security problems of dependencies |
 | Every Saturday, on GitHub | `just planted` with all known bugs |
-| Now and then | `just coverage`: lines no test reaches |
+| When a test fails sometimes, and after fixing it | `just repeat <times> <filter>`, or the workflow Repeat on 8 machines of GitHub. Its slower disks showed mistakes that never appeared here |
+| Now and then | `just coverage`: lines no test reaches. The workflow Mutants on GitHub: small mistakes in whole files, also in old lines |
 
 This can't prove that there are no bugs. It makes them rare, and limits what one of them can damage.
 
