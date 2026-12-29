@@ -8,9 +8,6 @@ additional_cargo_test_args = ["--max-fail=1:immediate"]
 minimum_test_timeout = 400
 exclude_globs = [
     "simulator/**",
-    # Only reads arguments. The tests start the server without it, except for
-    # `just power`, which takes too long here.
-    "server/src/main.rs",
 ]
 exclude_re = [
     # Only a power cut shows that something wasn't synced. `just power` and the
