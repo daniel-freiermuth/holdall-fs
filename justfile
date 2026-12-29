@@ -23,6 +23,11 @@ simulate seeds="100000" real="50":
     SEEDS={{ seeds }} cargo nextest run --profile long -p fileserver-simulator
     SEEDS={{ real }} cargo nextest run --profile long -p fileserver-client behaves
 
+# Looks for the shortest failing runs, which are the easiest to understand, on all
+# processors. After a failure in the simulator, e.g. `just shortest several`.
+shortest test seeds="100000":
+    SEARCH=1 SEEDS={{ seeds }} cargo test --release -p fileserver-simulator --no-fail-fast {{ test }} -- --nocapture
+
 # Before every milestone and after changes to storage: real power cuts and
 # failing disks in a virtual machine. Needs QEMU (package `qemu-system-x86`) or
 # its path in the variable QEMU.

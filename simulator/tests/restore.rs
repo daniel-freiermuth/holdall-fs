@@ -7,9 +7,8 @@ use fileserver_core::client::{Client, Error, Handle, Recovered, Unknown, View};
 use fileserver_core::disk::{ClientLists, Database};
 use fileserver_core::protocol::*;
 use fileserver_core::server::{Limits, Server};
-use fileserver_simulator::{ClientTables, Crash, Rng, ServerTables, SimDisk, client_limits};
+use fileserver_simulator::{ClientTables, Crash, Rng, ServerTables, SimDisk, client_limits, for_each_seed};
 use std::collections::{BTreeMap, BTreeSet};
-use std::panic::catch_unwind;
 
 const PART: u64 = 5;
 const SERVER: Limits = Limits { part_size: PART, feed_nodes: 3 };
@@ -422,31 +421,15 @@ fn run(seed: u64, clients: u32, log: bool) -> Stats {
 }
 
 fn check(name: &str, clients: u32) {
-    let number = |name| std::env::var(name).ok().map(|v: String| v.parse::<u64>().expect("a number"));
-    if let Some(seed) = number("SEED") {
-        println!("{:?}", run(seed, clients, true));
-        return;
-    }
-    let seeds = number("SEEDS").unwrap_or(1_000);
     let mut total = Stats::default();
-    let mut failed = Vec::new();
-    let from = number("FROM").unwrap_or(0);
-    for seed in from..from + seeds {
-        match catch_unwind(|| run(seed, clients, false)) {
-            Ok(s) => {
-                total.restores += s.restores;
-                total.noticed += s.noticed;
-                total.interrupted += s.interrupted;
-                total.recovered += s.recovered;
-                total.conflicts += s.conflicts;
-            }
-            Err(_) => failed.push(seed),
-        }
-        if failed.len() == 5 {
-            break;
-        }
-    }
-    assert!(failed.is_empty(), "{name}: failing seeds {failed:?}");
+    let add = |s: Stats| {
+        total.restores += s.restores;
+        total.noticed += s.noticed;
+        total.interrupted += s.interrupted;
+        total.recovered += s.recovered;
+        total.conflicts += s.conflicts;
+    };
+    let Some(seeds) = for_each_seed(name, 1_000, |seed, log| run(seed, clients, log), add) else { return };
     println!("{name}: {seeds} runs, {total:?}");
     // With one device, nothing changes on the server while it recovers.
     let interrupted = clients == 1 || total.interrupted > 0;

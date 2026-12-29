@@ -7,9 +7,8 @@ use fileserver_core::client::Client;
 use fileserver_core::disk::{Database, ServerLists};
 use fileserver_core::protocol::*;
 use fileserver_core::server::{Limits, Server};
-use fileserver_simulator::{ClientTables, Rng, ServerTables, SimDisk, client_limits};
+use fileserver_simulator::{ClientTables, Rng, ServerTables, SimDisk, client_limits, for_each_seed};
 use std::collections::{BTreeMap, BTreeSet};
-use std::panic::catch_unwind;
 
 const HONEST: u32 = 1;
 const HOSTILE: u32 = 2;
@@ -221,19 +220,5 @@ fn run(seed: u64) {
 
 #[test]
 fn a_hostile_client_breaks_nothing() {
-    let number = |name| std::env::var(name).ok().map(|v: String| v.parse::<u64>().expect("a number"));
-    if let Some(seed) = number("SEED") {
-        return run(seed);
-    }
-    let mut failed = Vec::new();
-    let from = number("FROM").unwrap_or(0);
-    for seed in from..from + number("SEEDS").unwrap_or(2_000) {
-        if catch_unwind(|| run(seed)).is_err() {
-            failed.push(seed);
-        }
-        if failed.len() >= 5 {
-            break;
-        }
-    }
-    assert!(failed.is_empty(), "failing seeds {failed:?}");
+    for_each_seed("hostile client", 2_000, |seed, _| run(seed), |()| ());
 }

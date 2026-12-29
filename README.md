@@ -90,6 +90,7 @@ cargo install --locked cargo-nextest cargo-deny cargo-mutants cargo-llvm-cov
 |---|---|
 | `just check` | Everything needed before a commit: format, lints, dependencies, all tests |
 | `just simulate` | Many random sequences with crashes and lost messages, after changes to `core` |
+| `just shortest <test>` | Looks for the shortest failing run of a simulation, which is the easiest to understand |
 | `just proxy` | The client with a real Caddy, wrong certificates and broken connections, after changes to the connection. Needs Caddy |
 | `just power` | Real power cuts and failing disks in a virtual machine, after changes to anything that writes to a disk. Needs KVM and QEMU (`qemu-system-x86`) |
 | `just planted` | Puts in known bugs one by one and checks that the tests notice them. `just planted saving` only takes those with this name; all take almost two hours and need QEMU and Caddy |

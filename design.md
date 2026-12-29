@@ -620,7 +620,7 @@ SEEDS=100000 cargo test -p fileserver-simulator         # more of them
 SEED=42 cargo test -p fileserver-simulator --test simulation three -- --nocapture
 ```
 
-The last command repeats one run of the test whose name contains `three`, and prints every step. A failing test names its seeds. The usual way to a fix: read the log backwards from the failure, find the first step where something is wrong, correct it, and run many seeds again.
+The last command repeats one run of the test whose name contains `three`, and prints every step. A failing test names its seeds, the shortest runs first. `just shortest three` tries 100,000 on all processors to find an even shorter one, which saves the most time. The usual way to a fix: read the log backwards from the failure, find the first step where something is wrong, correct it, and run many seeds again.
 
 Three more simulations work the same way:
 
