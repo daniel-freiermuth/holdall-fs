@@ -1676,6 +1676,111 @@ fn what_nobody_has_after_a_restore_is_named() {
     world.wait_until_safe("a");
 }
 
+/// The restored server gives the ID of a conflict copy to another one, while a
+/// program has the first one open.
+#[test]
+fn open_files_stay_themselves_after_a_restore() {
+    if !isolated("open_files_stay_themselves_after_a_restore") {
+        return;
+    }
+    let mut world = World::new("reused");
+    let (a, b, c) = (world.start("a"), world.start("b"), world.start("c"));
+    let count = |folder: &Path| fs::read_dir(folder).unwrap().count();
+    let conflict = |world: &mut World, [one, two]: [(&Path, &str); 2]| {
+        world.kill_server();
+        fs::write(one.0.join("file"), one.1).unwrap();
+        fs::write(two.0.join("file"), two.1).unwrap();
+        world.start_server();
+    };
+    fs::write(a.join("file"), "old").unwrap();
+    world.wait_until_safe("a");
+    wait("the file", || b.join("file").exists() && c.join("file").exists());
+    world.back_up_server();
+    conflict(&mut world, [(&a, "from a"), (&b, "from b")]);
+    wait("the copy", || [&a, &b, &c].iter().all(|folder| count(folder) == 2));
+    ["a", "b", "c"].iter().for_each(|client| world.wait_until_safe(client));
+    let names = fs::read_dir(&a).unwrap().map(|e| e.unwrap().file_name());
+    let copy = names.into_iter().find(|name| name != "file").unwrap();
+    let kept = fs::read_to_string(a.join("file")).unwrap();
+    let text = fs::read_to_string(a.join(&copy)).unwrap();
+    // Whoever restores the server first must have the content.
+    assert_eq!([&b, &c].map(|folder| fs::read_to_string(folder.join(&copy)).unwrap()), [&*text, &*text]);
+    assert_eq!([&b, &c].map(|folder| fs::read_to_string(folder.join("file")).unwrap()), [&*kept, &*kept]);
+
+    // Not opened here: whatever this process starts closes the file first, which
+    // waits for the client.
+    let mut writer = Command::new("sh");
+    writer.args(["-c", "exec 3>>\"$0\"; echo; read -r _; printf ', and more' >&3"]).arg(a.join(&copy));
+    let mut writer = writer.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    writer.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
+    let signal = |world: &World, name: &str| {
+        let id = world.clients["a"].id().to_string();
+        assert!(Command::new("kill").args([name, &id]).status().unwrap().success());
+    };
+    signal(&world, "-STOP");
+    world.restore_server();
+    wait("what was lost", || world.status("b").contains("All safe") && world.status("c").contains("All safe"));
+    wait("the copy", || count(&b) == 2 && count(&c) == 2);
+    conflict(&mut world, [(&b, "second from b"), (&c, "second from c")]);
+    wait("another copy", || count(&b) == 3 && count(&c) == 3);
+    ["b", "c"].iter().for_each(|client| world.wait_until_safe(client));
+    signal(&world, "-CONT");
+    // It can't know that others have replaced "file" on purpose since, so its
+    // version of that comes back as well.
+    wait_or("the restored list", || count(&a) == 4 && count(&b) == 4, || world.status("a"));
+    writer.stdin.take().unwrap().write_all(b"\n").unwrap();
+    assert!(writer.wait().unwrap().success());
+
+    ["a", "b", "c"].iter().for_each(|client| world.wait_until_safe(client));
+    let more = format!("{text}, and more");
+    let names = || tree(&b).into_keys().collect::<Vec<_>>();
+    let arrived = || fs::read_to_string(b.join(&copy)).is_ok_and(|text| text == more);
+    wait_or("the open file", arrived, || format!("{:?}", names()));
+    let mut found: Vec<_> = tree(&b).into_keys().map(|path| fs::read_to_string(b.join(path)).unwrap()).collect();
+    found.sort();
+    let mut expected = [&*kept, &*more, "second from b", "second from c"];
+    expected.sort_unstable();
+    assert_eq!(found, expected);
+    assert_same(&a, &b, "after the restore");
+}
+
+#[test]
+fn empty_and_damaged_files_after_a_restore() {
+    if !isolated("empty_and_damaged_files_after_a_restore") {
+        return;
+    }
+    let mut world = World::new("special");
+    let one = world.start("one");
+    fs::write(one.join("old"), "old").unwrap();
+    world.wait_until_safe("one");
+    world.back_up_server();
+    fs::write(one.join("empty"), "").unwrap();
+    world.wait_until_safe("one");
+    let cached = |bytes: &[u8]| {
+        let name = blake3_name(bytes);
+        world.data("one").join("cache").join(&name[..2]).join(format!("{name}.{}", bytes.len()))
+    };
+    // Nobody needs a copy of nothing.
+    let (empty, damaged) = (cached(b""), cached(b"content"));
+    wait("the cached file", || empty.exists());
+    fs::remove_file(empty).unwrap();
+    world.restore_server();
+    let two = world.start("two");
+    wait_or("the empty file", || two.join("empty").exists(), || world.status("one"));
+    world.wait_until_safe("one");
+
+    fs::write(one.join("damaged"), "content").unwrap();
+    world.wait_until_safe("one");
+    wait("the cached file", || damaged.exists());
+    wait("the other device", || two.join("damaged").exists());
+    world.kill("two");
+    fs::write(damaged, "CONTENT").unwrap();
+    world.restore_server();
+    // It must not take the place of the right one.
+    wait_or("the warning", || world.status("one").contains("  damaged\n"), || world.status("one"));
+    assert!(!one.join("damaged").exists() && one.join("empty").exists());
+}
+
 /// The server doesn't know this device any more. Adding it again is enough, with
 /// the same data folder.
 #[test]

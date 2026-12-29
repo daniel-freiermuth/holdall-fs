@@ -42,7 +42,9 @@ pub enum Recovered {
     /// Nothing yet. First, somebody has to find out whether this content is on
     /// this device, and make it pending content if so.
     Needs(Vec<Content>),
-    Done,
+    /// The new IDs of what the server doesn't know any more. It may give the old
+    /// ones to other files, so `resolve` can't be asked.
+    Done(BTreeMap<NodeId, NodeId>),
 }
 
 /// The last change that both histories have in common, or an earlier one. Every
@@ -99,7 +101,9 @@ impl<D: ClientDisk> Client<D> {
     /// Replaces the old list and goes on. `found` says for each content whether
     /// it is pending content now. Syncing it before makes this faster.
     pub fn finish_recovery(&mut self, found: &BTreeMap<Content, bool>) -> Result<Recovered> {
-        let Some(recovery) = self.state.recovery.clone().filter(|r| r.complete) else { return Ok(Recovered::Done) };
+        let Some(recovery) = self.state.recovery.clone().filter(|r| r.complete) else {
+            return Ok(Recovered::Done(BTreeMap::new()));
+        };
         let differences = self.disk.lists().differences();
         let mut plan = Plan {
             client: self,
@@ -149,7 +153,7 @@ impl<D: ClientDisk> Client<D> {
         for to in self.merged.values_mut() {
             *to = ids.get(to).copied().unwrap_or(*to);
         }
-        self.merged.extend(ids);
+        self.merged.extend(ids.iter().map(|(old, new)| (*old, *new)));
         // Whatever exists is itself. After several restores, these could
         // otherwise point at each other.
         let mut merged = std::mem::take(&mut self.merged);
@@ -160,7 +164,7 @@ impl<D: ClientDisk> Client<D> {
         self.loaded.clear();
         self.loading.clear();
         self.names.clear();
-        Ok(Recovered::Done)
+        Ok(Recovered::Done(ids))
     }
 }
 

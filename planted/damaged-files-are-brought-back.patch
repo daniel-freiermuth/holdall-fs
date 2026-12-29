@@ -1,0 +1,15 @@
+Test: folder empty_and_damaged
+
+A restored server gets a damaged file from the cache of a client.
+
+--- a/client/src/recovery.rs
++++ b/client/src/recovery.rs
+@@ -69,7 +69,7 @@
+             }
+             // Reading a large file takes long, so programs can go on meanwhile.
+             let here = pending.is_intact(*content)?
+-                || (self.store.is_intact(*content)? && self.lock().client.disk.move_from_cache(*content)?);
++                || (self.store.is_intact(*content).is_ok() && self.lock().client.disk.move_from_cache(*content)?);
+             found.insert(*content, here);
+         }
+         let here: Vec<Content> = found.iter().filter(|(_, here)| **here).map(|(content, _)| *content).collect();

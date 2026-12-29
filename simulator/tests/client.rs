@@ -168,7 +168,7 @@ fn added_again(server_has: Vec<Node>) -> Client<SimDisk<ClientTables>> {
     let program = client.open(file.id).unwrap();
     client.close(program, b"new".to_vec(), Attributes::default()).unwrap();
     client.handle(feed(0, 5, server_has)).unwrap();
-    assert_eq!(client.finish_recovery(&BTreeMap::new()).unwrap(), Recovered::Done);
+    assert!(matches!(client.finish_recovery(&BTreeMap::new()).unwrap(), Recovered::Done(_)));
     client
 }
 

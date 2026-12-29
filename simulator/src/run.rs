@@ -829,7 +829,7 @@ impl World {
                 let handled = m.client.handle(response).and_then(|()| m.client.finish_recovery(&BTreeMap::new()));
                 match handled {
                     Err(_) => self.crash_client(i, None),
-                    Ok(done) => assert_eq!(done, Recovered::Done, "the server lacks nothing"),
+                    Ok(done) => assert!(matches!(done, Recovered::Done(_)), "the server lacks nothing"),
                 }
             }
         }

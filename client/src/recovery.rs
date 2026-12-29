@@ -5,15 +5,15 @@
 
 use crate::files::{Shared, State};
 use fileserver_core::client::Recovered;
-use fileserver_core::protocol::Content;
+use fileserver_core::protocol::{Content, NodeId};
 use std::collections::BTreeMap;
 use std::io;
 
 impl State {
     /// Programs that have files open go on with what became of them.
-    fn follow_open_files(&mut self) {
-        for (inode, old, content) in self.open_files() {
-            let node = self.client.resolve(old);
+    fn follow_open_files(&mut self, before: Vec<(u64, NodeId, Option<Content>)>, ids: &BTreeMap<NodeId, NodeId>) {
+        for (inode, old, content) in before {
+            let node = ids.get(&old).copied().unwrap_or(old);
             let Some(view) = self.client.get(node) else { continue };
             if node != old {
                 self.move_inode(old, node, inode);
@@ -39,10 +39,11 @@ impl Shared {
                 // A program may have saved the same content and replaced it.
                 let pending = state.client.disk.pending();
                 found.retain(|content: &Content, here: &mut bool| !*here || pending.path(*content).exists());
+                let open = state.open_files();
                 match state.client.finish_recovery(&found) {
                     Ok(Recovered::Needs(contents)) => contents,
-                    Ok(Recovered::Done) => {
-                        state.follow_open_files();
+                    Ok(Recovered::Done(ids)) => {
+                        state.follow_open_files(open, &ids);
                         break;
                     }
                     Err(_) => {

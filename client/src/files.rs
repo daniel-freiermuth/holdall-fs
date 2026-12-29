@@ -266,7 +266,7 @@ impl State {
     /// With the content its programs see, unless they have changed it since.
     pub fn open_files(&self) -> Vec<(u64, NodeId, Option<Content>)> {
         let files = self.files.iter().filter(|(_, f)| !f.detached);
-        files.map(|(inode, f)| (*inode, f.node, f.content)).collect()
+        files.map(|(inode, f)| (*inode, self.client.resolve(f.node), f.content)).collect()
     }
 
     /// The node has a new ID now. A restored server may give the old one to
