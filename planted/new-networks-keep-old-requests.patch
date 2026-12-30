@@ -7,7 +7,7 @@ Requests that are under way in the old network go on waiting.
 @@ -187,7 +187,7 @@
          let answer = self.runtime.block_on(async {
              tokio::select! {
-                 answer = self.answer(request, used) => answer,
+                 answer = self.answer(request, used, sending, timeout) => answer,
 -                _ = network.changed() => Err(Failure { text: "the network has changed".into(), temporary: true }),
 +                _ = network.wait_for(|()| false) => Err(Failure { text: "the network has changed".into(), temporary: true }),
              }

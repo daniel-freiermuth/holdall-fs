@@ -2803,3 +2803,157 @@ fn a_new_network_behind_a_reverse_proxy_is_used_at_once() {
     network.join(9);
     wait("the connection", || far.read_exact_at(&mut [0], 55_000_000).is_ok());
 }
+
+/// An internet connection to the server, for clients that use port 7171.
+struct BadLine {
+    connections: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl BadLine {
+    /// Each connection ends after so many bytes in one direction.
+    fn new(limit: u64) -> Self {
+        let connections = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:7171").unwrap();
+        let all = connections.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let client = client.unwrap();
+                let Ok(server) = TcpStream::connect("127.0.0.1:7070") else { continue };
+                all.lock().unwrap().push(client.try_clone().unwrap());
+                for (from, to) in [(&client, &server), (&server, &client)] {
+                    let (from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                    std::thread::spawn(move || {
+                        let _ = io::copy(&mut from.take(limit), &mut to);
+                        let _ = to.shutdown(Shutdown::Both);
+                    });
+                }
+            }
+        });
+        Self { connections }
+    }
+
+    /// Ends all connections, as routers do.
+    fn cut(&self) {
+        for connection in self.connections.lock().unwrap().drain(..) {
+            let _ = connection.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// The kernel loses and delays real packets from now on, so TCP does what it
+/// does on the road. Both directions are like `quality`, in the words of
+/// `tc-netem`.
+fn degrade_line(quality: &str) {
+    // Packets as on the internet, not of 64 KB.
+    run(Command::new("ip").args(["link", "set", "lo", "mtu", "1500", "gso_max_segs", "1"]));
+    tc("qdisc add dev lo root handle 1: prio bands 3 priomap 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2");
+    for (band, side) in [(1, "dport"), (2, "sport")] {
+        tc(&format!("qdisc add dev lo parent 1:{band} handle 1{band}: netem {quality}"));
+        tc(&format!("filter add dev lo parent 1: protocol ip u32 match ip {side} 7171 0xffff flowid 1:{band}"));
+    }
+}
+
+fn change_line(quality: &str) {
+    for band in [1, 2] {
+        tc(&format!("qdisc change dev lo parent 1:{band} handle 1{band}: netem {quality}"));
+    }
+}
+
+fn tc(words: &str) {
+    run(Command::new("tc").args(words.split(' ')));
+}
+
+/// What was sent at once is lost, so it must not be too much.
+#[test]
+fn large_files_arrive_although_connections_break_early() {
+    if !isolated("large_files_arrive_although_connections_break_early") {
+        return;
+    }
+    let mut world = World::new("break-early");
+    let home = world.start("home");
+    let _bad = BadLine::new(600_000);
+    world.url = "http://127.0.0.1:7171".into();
+    let road = world.start("road");
+    for (n, (from, to)) in [(&road, &home), (&home, &road)].into_iter().enumerate() {
+        let (name, bytes) = (format!("file {n}"), noise(n as u64, 5_000_000));
+        fs::write(from.join(&name), &bytes).unwrap();
+        wait("the file", || to.join(&name).exists());
+        assert!(fs::read(to.join(&name)).unwrap() == bytes);
+    }
+}
+
+/// Two devices work together: one at home, one on the road, where packets get
+/// lost, connections end, and sometimes nothing arrives for a while.
+#[test]
+#[ignore = "takes two minutes per seed, see `just road`"]
+fn everything_arrives_over_bad_connections() {
+    if !isolated("everything_arrives_over_bad_connections") {
+        return;
+    }
+    const LINE: &str = "delay 25ms 5ms loss 2% rate 8mbit";
+    let number = |name, usual| std::env::var(name).map_or(usual, |n| n.parse::<u64>().unwrap());
+    let seeds = match std::env::var("SEED") {
+        Ok(seed) => vec![seed.parse().unwrap()],
+        Err(_) => (number("FROM", 0)..).take(number("SEEDS", 1) as usize).collect(),
+    };
+    let bad = BadLine::new(u64::MAX);
+    degrade_line(LINE);
+    for seed in seeds {
+        println!("seed {seed}");
+        let mut world = World::new(&format!("bad-connections-{seed}"));
+        let home = world.start("home");
+        world.url = "http://127.0.0.1:7171".into();
+        let road = world.start("road");
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut rng = Rng::new(seed);
+                while !done.load(Ordering::Relaxed) {
+                    sleep(Duration::from_millis(500 + rng.below(4000) as u64));
+                    if rng.percent(50) {
+                        bad.cut();
+                    } else {
+                        change_line("loss 100%");
+                        sleep(Duration::from_millis(rng.below(9000) as u64));
+                        change_line(LINE);
+                    }
+                }
+            });
+            let mut rng = Rng::new(seed);
+            for step in 0..12 {
+                let (from, to) = if rng.percent(50) { (&home, &road) } else { (&road, &home) };
+                let (count, size) = [(1, 100), (100, 2_000), (1, 300_000), (1, 1_500_000)][rng.below(4)];
+                let what = format!("seed {seed}, step {step}, {count} files with {size} bytes");
+                let folder = format!("folder {}", rng.below(4));
+                let files: Vec<_> = (0..count)
+                    .map(|n| (format!("{folder}/{n}"), noise(seed * 1_000_000 + step * 1000 + n, size)))
+                    .collect();
+                let start = Instant::now();
+                fs::create_dir_all(from.join(&folder)).unwrap();
+                for (name, bytes) in &files {
+                    fs::write(from.join(name), bytes).unwrap();
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "saving waits for the network: {what}");
+                for (name, bytes) in &files {
+                    loop {
+                        let begin = Instant::now();
+                        let read = fs::read(to.join(name));
+                        assert!(begin.elapsed() < Duration::from_secs(60), "a program hangs: {what}");
+                        match read {
+                            Ok(read) if read == *bytes => break,
+                            Err(e) if e.kind() != io::ErrorKind::NotFound => panic!("{e}: {what}"),
+                            _ => {}
+                        }
+                        assert!(start.elapsed() < Duration::from_secs(120), "{what}: {}", world.status("road"));
+                        sleep(Duration::from_millis(20));
+                    }
+                }
+                println!("  {what}: arrived after {:.1} s", start.elapsed().as_secs_f64());
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        world.wait_until_safe("home");
+        world.wait_until_safe("road");
+        assert_same(&home, &road, "at the end");
+    }
+}

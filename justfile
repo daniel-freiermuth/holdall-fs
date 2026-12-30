@@ -39,6 +39,11 @@ repeat times="10" *filter:
 power seeds="20":
     SEEDS={{ seeds }} cargo nextest run --profile long --run-ignored only -p holdall-client --test power --no-capture
 
+# Before every milestone and after changes to the connection: lost packets,
+# interruptions and 1 MB/s. Takes about two minutes per seed.
+road seeds="10":
+    SEEDS={{ seeds }} cargo nextest run --profile long --run-ignored only -p holdall-client -E 'test(over_bad_connections)' --no-capture
+
 # Before every milestone and after changes to the connection: behind a real
 # reverse proxy. Needs Caddy or its path in the variable CADDY.
 proxy:

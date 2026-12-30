@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 82.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 83.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -30,11 +30,6 @@ Nothing in progress.
 
 ## Next
 
-### 20. Bad connections with real processes
-
-- **Why:** delay, lost packets and 1 MB/s are normal on the road, but so far mostly simulated. Mistakes in how connections are used only show with the real programs.
-- **Done when:** a test runs server and client with such a connection between them, also one that breaks again and again. Nothing is lost, everything arrives, and programs never hang without an error.
-
 ### 63. Several programs that write the same open file one after the other
 
 - **Why:** in `(first; second) > file`, the half-written state becomes a version on this device when the first program ends. It isn't uploaded before the file is closed or open for 10 minutes, but a crash at that moment would leave it in place of the old version.
@@ -45,14 +40,19 @@ Nothing in progress.
 - **Why:** symbolic links are common, for example in project folders, and can't be created in the folder. `chmod 600` seems to succeed but has no effect.
 - **Done when:** we have decided what to support, symbolic links work on all devices, and everything else gives a clear error instead of seeming to succeed.
 
+### 14. Priorities
+
+- **Why:** everything shares the connection equally. At 1 MB/s, opening another file right after playing a movie took 2 s. At 10 KB/s, a download delays changes from others by up to 15 s.
+- **Done when:** opening a file comes first, then lists and small changes, then large uploads and what is read ahead. Lower ones still use what is left. Measured with `BadLine` in the tests, before and after.
+
 ## Later
 
 ### Milestone 2: pending changes
 
 - **13. Upload only changed parts** of large files.
-- **14. Priorities:** opened files before bulk transfers. Also for parts read ahead: at 1 MB/s, opening another file right after playing a movie took 2 s.
 - **19. Instant moving and copying inside the folder.** Moving already is, except between shared folders later. Copies could reuse the content instead of reading and storing it again.
 - **60. Full speed on a gigabit connection:** at least 80 MB/s for large files in both directions, as in the requirements. So far only measured on one machine, without a real network. Many small files are number 18.
+- **82. Lost packets slow uploads down.** With 2% of them lost, 50 ms and 1 MB/s, uploads only reached a quarter of the speed and downloads half. Uploads use one connection, and TCP takes every loss for a jam. Several connections would help, as for downloads; so would BBR instead of Cubic, a setting of the system. Measure both.
 - **76. Deleted files are still uploaded** if their upload has begun while they were open. Nothing is wrong afterwards, but for a large file it wastes time and space.
 - **78. Fast `fsync` without instant copies.** On ext4, the first write after an `fsync` still copies the whole file (see `design.md`, section 3.3). With 1 GB, that takes about as long as writing it.
 - **21. Config file and proper command line**, e.g. with `clap`.
@@ -112,7 +112,6 @@ Nothing in progress.
 
 ## Ideas
 
-- **39. `turmoil`** to simulate the network with the real client and server code. It works with `tokio` only, but our client uses blocking connections and threads. Decide with number 20, or if the client moves to `tokio`.
 - **65. Shorten failing runs automatically**, as `proptest` does: leave out steps as long as the failure stays. Our simulator only prints the whole run. Its steps depend on each other through one random number, so they would first have to become a list.
 - **40. OAuth** or another external login. Is it worth it for five users?
 - **45. Server also accepts the previous protocol**, so clients can be updated a bit later. Until they are, they can't open files that aren't cached. Worth it before the trial or with a phone app, not while the protocol still changes often.

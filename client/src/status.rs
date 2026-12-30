@@ -5,6 +5,7 @@
 
 use crate::disk::Disk;
 use crate::files::{Shared, State};
+use crate::remote::BUSY;
 use holdall_core::client::{Client, Record};
 use holdall_core::protocol::{Halt, NodeId, ROOT, Refusal};
 use std::fmt::Write;
@@ -85,6 +86,14 @@ fn describe_open(client: &Client<Disk>, id: NodeId, uploaded: Option<SystemTime>
     }
 }
 
+fn connection(problem: Option<&str>) -> String {
+    match problem {
+        None => "Connected\n".into(),
+        Some(BUSY) => "Connected, but very slowly\n".into(),
+        Some(problem) => format!("Not connected: {problem}\n"),
+    }
+}
+
 fn status(state: &mut State) -> Status {
     if state.repair().is_err() {
         // What is in memory may differ from what is on the disk.
@@ -103,10 +112,7 @@ fn status(state: &mut State) -> Status {
     let unclear = refused + recovered.len() + missing.len();
 
     let mut out = String::new();
-    let _ = match &state.problem {
-        Some(problem) => writeln!(out, "Not connected: {problem}"),
-        None => writeln!(out, "Connected"),
-    };
+    out.push_str(&connection(state.problem.as_deref()));
     if !client.state().listed {
         out.push_str("Still loading the file list; opened folders come first\n");
     }
@@ -194,4 +200,16 @@ pub fn ask(folder: &Path) -> io::Result<Option<Status>> {
     // Without an answer, it has just ended.
     let Some((safe, text)) = answer.split_first() else { return Ok(None) };
     Ok(Some(Status { safe: *safe == 1, text: String::from_utf8_lossy(text).into_owned() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_connection_is_not_called_a_lost_one() {
+        assert_eq!(connection(None), "Connected\n");
+        assert_eq!(connection(Some(BUSY)), "Connected, but very slowly\n");
+        assert_eq!(connection(Some("offline")), "Not connected: offline\n");
+    }
 }

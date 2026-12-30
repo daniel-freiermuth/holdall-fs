@@ -15,6 +15,7 @@ use tokio::sync::watch;
 /// Uncompressed. Real ones have a few MB.
 const MAX_REPLY: u64 = 256 * 1024 * 1024;
 
+/// Without any progress. The complete request may take longer.
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// A connection can break without a sign, e.g. after changing networks. It is
 /// given up when nothing we send arrives for `NO_ANSWER`. An unused one is
@@ -29,6 +30,8 @@ const PATIENCE: Duration = Duration::from_secs(30);
 /// After losing the connection or finding a new network. Then more and more.
 pub(crate) const FIRST_REST: Duration = Duration::from_millis(100);
 const LONGEST_REST: Duration = Duration::from_secs(1);
+/// Something else arrives at the same time.
+pub(crate) const BUSY: &str = "the connection is very slow";
 
 /// Whoever reads the token on its way can use it. So it's only sent encrypted,
 /// or to this machine.
@@ -51,6 +54,7 @@ fn explain(error: &reqwest::Error) -> String {
     if error.is_connect() { "offline".into() } else { error.to_string() }
 }
 
+#[derive(Debug)]
 struct Failure {
     text: String,
     /// Whether the server wasn't reached, which may change at any time.
@@ -85,6 +89,8 @@ pub struct Remote {
     networks: watch::Sender<()>,
     /// Without a connection: how long reading waits for one.
     patient_until: Mutex<Option<Instant>>,
+    /// When something has arrived from the server.
+    heard: Mutex<Option<Instant>>,
 }
 
 /// `Client` keeps unused connections and uses them again.
@@ -95,7 +101,7 @@ fn new_client(encrypted: bool) -> io::Result<Client> {
         http = http.tls_certs_only([]);
     }
     http.redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(10))
         .tcp_keepalive(SILENCE)
         .tcp_keepalive_interval(TEST_AGAIN)
         .tcp_keepalive_retries(2)
@@ -121,6 +127,7 @@ impl Remote {
             networks: watch::Sender::new(()),
             // Nobody knows yet whether there is a connection at all.
             patient_until: Mutex::new(Some(Instant::now())),
+            heard: Mutex::new(None),
         })
     }
 
@@ -158,6 +165,12 @@ impl Remote {
         self.patient_until.lock().unwrap_or_else(PoisonError::into_inner).is_none_or(|until| Instant::now() < until)
     }
 
+    /// Whether the connection works, though maybe not for everything at once.
+    fn hears(&self) -> bool {
+        let heard = *self.heard.lock().unwrap_or_else(PoisonError::into_inner);
+        heard.is_some_and(|at| at.elapsed() < NO_ANSWER)
+    }
+
     fn client(&self) -> (u64, Client) {
         self.http.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
@@ -183,10 +196,13 @@ impl Remote {
         let mut network = self.networks.subscribe();
         let (used, http) = self.client();
         let request = http.post(format!("{}/{path}", self.url)).bearer_auth(&self.token);
-        let request = request.header(PROTOCOL_HEADER, PROTOCOL).body(body).timeout(timeout);
+        // Nobody tells how much of it has arrived, so it may take as long as with
+        // 1000 bytes per second.
+        let sending = Duration::from_millis(body.len() as u64);
+        let request = request.header(PROTOCOL_HEADER, PROTOCOL).body(body);
         let answer = self.runtime.block_on(async {
             tokio::select! {
-                answer = self.answer(request, used) => answer,
+                answer = self.answer(request, used, sending, timeout) => answer,
                 _ = network.changed() => Err(Failure { text: "the network has changed".into(), temporary: true }),
             }
         });
@@ -194,14 +210,25 @@ impl Remote {
         answer
     }
 
-    async fn answer(&self, request: RequestBuilder, used: u64) -> Result<Vec<u8>, Failure> {
+    async fn answer(
+        &self,
+        request: RequestBuilder,
+        used: u64,
+        sending: Duration,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, Failure> {
         let failed = |e: reqwest::Error| {
             if !e.is_connect() {
                 self.forget_connections(used);
             }
-            Failure { text: explain(&e), temporary: true }
+            Failure { text: if self.hears() { BUSY.into() } else { explain(&e) }, temporary: true }
         };
-        let response = request.send().await.map_err(failed)?;
+        let too_long = |_| {
+            self.forget_connections(used);
+            Failure { text: if self.hears() { BUSY } else { "the server doesn't answer" }.into(), temporary: true }
+        };
+        let response = tokio::time::timeout(sending + timeout, request.send()).await;
+        let mut response = response.map_err(too_long)?.map_err(failed)?;
         if let Some(server) = response.remote_addr() {
             self.network.reached(server);
         }
@@ -216,7 +243,17 @@ impl Remote {
             None => return Err("this address doesn't answer like a file server".into()),
         }
         match response.status() {
-            StatusCode::OK => Ok(response.bytes().await.map_err(failed)?.into()),
+            StatusCode::OK => {
+                let mut answer = Vec::new();
+                loop {
+                    // The others may have trouble only because this one is busy.
+                    self.note(true);
+                    *self.heard.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+                    let next = tokio::time::timeout(timeout, response.chunk()).await;
+                    let Some(bytes) = next.map_err(too_long)?.map_err(failed)? else { return Ok(answer) };
+                    answer.extend_from_slice(&bytes);
+                }
+            }
             StatusCode::UNAUTHORIZED => Err("the server doesn't accept this device".into()),
             status => Err(format!("the server answered {status}").as_str().into()),
         }
@@ -256,6 +293,9 @@ impl Remote {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::thread;
 
     #[test]
     fn attempts_get_rarer_until_the_network_changes() {
@@ -276,5 +316,60 @@ mod tests {
         remote.rest(&mut retry);
         assert_eq!(retry.pause, first);
         assert!(start.elapsed() < Duration::from_secs(30), "a new network isn't used at once");
+    }
+
+    /// Answers one request with these pieces, each after a pause.
+    fn server(pause: u64, pieces: &'static [&'static str]) -> Remote {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote = Remote::new(&format!("http://{}", listener.local_addr().unwrap()), "1:abc").unwrap();
+        thread::spawn(move || {
+            let mut client = listener.accept().unwrap().0;
+            let mut request = Vec::new();
+            while !request.ends_with(b"end") {
+                let mut some = [0; 1000];
+                let n = client.read(&mut some).unwrap();
+                request.extend_from_slice(&some[..n]);
+            }
+            let length: usize = pieces.iter().map(|p| p.len()).sum();
+            let head = format!("HTTP/1.1 200 OK\r\n{PROTOCOL_HEADER}: {PROTOCOL}\r\ncontent-length: {length}\r\n\r\n");
+            for piece in [head.as_str()].iter().chain(pieces) {
+                thread::sleep(Duration::from_millis(pause));
+                let _ = client.write_all(piece.as_bytes());
+            }
+            thread::sleep(Duration::from_secs(5));
+        });
+        remote
+    }
+
+    const LIMIT: Duration = Duration::from_millis(600);
+
+    #[test]
+    fn slow_answers_arrive_as_long_as_there_is_progress() {
+        let remote = server(250, &["a", "b", "c", "d"]);
+        let answer = remote.post("read", b"end".into(), LIMIT);
+        assert!(answer.is_ok_and(|a| a == b"abcd"));
+        assert!(remote.hears());
+    }
+
+    #[test]
+    fn silence_is_given_up() {
+        for pieces in [&["a", "b"][..], &[]] {
+            let answer = server(1500, pieces).post("read", b"end".into(), LIMIT);
+            let failure = answer.expect_err("the server is silent for too long");
+            assert_eq!(failure.text, "the server doesn't answer");
+            assert!(failure.temporary);
+        }
+        // The head arrives in time, the rest doesn't.
+        let remote = server(500, &["a"]);
+        *remote.heard.lock().unwrap() = Some(Instant::now());
+        let failure = remote.post("read", b"end".into(), Duration::from_millis(100)).expect_err("silent");
+        assert_eq!(failure.text, BUSY);
+    }
+
+    #[test]
+    fn long_requests_may_take_longer() {
+        let mut body = vec![0; 3000];
+        body.extend(b"end");
+        assert!(server(1500, &[]).post("exchange", body, LIMIT).is_ok());
     }
 }

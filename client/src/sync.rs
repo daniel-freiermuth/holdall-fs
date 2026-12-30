@@ -6,13 +6,19 @@ use crate::status::{self, halted};
 use holdall_core::client::Unknown;
 use holdall_core::protocol::{Envelope, Halt, LONGEST_WAIT, Reply, Request, Response, Seq};
 use std::io;
+use std::iter::Peekable;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
+use std::vec::IntoIter;
 
-/// Sent at once; more would be lost when the connection breaks.
+/// Sent at once, because all of it is lost when the connection breaks. The size
+/// follows the connection, so that sending takes about this long.
+const LONGEST_MESSAGE: Duration = Duration::from_secs(3);
 const MAX_BODY: usize = 1024 * 1024;
+/// Enough for one part of a file.
+pub(crate) const MIN_BODY: usize = MAX_BODY / 4 + 1024;
 /// Results handled before looking at the time.
 const PORTION: usize = 20;
 const PAUSE: Duration = Duration::from_secs(1);
@@ -40,19 +46,27 @@ fn in_portions(response: Response) -> Vec<Response> {
     std::iter::from_fn(portion).map(Response::Results).collect()
 }
 
-/// Splits what doesn't fit into one message.
-fn in_messages(requests: Vec<Request>) -> Vec<Vec<Request>> {
-    let (mut messages, mut last, mut bytes) = (Vec::new(), Vec::new(), 0);
-    for request in requests {
-        if bytes + size(&request) > MAX_BODY && !last.is_empty() {
-            messages.push(std::mem::take(&mut last));
-            bytes = 0;
-        }
+/// Takes as much as fits into one message, but at least one request.
+fn next_message(requests: &mut Peekable<IntoIter<Request>>, limit: usize) -> (Vec<Request>, usize) {
+    let mut message: Vec<Request> = requests.next().into_iter().collect();
+    let mut bytes = message.iter().map(size).sum();
+    while let Some(request) = requests.next_if(|r| bytes + size(r) <= limit) {
         bytes += size(&request);
-        last.push(request);
+        message.push(request);
     }
-    messages.push(last);
-    messages
+    (message, bytes)
+}
+
+/// How large the next message may be, after one of `bytes` took so long, or
+/// failed.
+fn next_limit(limit: usize, bytes: usize, took: Option<Duration>) -> usize {
+    match took {
+        None => MIN_BODY,
+        Some(took) if took > LONGEST_MESSAGE => (limit / 2).max(MIN_BODY),
+        // Small ones tell nothing about the connection.
+        Some(took) if took < LONGEST_MESSAGE / 3 && bytes > limit / 2 => (limit * 2).min(MAX_BODY),
+        Some(_) => limit,
+    }
 }
 
 impl Shared {
@@ -142,8 +156,15 @@ impl Shared {
         }
         let busy = requests.len() > 1;
         let mut seq = 0;
-        for message in in_messages(requests) {
-            seq = self.send(message)?;
+        let mut requests = requests.into_iter().peekable();
+        while requests.peek().is_some() {
+            let limit = self.message_limit.load(Ordering::Relaxed);
+            let (message, bytes) = next_message(&mut requests, limit);
+            let start = Instant::now();
+            let sent = self.send(message);
+            let took = sent.is_ok().then(|| start.elapsed());
+            self.message_limit.store(next_limit(limit, bytes, took), Ordering::Relaxed);
+            seq = sent?;
         }
         let client = &self.lock().client;
         Ok((busy || client.can_finish_recovery() || client.cursor() < seq).then_some(pause))
@@ -280,14 +301,39 @@ mod tests {
                 |_| Change { id: ChangeId { device: 1, number: 1 }, node: ROOT, action: Action::Delete { base: 0 } };
             Request::Commit { changes: (0..count).map(change).collect() }
         };
-        let counts = |requests| in_messages(requests).iter().map(Vec::len).collect::<Vec<_>>();
+        let counts = |requests: Vec<Request>| {
+            let mut requests = requests.into_iter().peekable();
+            let mut counts = Vec::new();
+            // Limited, in case it never takes any.
+            while requests.peek().is_some() && counts.len() < 10 {
+                counts.push(next_message(&mut requests, MAX_BODY).0.len());
+            }
+            counts
+        };
         let half = MAX_BODY / 2;
         assert_eq!(counts(vec![part(half - 64), part(half - 64)]), [2]);
         assert_eq!(counts(vec![part(half - 64), part(half - 63)]), [1, 1]);
         assert_eq!(counts(vec![part(half), part(half), part(10)]), [1, 2]);
+        assert_eq!(counts(vec![part(1000), part(1000), part(1000), part(1000)]), [4]);
+        let mut smallest = vec![Request::Feed { since: 1 }, part(256 * 1024)].into_iter().peekable();
+        assert_eq!(next_message(&mut smallest, MIN_BODY).0.len(), 2, "a part always fits");
         assert_eq!(counts(vec![part(half - 64), commit(half / 256)]), [2]);
         assert_eq!(counts(vec![part(half - 64), commit(half / 256 + 1)]), [1, 1]);
         // Too large for any message, so it is sent alone.
         assert_eq!(counts(vec![part(2 * MAX_BODY), part(10)]), [1, 1]);
+    }
+
+    #[test]
+    fn messages_follow_the_connection() {
+        let took = |seconds| Some(Duration::from_secs_f64(seconds));
+        assert_eq!(next_limit(MIN_BODY, MIN_BODY, took(0.9)), 2 * MIN_BODY);
+        assert_eq!(next_limit(MAX_BODY, MAX_BODY, took(0.9)), MAX_BODY);
+        assert_eq!(next_limit(MAX_BODY, MAX_BODY, took(2.0)), MAX_BODY, "it fits");
+        assert_eq!(next_limit(MAX_BODY, MAX_BODY, took(3.0)), MAX_BODY);
+        assert_eq!(next_limit(MAX_BODY, MAX_BODY, took(3.1)), MAX_BODY / 2);
+        assert_eq!(next_limit(MIN_BODY, MIN_BODY, took(1.0)), MIN_BODY);
+        assert_eq!(next_limit(MIN_BODY, MIN_BODY, took(9.0)), MIN_BODY);
+        assert_eq!(next_limit(MIN_BODY, MIN_BODY / 2, took(0.1)), MIN_BODY, "a small one tells nothing");
+        assert_eq!(next_limit(MAX_BODY, 100, None), MIN_BODY);
     }
 }
