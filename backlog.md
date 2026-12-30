@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 79.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 80.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -103,6 +103,7 @@ Nothing in progress.
 - **73. A restored server that lacks very much.** What it lacks is compared in memory and written in one transaction. With hundreds of thousands of such files, the client may need several GB and stand still for a while. Measure first.
 - **71. Deleted files stay in the lists forever,** on client and server. Reading a folder also reads everything that was ever deleted in it. Measure first; the client may only need deleted folders.
 - **38. A folder with 250,000 entries takes 0.65 s to list.** Probably rare.
+- **79. The test behind Caddy fails now and then.** On 2026-12-30, Caddy didn't answer within 30 s in one of the eight parts of a gate on GitHub. 40 runs under heavy load on Daniel's laptop passed. If it happens again, the failure now shows what Caddy has printed.
 
 ### Polishing
 

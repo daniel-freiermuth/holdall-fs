@@ -2573,11 +2573,14 @@ impl World {
             log.display()
         );
         fs::write(&caddyfile, config).unwrap();
+        let messages = self.root.join("caddy.log");
         let mut command = Command::new(std::env::var_os("CADDY").unwrap_or("caddy".into()));
-        command.args(["run", "--adapter", "caddyfile", "--config"]).arg(caddyfile).stderr(Stdio::null());
+        command.args(["run", "--adapter", "caddyfile", "--config"]).arg(caddyfile);
+        command.stderr(File::create(&messages).unwrap());
         self.proxy = Some(command.spawn().expect("Caddy is installed, or its path is in CADDY"));
         self.url = format!("https://{host}:7443");
-        wait("Caddy", || TcpStream::connect((address, 7443)).is_ok());
+        let answers = || TcpStream::connect((address, 7443)).is_ok();
+        wait_or("Caddy", answers, || fs::read_to_string(&messages).unwrap());
     }
 
     fn kill_proxy(&mut self) {
