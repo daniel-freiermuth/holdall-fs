@@ -4,6 +4,7 @@
 //! kernel doesn't say whether that was the last one, but `/proc` does. Programs
 //! that can't be looked at count as if they didn't have the file.
 
+use crate::files::Inode;
 use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 use std::fs;
 use std::io;
@@ -20,14 +21,14 @@ const MOST_LOOKS: usize = 10;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileId {
     pub(crate) device: (u32, u32),
-    pub(crate) inode: u64,
+    pub(crate) inode: Inode,
 }
 
 impl FileId {
     /// Never asks the file system, which may be ours and wait for us.
     pub(crate) fn of(path: &Path) -> io::Result<Self> {
         let found = statx(CWD, path, AtFlags::STATX_DONT_SYNC, StatxFlags::INO)?;
-        Ok(Self { device: (found.stx_dev_major, found.stx_dev_minor), inode: found.stx_ino })
+        Ok(Self { device: (found.stx_dev_major, found.stx_dev_minor), inode: Inode(found.stx_ino) })
     }
 }
 
@@ -140,7 +141,7 @@ mod tests {
     /// It never looks the same twice, so the file may be hidden each time.
     #[test]
     fn programs_that_change_all_the_time_may_have_the_file() {
-        let nobody_has_it = FileId { device: (0, 0), inode: 0 };
+        let nobody_has_it = FileId { device: (0, 0), inode: Inode(0) };
         let process = std::process::id();
         assert!(!can_write(process, nobody_has_it));
         let stop = AtomicBool::new(false);

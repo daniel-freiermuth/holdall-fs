@@ -7,7 +7,7 @@ client takes the open file for that one.
 +++ b/client/src/recovery.rs
 @@ -13,7 +13,7 @@
      /// Programs that have files open go on with what became of them.
-     fn follow_open_files(&mut self, before: Vec<(u64, NodeId, Option<Content>)>, ids: &BTreeMap<NodeId, NodeId>) {
+     fn follow_open_files(&mut self, before: Vec<(Inode, NodeId, Option<Content>)>, ids: &BTreeMap<NodeId, NodeId>) {
          for (inode, old, content) in before {
 -            let node = ids.get(&old).copied().unwrap_or(old);
 +            let node = ids.get(&old).copied().map_or(old, |_| self.client.resolve(old));

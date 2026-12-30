@@ -1,6 +1,6 @@
 //! Connects the kernel to `Shared`. The only place that uses `fuser`.
 
-use crate::files::{OpenFile, Shared, State, errno, now};
+use crate::files::{Created, Inode, OpenFile, Shared, State, UseId, errno, now};
 use crate::programs::FileId;
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, InitFlags, KernelConfig,
@@ -26,8 +26,32 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const TTL: Duration = Duration::from_secs(1);
 const MAX_NAME: usize = 255;
 
+impl From<INodeNo> for Inode {
+    fn from(inode: INodeNo) -> Self {
+        Self(inode.0)
+    }
+}
+
+impl From<Inode> for INodeNo {
+    fn from(inode: Inode) -> Self {
+        Self(inode.0)
+    }
+}
+
+impl From<FileHandle> for UseId {
+    fn from(fh: FileHandle) -> Self {
+        Self(fh.0)
+    }
+}
+
+impl From<UseId> for FileHandle {
+    fn from(fh: UseId) -> Self {
+        Self(fh.0)
+    }
+}
+
 struct Entry {
-    inode: u64,
+    inode: Inode,
     kind: FileType,
     name: String,
     /// Not for `.` and `..`.
@@ -43,7 +67,7 @@ struct Listing {
 #[derive(Default)]
 struct Listings {
     last: u64,
-    open: HashMap<u64, Arc<Listing>>,
+    open: HashMap<FileHandle, Arc<Listing>>,
 }
 
 #[derive(Clone)]
@@ -83,11 +107,11 @@ fn file_type(kind: Kind) -> FileType {
 }
 
 impl Folder {
-    fn attr(&self, inode: u64, kind: Kind, size: u64, attributes: Attributes) -> FileAttr {
+    fn attr(&self, inode: Inode, kind: Kind, size: u64, attributes: Attributes) -> FileAttr {
         let modified = time(attributes.modified);
         let perm = if kind == Kind::Folder || attributes.executable { 0o755 } else { 0o644 };
         FileAttr {
-            ino: INodeNo(inode),
+            ino: inode.into(),
             size,
             blocks: size.div_ceil(512),
             atime: modified,
@@ -105,21 +129,21 @@ impl Folder {
         }
     }
 
-    fn attr_of_open(&self, inode: u64, f: &OpenFile, executable: bool) -> Result<FileAttr, Errno> {
+    fn attr_of_open(&self, inode: Inode, f: &OpenFile, executable: bool) -> Result<FileAttr, Errno> {
         let size = f.file.metadata().map_err(errno)?.size();
         let modified = f.modified.unwrap_or(f.written);
         Ok(self.attr(inode, Kind::File, size, Attributes { modified, executable }))
     }
 
-    fn attr_of(&self, inode: u64, view: &View) -> FileAttr {
+    fn attr_of(&self, inode: Inode, view: &View) -> FileAttr {
         self.attr(inode, view.kind, view.content.map_or(0, |c| c.size), view.attributes)
     }
 
-    fn attr_of_inode(&self, state: &State, inode: u64) -> Result<FileAttr, Errno> {
+    fn attr_of_inode(&self, state: &State, inode: Inode) -> Result<FileAttr, Errno> {
         self.current_attr(state, inode, state.view(inode).as_ref().map_err(|e| *e))
     }
 
-    fn current_attr(&self, state: &State, inode: u64, view: Result<&View, Errno>) -> Result<FileAttr, Errno> {
+    fn current_attr(&self, state: &State, inode: Inode, view: Result<&View, Errno>) -> Result<FileAttr, Errno> {
         match state.open_file(inode) {
             Some(f) if f.differs_from(view.ok().and_then(|v| v.content)) => {
                 let attr = self.attr_of_open(inode, f, view.is_ok_and(|v| v.attributes.executable))?;
@@ -129,7 +153,7 @@ impl Folder {
         }
     }
 
-    fn look_up(&self, parent: u64, name: &OsStr) -> Result<FileAttr, Errno> {
+    fn look_up(&self, parent: Inode, name: &OsStr) -> Result<FileAttr, Errno> {
         let name = text(name)?;
         self.shared.with_folders(|state| {
             let parent = state.node(parent);
@@ -139,7 +163,7 @@ impl Folder {
         })
     }
 
-    fn make_folder(&self, parent: u64, name: &OsStr) -> Result<FileAttr, Errno> {
+    fn make_folder(&self, parent: Inode, name: &OsStr) -> Result<FileAttr, Errno> {
         let name = text(name)?;
         self.shared.with_folders(|state| {
             state.repair()?;
@@ -152,7 +176,7 @@ impl Folder {
         })
     }
 
-    fn remove(&self, parent: u64, name: &OsStr, kind: Kind) -> Result<(), Errno> {
+    fn remove(&self, parent: Inode, name: &OsStr, kind: Kind) -> Result<(), Errno> {
         let name = text(name)?;
         self.shared.with_folders(|state| {
             let parent = state.node(parent);
@@ -162,9 +186,9 @@ impl Folder {
 
     fn move_to(
         &self,
-        parent: u64,
+        parent: Inode,
         name: &OsStr,
-        new_parent: u64,
+        new_parent: Inode,
         new_name: &OsStr,
         flags: RenameFlags,
     ) -> Result<(), Errno> {
@@ -194,7 +218,7 @@ impl Folder {
         }
     }
 
-    fn set(&self, inode: u64, changes: SetAttr, fh: Option<u64>) -> Result<FileAttr, Errno> {
+    fn set(&self, inode: Inode, changes: SetAttr, fh: Option<UseId>) -> Result<FileAttr, Errno> {
         if changes.uid.is_some_and(|u| u != self.uid) || changes.gid.is_some_and(|g| g != self.gid) {
             return Err(Errno::EPERM);
         }
@@ -237,11 +261,11 @@ impl Folder {
         self.attr_of_inode(&state, inode)
     }
 
-    fn list(&self, inode: u64) -> Result<Listing, Errno> {
+    fn list(&self, inode: Inode) -> Result<Listing, Errno> {
         self.shared.with_folders(|state| {
             let folder = state.view(inode)?;
             let parent = if folder.id == ROOT { None } else { state.client.get(folder.parent) };
-            let above = parent.map_or(1, |p| state.inode(&p));
+            let above = parent.map_or(INodeNo::ROOT.into(), |p| state.inode(&p));
             // Two nodes can share a name for a moment; `lookup` decides.
             let mut views: BTreeMap<String, View> = BTreeMap::new();
             for view in state.client.children(folder.id).map_err(|e| state.failed(e))? {
@@ -266,7 +290,7 @@ impl Folder {
 
     fn listing(&self, fh: FileHandle) -> Result<Arc<Listing>, Errno> {
         let listings = self.listings.lock().expect("never held while failing");
-        listings.open.get(&fh.0).cloned().ok_or(Errno::EBADF)
+        listings.open.get(&fh).cloned().ok_or(Errno::EBADF)
     }
 
     /// Until the complete list is known, looking into a folder may have to wait
@@ -314,11 +338,11 @@ impl Filesystem for Folder {
 
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let name = name.to_owned();
-        self.run(move |this| entry(reply, this.look_up(parent.0, &name)));
+        self.run(move |this| entry(reply, this.look_up(parent.into(), &name)));
     }
 
     fn getattr(&self, _: &Request, inode: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
-        let result = self.attr_of_inode(&self.shared.lock(), inode.0);
+        let result = self.attr_of_inode(&self.shared.lock(), inode.into());
         match result {
             Ok(attr) => reply.attr(&TTL, &attr),
             Err(e) => reply.error(e),
@@ -335,7 +359,7 @@ impl Filesystem for Folder {
         reply: ReplyAttr,
     ) {
         let this = self.clone();
-        let work = move || match this.set(inode.0, changes, fh.map(|f| f.0)) {
+        let work = move || match this.set(inode.into(), changes, fh.map(UseId::from)) {
             Ok(attr) => reply.attr(&TTL, &attr),
             Err(e) => reply.error(e),
         };
@@ -355,7 +379,7 @@ impl Filesystem for Folder {
     ) {
         let name = name.to_owned();
         self.run(move |this| {
-            entry(reply, this.make_folder(parent.0, &name));
+            entry(reply, this.make_folder(parent.into(), &name));
             this.shared.changed.notify_all();
         });
     }
@@ -363,7 +387,7 @@ impl Filesystem for Folder {
     fn unlink(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let name = name.to_owned();
         self.run(move |this| {
-            answer(reply, this.remove(parent.0, &name, Kind::File));
+            answer(reply, this.remove(parent.into(), &name, Kind::File));
             this.shared.changed.notify_all();
         });
     }
@@ -371,7 +395,7 @@ impl Filesystem for Folder {
     fn rmdir(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let name = name.to_owned();
         self.run(move |this| {
-            answer(reply, this.remove(parent.0, &name, Kind::Folder));
+            answer(reply, this.remove(parent.into(), &name, Kind::Folder));
             this.shared.changed.notify_all();
         });
     }
@@ -389,7 +413,7 @@ impl Filesystem for Folder {
     ) {
         let (name, new_name) = (name.to_owned(), new_name.to_owned());
         self.run(move |this| {
-            answer(reply, this.move_to(parent.0, &name, new_parent.0, &new_name, flags));
+            answer(reply, this.move_to(parent.into(), &name, new_parent.into(), &new_name, flags));
             this.shared.changed.notify_all();
         });
     }
@@ -399,17 +423,17 @@ impl Filesystem for Folder {
         let empty = flags.0 & libc::O_TRUNC != 0;
         let shared = self.shared.clone();
         let thread = request.pid();
-        let work = move || match shared.open_inode(inode.0, writes, empty) {
+        let work = move || match shared.open_inode(inode.into(), writes, empty) {
             Ok(fh) => {
                 if writes {
                     shared.lock().opened_by(fh, thread);
                 }
-                shared.forget_size(inode.0);
-                reply.opened(FileHandle(fh), FopenFlags::empty());
+                shared.forget_size(inode.into());
+                reply.opened(fh.into(), FopenFlags::empty());
             }
             Err(e) => reply.error(e),
         };
-        if empty || self.shared.is_local(inode.0, writes) { work() } else { elsewhere(work) }
+        if empty || self.shared.is_local(inode.into(), writes) { work() } else { elsewhere(work) }
     }
 
     fn create(
@@ -430,13 +454,13 @@ impl Filesystem for Folder {
         let thread = request.pid();
         self.run(move |this| {
             let created = text(&name).and_then(|name| {
-                this.shared.with_folders(|state| state.create(state.node(parent.0), name, executable))
+                this.shared.with_folders(|state| state.create(state.node(parent.into()), name, executable))
             });
             match created {
-                Ok((view, inode, fh)) => {
+                Ok(Created { view, inode, fh }) => {
                     this.shared.lock().opened_by(fh, thread);
                     let attr = this.attr_of(inode, &view);
-                    reply.created(&TTL, &attr, Generation(0), FileHandle(fh), FopenFlags::empty());
+                    reply.created(&TTL, &attr, Generation(0), fh.into(), FopenFlags::empty());
                 }
                 Err(e) => reply.error(e),
             }
@@ -454,7 +478,7 @@ impl Filesystem for Folder {
         _: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let found = self.shared.lock().used_file(fh.0).map(|f| (f.file.clone(), f.download.clone()));
+        let found = self.shared.lock().used_file(fh.into()).map(|f| (f.file.clone(), f.download.clone()));
         if let Ok((_, Some(download))) = found {
             let shared = self.shared.clone();
             return elsewhere(move || match shared.read(&download, offset, size as usize) {
@@ -492,7 +516,7 @@ impl Filesystem for Folder {
         _: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let result = self.shared.write(fh.0, offset, data, request.pid());
+        let result = self.shared.write(fh.into(), offset, data, request.pid());
         match result {
             Ok(()) => reply.written(data.len() as u32),
             Err(e) => reply.error(e),
@@ -503,7 +527,7 @@ impl Filesystem for Folder {
         let shared = self.shared.clone();
         let thread = request.pid();
         elsewhere(move || {
-            answer(reply, shared.close(fh.0, thread));
+            answer(reply, shared.close(fh.into(), thread));
         });
     }
 
@@ -517,13 +541,13 @@ impl Filesystem for Folder {
         _: bool,
         reply: ReplyEmpty,
     ) {
-        answer(reply, self.shared.release(fh.0));
+        answer(reply, self.shared.release(fh.into()));
     }
 
     fn fsync(&self, _: &Request, _: INodeNo, fh: FileHandle, _: bool, reply: ReplyEmpty) {
         let shared = self.shared.clone();
         elsewhere(move || {
-            answer(reply, shared.save_written(fh.0).and_then(|()| shared.flush()));
+            answer(reply, shared.save_written(fh.into()).and_then(|()| shared.flush()));
         });
     }
 
@@ -532,13 +556,13 @@ impl Filesystem for Folder {
     }
 
     fn opendir(&self, _: &Request, inode: INodeNo, _: OpenFlags, reply: ReplyOpen) {
-        self.run(move |this| match this.list(inode.0) {
+        self.run(move |this| match this.list(inode.into()) {
             Ok(listing) => {
                 let mut listings = this.listings.lock().expect("never held while failing");
                 listings.last += 1;
-                let fh = listings.last;
+                let fh = FileHandle(listings.last);
                 listings.open.insert(fh, Arc::new(listing));
-                reply.opened(FileHandle(fh), FopenFlags::empty());
+                reply.opened(fh, FopenFlags::empty());
             }
             Err(e) => reply.error(e),
         });
@@ -550,7 +574,7 @@ impl Filesystem for Folder {
             Err(e) => return reply.error(e),
         };
         for (i, e) in listing.entries.iter().enumerate().skip(offset as usize) {
-            if reply.add(INodeNo(e.inode), i as u64 + 1, e.kind, &e.name) {
+            if reply.add(e.inode.into(), i as u64 + 1, e.kind, &e.name) {
                 break;
             }
         }
@@ -568,7 +592,7 @@ impl Filesystem for Folder {
             let next = i as u64 + 1;
             let full = match e.attr.filter(|_| current) {
                 Some(attr) => reply.add(next, &e.name, &TTL, &attr, Generation(0)),
-                None => reply.add_without_attr(INodeNo(e.inode), next, e.kind, &e.name),
+                None => reply.add_without_attr(e.inode.into(), next, e.kind, &e.name),
             };
             if full {
                 break;
@@ -578,7 +602,7 @@ impl Filesystem for Folder {
     }
 
     fn releasedir(&self, _: &Request, _: INodeNo, fh: FileHandle, _: OpenFlags, reply: ReplyEmpty) {
-        self.listings.lock().expect("never held while failing").open.remove(&fh.0);
+        self.listings.lock().expect("never held while failing").open.remove(&fh);
         reply.ok();
     }
 

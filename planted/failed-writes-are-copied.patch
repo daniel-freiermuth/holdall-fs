@@ -7,7 +7,7 @@ The disk has lost a part of an open file, and this is uploaded.
 @@ -884,7 +884,7 @@
  
      /// Syncs an open file. A failure is reported only once, so it is noted.
-     fn sync_open(&self, inode: u64, file: &Arc<File>) -> Result<(), Errno> {
+     fn sync_open(&self, inode: Inode, file: &Arc<File>) -> Result<(), Errno> {
 -        file.sync_all().map_err(|e| {
 +        file.sync_all().or(Ok(())).map_err(|e: io::Error| {
              // Untested: only a disk that fails gets here. `just power` has one.
