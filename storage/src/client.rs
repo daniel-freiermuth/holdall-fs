@@ -2,7 +2,7 @@ use crate::database::{Db, Upgrade, Write, put, remove};
 use crate::nodes;
 use holdall_core::client::{ClientState, ClientWrite};
 use holdall_core::disk::ClientLists;
-use holdall_core::protocol::{Content, Node, NodeId};
+use holdall_core::protocol::{Content, Node, NodeId, ROOT};
 use rusqlite::Connection;
 use std::collections::BTreeSet;
 
@@ -93,6 +93,12 @@ impl ClientLists for Db<ClientWrite> {
     fn incoming_named(&self, folder: NodeId, name: &str) -> Vec<Node> {
         let rest = "WHERE parent = ?1 AND name = ?2";
         nodes::select_from(self.connection(), "incoming", rest, (nodes::number(folder), name))
+    }
+
+    fn incoming_copies(&self) -> Vec<Node> {
+        let last = NodeId { device: 0, number: u32::MAX };
+        let range = (nodes::number(ROOT), nodes::number(last));
+        nodes::select_from(self.connection(), "incoming", "WHERE id > ?1 AND id <= ?2", range)
     }
 
     fn differences(&self) -> Vec<(Option<Node>, Option<Node>)> {

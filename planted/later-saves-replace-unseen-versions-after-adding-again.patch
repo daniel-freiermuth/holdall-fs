@@ -1,0 +1,16 @@
+Test: simulator --test client
+
+What was saved after the version that became a conflict copy is lost when the
+device is added again.
+
+--- a/core/src/client/recovery.rs
++++ b/core/src/client/recovery.rs
+@@ -219,7 +219,7 @@
+                             self.create(later);
+                         }
+                     }
+-                    Some(later) => _ = self.records.insert(copy.id, later),
++                    Some(_) => {}
+                     None => {}
+                 }
+                 self.records.insert(*id, record);

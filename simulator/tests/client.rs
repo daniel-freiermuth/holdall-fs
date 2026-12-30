@@ -206,6 +206,183 @@ fn a_device_that_is_added_again_replaces_nothing_unseen() {
     assert!(matches!(change.action, Action::SetContent { base: 0, .. }), "nobody has seen theirs: {change:?}");
 }
 
+/// How a device learns that its version became a conflict copy.
+#[derive(Clone, Copy)]
+enum Learns {
+    FromTheAnswer,
+    /// It is added again before it hears the answer.
+    FromTheList,
+}
+
+const BOTH: [Learns; 2] = [Learns::FromTheAnswer, Learns::FromTheList];
+
+type User = fn(&mut Client<SimDisk<ClientTables>>);
+
+const COPY: NodeId = NodeId { device: 0, number: 1 };
+const CHANGED: Attributes = Attributes { modified: 7, executable: true };
+
+fn file_1() -> Node {
+    node(1, ROOT, Kind::File, 1, false)
+}
+
+fn theirs() -> Node {
+    Node { content: Some(Content::of(b"theirs")), content_version: 2, seq: 2, ..file_1() }
+}
+
+fn conflict_copy() -> Node {
+    Node {
+        id: COPY,
+        name: "File 1 (conflict, device 1)".into(),
+        content: Some(Content::of(b"ours")),
+        content_version: 3,
+        ..node(1, ROOT, Kind::File, 3, false)
+    }
+}
+
+fn save(client: &mut Client<SimDisk<ClientTables>>, bytes: &[u8]) {
+    let program = client.open(id(1)).unwrap();
+    client.close(program, bytes.to_vec(), CHANGED).unwrap();
+}
+
+/// A new version of a file is sent. The server then has `now` and `copy`, and
+/// the user goes on before the device learns that.
+fn after_a_conflict(
+    learns: Learns,
+    now: Node,
+    copy: Node,
+    copy_is_known: bool,
+    user: User,
+) -> Client<SimDisk<ClientTables>> {
+    let (mut client, _) = Client::start(SimDisk::default(), 1, Limits::default()).unwrap();
+    client.handle(feed(0, 1, vec![file_1()])).unwrap();
+    let program = client.open(id(1)).unwrap();
+    client.close(program, b"ours".to_vec(), Attributes::default()).unwrap();
+    client.poll().unwrap(); // Offers the content.
+    client.handle(Response::Missing { content: Content::of(b"ours"), offsets: Vec::new() }).unwrap();
+    let change = sent(&mut client).expect("our version is sent");
+    if copy_is_known {
+        client.handle(feed(1, 3, vec![now.clone(), copy.clone()])).unwrap();
+    }
+    user(&mut client);
+    match learns {
+        Learns::FromTheAnswer => {
+            let outcome = Outcome::Conflict { original: now, copy };
+            client.handle(Response::Results(vec![(change.id, outcome)])).unwrap();
+        }
+        Learns::FromTheList => {
+            client = Client::start(std::mem::take(&mut client.disk), 2, Limits::default()).unwrap().0;
+            client.handle(feed(0, 3, vec![now, copy])).unwrap();
+            assert!(matches!(client.finish_recovery(&BTreeMap::new()).unwrap(), Recovered::Done(_)));
+        }
+    }
+    client
+}
+
+/// What is still sent, and for which file.
+fn sent_after_a_conflict(
+    learns: Learns,
+    now: Node,
+    copy: Node,
+    copy_is_known: bool,
+    user: User,
+) -> Vec<(NodeId, Action)> {
+    let mut client = after_a_conflict(learns, now, copy, copy_is_known, user);
+    for bytes in [b"ours".as_slice(), b"later"] {
+        client.poll().unwrap(); // Offers the content.
+        client.handle(Response::Missing { content: Content::of(bytes), offsets: Vec::new() }).unwrap();
+    }
+    let device = client.device();
+    let requests = client.poll().unwrap().into_iter();
+    let changes = requests.filter_map(|r| if let Request::Commit { changes } = r { Some(changes) } else { None });
+    let changes = changes.flatten().inspect(|c| assert_eq!(c.id.device, device, "the server takes no others"));
+    changes.map(|c| (c.node, c.action)).collect()
+}
+
+#[test]
+fn a_device_that_is_added_again_knows_its_conflict_copies() {
+    let renamed = Node { name: "mine".into(), place_version: 4, ..conflict_copy() };
+    let deleted = Node { deleted: true, ..conflict_copy() };
+    for known in [false, true] {
+        for copy in [conflict_copy(), renamed.clone(), deleted.clone()] {
+            assert_eq!(sent_after_a_conflict(Learns::FromTheList, theirs(), copy, known, |_| {}), []);
+        }
+    }
+}
+
+/// They were meant for our version, not for theirs, which nobody here has seen.
+#[test]
+fn later_changes_follow_a_conflict_copy() {
+    for learns in BOTH {
+        let sent = |user| sent_after_a_conflict(learns, theirs(), conflict_copy(), false, user);
+        let later = Action::SetContent { base: 3, content: Content::of(b"later"), attributes: CHANGED };
+        assert_eq!(sent(|c| save(c, b"later")), [(COPY, later)]);
+        assert_eq!(sent(|c| c.remove(id(1)).unwrap()), [(COPY, Action::Delete { base: 3 })]);
+        let touched = Action::SetAttributes { base: 3, attributes: CHANGED };
+        assert_eq!(sent(|c| c.set_attributes(id(1), CHANGED).unwrap()), [(COPY, touched)]);
+    }
+}
+
+/// Then it is a file like any other: it keeps what the user did with it.
+#[test]
+fn a_conflict_copy_that_was_seen_is_left_alone() {
+    let renamed = (COPY, Action::Move { base: 3, parent: ROOT, name: "mine".into() });
+    for learns in BOTH {
+        let sent = |user| sent_after_a_conflict(learns, theirs(), conflict_copy(), true, user);
+        assert_eq!(sent(|c| c.remove(id(1)).unwrap()), []);
+        let touched = sent(|c| {
+            c.rename(COPY, ROOT, "mine").unwrap();
+            c.set_attributes(id(1), CHANGED).unwrap();
+        });
+        assert_eq!(touched, std::slice::from_ref(&renamed));
+        let saved = sent(|c| {
+            c.rename(COPY, ROOT, "mine").unwrap();
+            save(c, b"later");
+        });
+        let later = Some(Content::of(b"later"));
+        let is_new = |a: &Action| matches!(a, Action::Create { content, .. } if *content == later);
+        assert!(saved.len() == 2 && saved.contains(&renamed) && saved.iter().any(|(_, a)| is_new(a)), "{saved:?}");
+    }
+}
+
+/// The later versions aren't on the disk yet when the answer comes.
+#[test]
+fn a_conflict_copy_keeps_the_newest_intact_version() {
+    let mut found = BTreeSet::new();
+    for seed in 0..50 {
+        let mut client = after_a_conflict(Learns::FromTheAnswer, theirs(), conflict_copy(), false, |c| {
+            save(c, b"later");
+            save(c, b"newest");
+        });
+        client.disk.sync_db().unwrap(); // But not the content.
+        client.disk.crash(Crash::Power, &mut Rng::new(seed));
+        let intact = |bytes: &&[u8]| client.disk.peek(Content::of(bytes)).is_some_and(|b| b == *bytes);
+        let expected = [b"newest".as_slice(), b"later"].into_iter().find(intact).unwrap_or(b"ours");
+        client.restart().unwrap();
+        assert_eq!(client.get(COPY).unwrap().content, Some(Content::of(expected)));
+        found.insert(expected);
+    }
+    assert_eq!(found.len(), 3, "not every case was tried");
+}
+
+/// Nobody has changed the file since, so an equal conflict copy is an older one.
+#[test]
+fn without_a_conflict_a_version_is_sent_again() {
+    let sent = sent_after_a_conflict(Learns::FromTheList, file_1(), conflict_copy(), false, |_| {});
+    assert!(matches!(sent[..], [(_, Action::SetContent { base: 1, .. })]), "{sent:?}");
+}
+
+/// Otherwise our version would never arrive.
+#[test]
+fn other_conflict_copies_do_not_count_as_ours() {
+    let by_others = Node { name: "File 1 (conflict, device 3)".into(), ..conflict_copy() };
+    let other_content = Node { content: Some(Content::of(b"other")), ..conflict_copy() };
+    let older = Node { content_version: 1, place_version: 1, ..conflict_copy() };
+    for copy in [by_others, other_content, older] {
+        let sent = sent_after_a_conflict(Learns::FromTheList, theirs(), copy, false, |_| {});
+        assert!(matches!(sent[..], [(_, Action::SetContent { base: 1, .. })]), "{sent:?}");
+    }
+}
+
 /// The only change in the next messages.
 fn sent(client: &mut Client<SimDisk<ClientTables>>) -> Option<Change> {
     client.poll().unwrap().into_iter().find_map(|request| match request {

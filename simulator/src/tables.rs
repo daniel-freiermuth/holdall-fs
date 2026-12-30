@@ -3,7 +3,7 @@
 use holdall_core::client::{ClientState, ClientWrite};
 use holdall_core::disk::{ClientLists, ServerLists};
 use holdall_core::places::Places;
-use holdall_core::protocol::{ChangeId, Content, Node, NodeId, Outcome, Seq};
+use holdall_core::protocol::{ChangeId, Content, Node, NodeId, Outcome, ROOT, Seq};
 use holdall_core::server::{ServerState, ServerWrite};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -73,6 +73,10 @@ impl ClientLists for ClientTables {
 
     fn incoming_named(&self, folder: NodeId, name: &str) -> Vec<Node> {
         self.incoming.values().filter(|n| n.parent == folder && n.name == name).cloned().collect()
+    }
+
+    fn incoming_copies(&self) -> Vec<Node> {
+        self.incoming.values().filter(|n| n.id.device == 0 && n.id != ROOT).cloned().collect()
     }
 
     fn differences(&self) -> Vec<(Option<Node>, Option<Node>)> {
