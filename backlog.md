@@ -30,11 +30,6 @@ Nothing in progress.
 
 ## Next
 
-### 63. Several programs that write the same open file one after the other
-
-- **Why:** in `(first; second) > file`, the half-written state becomes a version on this device when the first program ends. It isn't uploaded before the file is closed or open for 10 minutes, but a crash at that moment would leave it in place of the old version.
-- **Done when:** a crash at any moment leaves the old version or the finished one in place, and the half-written one is set aside as after other crashes. A test with real programs shows it, and a program that closes its file still knows that it is saved.
-
 ### 22. Symbolic links, hard links, extended attributes, permissions
 
 - **Why:** symbolic links are common, for example in project folders, and can't be created in the folder. `chmod 600` seems to succeed but has no effect.
@@ -45,11 +40,15 @@ Nothing in progress.
 - **Why:** everything shares the connection equally. At 1 MB/s, opening another file right after playing a movie took 2 s. At 10 KB/s, a download delays changes from others by up to 15 s.
 - **Done when:** opening a file comes first, then lists and small changes, then large uploads and what is read ahead. Lower ones still use what is left. Measured with `BadLine` in the tests, before and after.
 
+### 13. Upload only changed parts of large files
+
+- **Why:** a small change in a 1 GB file uploads the whole file again. Over a slow connection that takes hours, and it is why large open files are only uploaded now and then.
+- **Done when:** after a small change in a large file, only the changed parts are sent, and the server still checks the complete content before it accepts it. The random tests over bad connections cover it.
+
 ## Later
 
 ### Milestone 2: pending changes
 
-- **13. Upload only changed parts** of large files.
 - **19. Instant moving and copying inside the folder.** Moving already is, except between shared folders later. Copies could reuse the content instead of reading and storing it again.
 - **60. Full speed on a gigabit connection:** at least 80 MB/s for large files in both directions, as in the requirements. So far only measured on one machine, without a real network. Many small files are number 18.
 - **82. Lost packets slow uploads down.** With 2% of them lost, 50 ms and 1 MB/s, uploads only reached a quarter of the speed and downloads half. Uploads use one connection, and TCP takes every loss for a jam. Several connections would help, as for downloads; so would BBR instead of Cubic, a setting of the system. Measure both.

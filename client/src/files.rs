@@ -6,6 +6,7 @@
 use crate::cache::{Cache, LEFT_BY_PROGRAMS, Policy};
 use crate::disk::{Disk, INSTANT_COPY, Saved, Store, touch};
 use crate::download::Download;
+use crate::programs::{FileId, is_still_written, process_of};
 use crate::remote::Remote;
 use crate::sync::MIN_BODY;
 use fuser::{Errno, INodeNo, Notifier};
@@ -85,22 +86,23 @@ pub struct OpenFile {
 struct Use {
     inode: u64,
     writes: bool,
-    /// Who opened it or wrote last, if known.
-    writer: Option<Writer>,
+    /// Who opened it, if known.
+    opener: Option<Program>,
+    /// Who wrote last, if known.
+    writer: Option<Program>,
 }
 
 #[derive(Clone, Copy)]
-struct Writer {
+struct Program {
     thread: u32,
     process: u32,
 }
 
-impl Writer {
+impl Use {
     /// Only works while this thread waits for an answer.
-    fn of(thread: u32) -> Option<Self> {
-        let status = fs::read_to_string(format!("/proc/{thread}/status")).ok()?;
-        let process = status.lines().find_map(|l| l.strip_prefix("Tgid:"))?.trim().parse().ok()?;
-        Some(Self { thread, process })
+    fn program(&self, thread: u32) -> Option<Program> {
+        let known = [self.opener, self.writer].into_iter().flatten().find(|p| p.thread == thread);
+        known.or_else(|| process_of(thread).map(|process| Program { thread, process }))
     }
 }
 
@@ -135,6 +137,8 @@ pub struct State {
 
 pub struct Shared {
     kernel: OnceLock<Notifier>,
+    /// The device number of the folder.
+    device: OnceLock<(u32, u32)>,
     state: Mutex<State>,
     /// Held during `Shared::save_all`, always taken before `state`.
     saving: Mutex<()>,
@@ -371,7 +375,7 @@ impl State {
         f.users += 1;
         f.writers += usize::from(writes);
         self.next_use += 1;
-        self.uses.insert(self.next_use, Use { inode, writes, writer: None });
+        self.uses.insert(self.next_use, Use { inode, writes, opener: None, writer: None });
         self.next_use
     }
 
@@ -498,12 +502,17 @@ impl State {
         Ok(f)
     }
 
-    /// This thread opened the file for writing, or writes to it.
-    pub fn written_by(&mut self, fh: u64, thread: u32) {
-        if let Some(used) = self.uses.get_mut(&fh)
-            && used.writer.is_none_or(|w| w.thread != thread)
-        {
-            used.writer = Writer::of(thread);
+    /// This thread has opened the file for writing.
+    pub fn opened_by(&mut self, fh: u64, thread: u32) {
+        if let Some(used) = self.uses.get_mut(&fh) {
+            used.opener = used.program(thread);
+        }
+    }
+
+    /// This thread writes to the file.
+    fn written_by(&mut self, fh: u64, thread: u32) {
+        if let Some(used) = self.uses.get_mut(&fh) {
+            used.writer = used.program(thread);
         }
     }
 
@@ -724,6 +733,7 @@ impl Shared {
         };
         Ok(Self {
             kernel: OnceLock::new(),
+            device: OnceLock::new(),
             state: Mutex::new(state),
             saving: Mutex::default(),
             changed: Condvar::new(),
@@ -737,8 +747,9 @@ impl Shared {
         })
     }
 
-    pub fn set_kernel(&self, kernel: Notifier) {
+    pub fn set_kernel(&self, kernel: Notifier, device: (u32, u32)) {
         let _ = self.kernel.set(kernel);
+        let _ = self.device.set(device);
     }
 
     /// The kernel must ask again for everything it remembers. Older ones can't
@@ -924,15 +935,28 @@ impl Shared {
         if writes { self.save(inode) } else { Ok(()) }
     }
 
-    /// A program closes the file. Every program that is started inherits all
-    /// open files and closes them again, while the one that writes goes on. If
-    /// it was really the last, `release` follows and saves the file.
+    /// A program closes the file. If others that share it go on, it isn't
+    /// finished. The last one saves it, or `release` if that isn't noticed.
     pub fn close(&self, fh: u64, thread: u32) -> Result<(), Errno> {
-        let writer = self.lock().uses.get(&fh).ok_or(Errno::EBADF)?.writer;
-        match writer {
-            Some(w) if w.thread != thread && Writer::of(thread).is_some_and(|c| c.process != w.process) => Ok(()),
-            _ => self.save_written(fh),
+        let used = {
+            let state = self.lock();
+            let used = *state.uses.get(&fh).ok_or(Errno::EBADF)?;
+            if !used.writes || !state.files.get(&used.inode).is_some_and(OpenFile::needs_saving) {
+                return Ok(());
+            }
+            used
+        };
+        if let (Some(&device), Some(closing)) = (self.device.get(), used.program(thread))
+            && is_still_written(
+                FileId { device, inode: used.inode },
+                closing.process,
+                used.opener.map(|p| p.process),
+                used.writer.map(|p| p.process),
+            )
+        {
+            return Ok(());
         }
+        self.save(used.inode)
     }
 
     /// Syncs an open file. A failure is reported only once, so it is noted.
@@ -1012,9 +1036,15 @@ impl Shared {
 
     /// Makes what was written so far the new content of the file.
     pub fn save(&self, inode: u64) -> Result<(), Errno> {
+        self.save_if(inode, |_| true)
+    }
+
+    /// Others may open the file or write at any time in between, so `wanted` is
+    /// asked again.
+    fn save_if(&self, inode: u64, wanted: impl Fn(&OpenFile) -> bool) -> Result<(), Errno> {
         for attempt in 0.. {
             let mut state = self.lock();
-            let Some(f) = state.files.get(&inode).filter(|f| f.needs_saving()) else {
+            let Some(f) = state.files.get(&inode).filter(|f| f.needs_saving() && wanted(f)) else {
                 return Ok(());
             };
             if f.damaged {
@@ -1033,7 +1063,7 @@ impl Shared {
             let summed = checksum(&file, sums);
             let mut state = self.lock();
             match state.files.get(&inode) {
-                Some(f) if f.needs_saving() && f.writes == writes => return state.store(inode, summed),
+                Some(f) if f.needs_saving() && f.writes == writes && wanted(f) => return state.store(inode, summed),
                 _ => {}
             }
         }
@@ -1041,14 +1071,10 @@ impl Shared {
     }
 
     pub fn release(&self, fh: u64) -> Result<(), Errno> {
-        let (inode, last_writer) = {
-            let state = self.lock();
-            let Use { inode, writes, .. } = *state.uses.get(&fh).ok_or(Errno::EBADF)?;
-            (inode, writes && state.files.get(&inode).is_some_and(|f| f.writers == 1))
-        };
+        let Use { inode, writes, .. } = *self.lock().uses.get(&fh).ok_or(Errno::EBADF)?;
         // This comes some time after closing. By now, someone else may have
         // begun to write; then the file is theirs to finish.
-        let saved = if last_writer { self.save(inode) } else { Ok(()) };
+        let saved = if writes { self.save_if(inode, |f| f.writers == 1) } else { Ok(()) };
         let mut state = self.lock();
         let used = state.uses.remove(&fh).ok_or(Errno::EBADF)?;
         let f = state.files.get_mut(&inode).ok_or(Errno::EBADF)?;

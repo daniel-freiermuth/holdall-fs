@@ -33,6 +33,11 @@ shortest test seeds="100000":
 repeat times="10" *filter:
     cargo nextest run --workspace --profile changes --run-ignored all --stress-count {{ times }} {{ filter }}
 
+# The same while all processors are busy, for one test of the real programs, e.g.
+# `just busy closed_files_belong_to_the_next_program`. Needs `jq`.
+busy test copies="24" times="4":
+    bash client/tests/busy.sh {{ test }} {{ copies }} {{ times }}
+
 # Before every milestone and after changes to storage: real power cuts and
 # failing disks in a virtual machine. Needs QEMU (package `qemu-system-x86`) or
 # its path in the variable QEMU.

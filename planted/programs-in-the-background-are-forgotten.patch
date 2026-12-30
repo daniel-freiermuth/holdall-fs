@@ -1,0 +1,15 @@
+Test: folder several_programs
+
+A program closes its file while another one still writes to it in the
+background.
+
+--- a/client/src/programs.rs
++++ b/client/src/programs.rs
+@@ -69,7 +69,6 @@
+         }
+     }
+     programs.extend(opener);
+-    programs.extend(writer);
+     if opener != Some(closing) {
+         // Inherited, maybe through several programs.
+         programs.extend(std::iter::successors(parent(closing), |p| parent(*p)).take(MOST_RELATED));

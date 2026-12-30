@@ -1,6 +1,7 @@
 //! Connects the kernel to `Shared`. The only place that uses `fuser`.
 
 use crate::files::{OpenFile, Shared, State, errno, now};
+use crate::programs::FileId;
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, InitFlags, KernelConfig,
     LockOwner, Mode, MountOption, OpenAccMode, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
@@ -401,7 +402,7 @@ impl Filesystem for Folder {
         let work = move || match shared.open_inode(inode.0, writes, empty) {
             Ok(fh) => {
                 if writes {
-                    shared.lock().written_by(fh, thread);
+                    shared.lock().opened_by(fh, thread);
                 }
                 shared.forget_size(inode.0);
                 reply.opened(FileHandle(fh), FopenFlags::empty());
@@ -433,7 +434,7 @@ impl Filesystem for Folder {
             });
             match created {
                 Ok((view, inode, fh)) => {
-                    this.shared.lock().written_by(fh, thread);
+                    this.shared.lock().opened_by(fh, thread);
                     let attr = this.attr_of(inode, &view);
                     reply.created(&TTL, &attr, Generation(0), FileHandle(fh), FopenFlags::empty());
                 }
@@ -640,7 +641,7 @@ pub fn mount(shared: Arc<Shared>, mountpoint: &Path, mounted: impl FnOnce(Box<dy
     };
     remove_leftover(mountpoint)?;
     let mut session = Session::new(folder, mountpoint, &config)?;
-    shared.set_kernel(session.notifier());
+    shared.set_kernel(session.notifier(), FileId::of(mountpoint)?.device);
     let mut unmounter = session.unmount_callable();
     mounted(Box::new(move || {
         if let Err(e) = unmounter.unmount() {

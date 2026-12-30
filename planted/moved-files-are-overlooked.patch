@@ -1,0 +1,16 @@
+Test: folder that_move
+
+Looks only once whether a program has the file, while a shell moves it to
+another number.
+
+--- a/client/src/programs.rs
++++ b/client/src/programs.rs
+@@ -68,7 +68,7 @@
+         }
+         // For `echo >&2`, shells move the file to another number and back. That
+         // can hide it from one look, but not from two that are the same.
+-        if earlier.as_ref() == Some(&open) {
++        if earlier.as_ref() == Some(&open) || earlier.is_none() {
+             return false;
+         }
+         earlier = Some(open);

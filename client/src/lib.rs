@@ -6,6 +6,7 @@ mod download;
 mod files;
 mod folder;
 mod network;
+mod programs;
 mod recovery;
 mod remote;
 mod status;
