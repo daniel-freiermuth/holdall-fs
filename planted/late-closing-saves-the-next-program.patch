@@ -1,0 +1,19 @@
+Test: folder closed_files
+
+Closing a file is reported a bit later. Whether someone else writes by then is
+only checked once, and not again when it is saved. The pause makes the moment
+long enough.
+
+--- a/client/src/files.rs
++++ b/client/src/files.rs
+@@ -1076,7 +1076,9 @@
+         let Use { inode, writes, .. } = *self.lock().uses.get(&fh).ok_or(Errno::EBADF)?;
+         // This comes some time after closing. By now, someone else may have
+         // begun to write; then the file is theirs to finish.
+-        let saved = if writes { self.save_if(inode, |f| f.writers == 1) } else { Ok(()) };
++        let last = self.lock().files.get(&inode).is_some_and(|f| f.writers == 1);
++        thread::sleep(Duration::from_micros(200));
++        let saved = if writes && last { self.save(inode) } else { Ok(()) };
+         let mut state = self.lock();
+         let used = state.uses.remove(&fh).ok_or(Errno::EBADF)?;
+         let f = state.files.get_mut(&inode).ok_or(Errno::EBADF)?;

@@ -121,8 +121,8 @@ stateDiagram-v2
 ### 3.3 Saving
 
 1. Opening a file for writing creates a separate working copy. The cached original stays unchanged.
-2. The program reads and writes the working copy. Only a program that writes can finish a new version by closing it, never one that only reads the file at that moment, such as a search indexer. The same goes for programs that the writing one starts: they inherit its open files and close them, although it goes on writing.
-3. On close, the client records the change and returns immediately, without waiting for the network.
+2. The program reads and writes the working copy. Only a program that writes can finish a new version by closing it, never one that only reads the file at that moment, such as a search indexer.
+3. On close, the client records the change and returns immediately, without waiting for the network. If other programs go on writing to the same open file, it isn't finished yet, see below.
 4. The content is safely on disk **before** its record counts as pending and before anything is sent. Until then the previous content is kept, and a restart checks the checksum and returns to it if the newer content is damaged.
 
 **When is it safe against a power cut?**
@@ -133,6 +133,12 @@ stateDiagram-v2
 | Only closes the file | On disk within about one second, similar to a normal local disk |
 
 "Durable" here means on the client. The status still shows the file as pending until the server confirms it.
+
+**Several programs can share an open file**, as in `(first; second) > file`: started programs inherit it, and each one closes it. If the first one finished the file, a crash would leave half of it in place of the old version. The kernel doesn't say whether someone else still has the file, so the client looks in `/proc`: does the program that closes it, the one that opened it, the last one that wrote or a parent still have it open for writing? If the closing program wasn't the last to write, all programs it has started count, too. Shells move open files to another number and back for a moment, so "no" only counts if two looks in a row are the same. Then the last of them saves it. This costs less than 0.1 ms per saved file.
+
+The kernel also reports the end of an open file a little after the program has closed it. By then, the next program may have emptied the file, so whether someone else writes is checked again right before saving.
+
+Two cases can't be told apart from a finished file, and count as one: a program writes something, starts another one that goes on writing, and closes the file first; and programs that `/proc` doesn't show to the client.
 
 **Nobody waits for the disk without asking for it.** Syncing takes long, so it runs in the background, in steps:
 
@@ -701,7 +707,7 @@ Still missing for this: permissions per user or device, storage limits (both mil
 | Every pull request, on GitHub | `just changes` as well: tests reach every changed line, and notice small mistakes in them. There is no percentage to reach: an exception needs a reason, for a line as a comment `// Untested: …` directly before it, for a mistake in `.cargo/mutants.toml` |
 | Every night, on GitHub | Millions of random runs with new numbers, the real programs, bad connections, power cuts, and newly known security problems of dependencies |
 | Every Saturday, on GitHub | `just planted` with all known bugs |
-| When a test fails sometimes, and after fixing it | `just repeat <times> <filter>`, or the workflow Repeat on 8 machines of GitHub. Its slower disks showed mistakes that never appeared here |
+| When a test fails sometimes, and after fixing it | `just repeat <times> <filter>`, or the workflow Repeat on 8 machines of GitHub. Its slower disks showed mistakes that never appeared here. `just busy <test>` runs many copies at once: with all processors busy, one mistake appeared in 31 of 48 runs, and in none of 10 without |
 | Now and then | `just coverage`: lines no test reaches. The workflow Mutants on GitHub: small mistakes in whole files, also in old lines |
 
 This can't prove that there are no bugs. It makes them rare, and limits what one of them can damage.

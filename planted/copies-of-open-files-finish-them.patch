@@ -1,0 +1,14 @@
+Test: folder several_programs
+
+A shell that writes to `>&3` closes a copy of the open file each time, and
+each time finishes it.
+
+--- a/client/src/programs.rs
++++ b/client/src/programs.rs
+@@ -76,5 +76,5 @@
+     }
+     programs.sort_unstable();
+     programs.dedup();
+-    programs.into_iter().any(|p| can_write(p, file))
++    programs.into_iter().any(|p| p != closing && can_write(p, file))
+ }

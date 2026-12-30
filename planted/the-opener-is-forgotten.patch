@@ -1,0 +1,15 @@
+Test: folder several_programs
+
+A program finishes a file although the one that opened it, and isn't its
+parent any more, goes on.
+
+--- a/client/src/programs.rs
++++ b/client/src/programs.rs
+@@ -68,7 +68,6 @@
+             programs.extend(children(*program));
+         }
+     }
+-    programs.extend(opener);
+     programs.extend(writer);
+     if opener != Some(closing) {
+         // Inherited, maybe through several programs.

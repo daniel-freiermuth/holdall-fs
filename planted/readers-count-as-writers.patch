@@ -1,0 +1,15 @@
+Test: folder readers_do
+
+Someone who still reads the file keeps others from finishing it.
+
+--- a/client/src/programs.rs
++++ b/client/src/programs.rs
+@@ -62,7 +62,7 @@
+         if found.any(|(number, _)| {
+             let info = format!("/proc/{process}/fdinfo/{}", number.display());
+             let flags = field(&info, "flags:").and_then(|f| i32::from_str_radix(&f, 8).ok());
+-            flags.is_none_or(|f| f & libc::O_ACCMODE != libc::O_RDONLY)
++            flags.is_none_or(|_| true)
+         }) {
+             return true;
+         }

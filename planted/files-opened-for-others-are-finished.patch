@@ -1,0 +1,16 @@
+Test: folder several_programs
+
+A program opens a file only for another one that it starts, closes it, and so
+finishes it.
+
+--- a/client/src/programs.rs
++++ b/client/src/programs.rs
+@@ -65,7 +65,7 @@
+         // Maybe opened only for a program that was started with it.
+         for next in 0..MOST_RELATED {
+             let Some(program) = programs.get(next) else { break };
+-            programs.extend(children(*program));
++            let _ = children(*program);
+         }
+     }
+     programs.extend(opener);

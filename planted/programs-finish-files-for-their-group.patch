@@ -1,0 +1,18 @@
+Test: folder several_programs
+
+A program finishes a file that was opened by an earlier one, which
+starts more programs that write to it.
+
+--- a/client/src/programs.rs
++++ b/client/src/programs.rs
+@@ -70,10 +70,6 @@
+     }
+     programs.extend(opener);
+     programs.extend(writer);
+-    if opener != Some(closing) {
+-        // Inherited, maybe through several programs.
+-        programs.extend(std::iter::successors(parent(closing), |p| parent(*p)).take(MOST_RELATED));
+-    }
+     programs.sort_unstable();
+     programs.dedup();
+     programs.into_iter().any(|p| can_write(p, file))

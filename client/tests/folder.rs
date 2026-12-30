@@ -1029,6 +1029,15 @@ fn readers_do_not_save_unfinished_files() {
     let one = world.start("one");
     assert_eq!(fs::read_to_string(one.join("report.txt")).unwrap(), "old");
 
+    // The program that writes may read it as well, and still finishes it.
+    let path = one.join("report.txt");
+    let reader = File::open(&path).unwrap();
+    fs::write(&path, "new, finished").unwrap();
+    world.kill("one");
+    drop(reader);
+    let one = world.start("one");
+    assert_eq!(fs::read_to_string(one.join("report.txt")).unwrap(), "new, finished");
+
     // What was deleted while it was written does not come back.
     let folder = world.data("one").join("recovered");
     let recovered = || fs::read_dir(&folder).unwrap().count();
@@ -1053,6 +1062,111 @@ fn readers_do_not_save_unfinished_files() {
     drop(first);
     let two = world.start("two");
     wait("the file", || fs::read(two.join("both.txt")).is_ok_and(|b| b == b"first second"));
+}
+
+/// Programs that share an open file, as in `(first; second) > file`. Whoever
+/// ends first must not finish it for the others.
+#[test]
+fn several_programs_write_one_file() {
+    if !isolated("several_programs_write_one_file") {
+        return;
+    }
+    let mut world = World::new("shared");
+    // Without "$1", the test itself opens the file for the program. It closes
+    // it at once, or only after the first half.
+    let late = [
+        "/bin/echo first; PAUSE; /bin/echo second; true",
+        // The program that writes isn't its child.
+        "exec 3<&0; (/bin/echo first; PAUSE; /bin/echo second; true) <&3 & exec >&-; wait",
+    ];
+    let scripts = [
+        ("(/bin/echo first; PAUSE; /bin/echo second) > \"$1\"", "first\n"),
+        ("{ /bin/echo first; PAUSE; /bin/echo second; } > \"$1\"", "first\n"),
+        ("exec 3> \"$1\"; echo first >&3; PAUSE; echo second >&3; exec 3>&-", "first\n"),
+        (late[0], "first\n"),
+        (late[1], "first\n"),
+        ("/bin/echo first; PAUSE; /bin/echo second", "first\n"),
+        // One of the programs isn't related to the other any more.
+        (
+            "exec 4<&0 3> \"$1\"; ((echo first >&3; PAUSE; echo second >&3; exec 3>&-) <&4 &)
+            while [ ! -s \"$1\" ]; do sleep 0.01; done; exec 3>&-",
+            "first\n",
+        ),
+        (
+            "{ (/bin/echo first &); while [ ! -s \"$1\" ]; do sleep 0.01; done; PAUSE; echo second; } > \"$1\"",
+            "first\n",
+        ),
+        ("sh -c '/bin/echo first; PAUSE; /bin/echo second'; true", "first\n"),
+        ("PAUSE; /bin/echo first; /bin/echo second", ""),
+    ];
+    for (n, (script, half)) in scripts.into_iter().enumerate() {
+        for crash in [true, false] {
+            let one = world.start("one");
+            let path = one.join(format!("{n}"));
+            fs::write(&path, "old").unwrap();
+            let mut command = Command::new("sh");
+            command.args(["-c", &script.replace("PAUSE", "echo ready >&2; read _"), "sh"]).arg(&path);
+            command.stdin(Stdio::piped()).stderr(Stdio::piped());
+            if !script.contains("$1") {
+                command.stdout(File::create(&path).unwrap());
+            }
+            let mut shell = command.spawn().unwrap();
+            let mut command = late.contains(&script).then_some(command);
+            let mut ready = [0; 6];
+            let mut messages = shell.stderr.take().unwrap();
+            messages.read_exact(&mut ready).unwrap();
+            drop(command.take());
+            if crash {
+                // In case it would be saved a bit later.
+                sleep(Duration::from_millis(100));
+                world.kill("one");
+            }
+            drop(shell.stdin.take());
+            let ended = shell.wait().unwrap();
+            if !crash {
+                // Whoever waits for the programs knows that the file is saved.
+                assert_eq!(messages.read_to_end(&mut Vec::new()).unwrap(), 0);
+                assert!(ended.success(), "{script}");
+                world.kill("one");
+            }
+            let one = world.start("one");
+            let found = fs::read_to_string(one.join(format!("{n}"))).unwrap();
+            assert_eq!(found, if crash { "old" } else { "first\nsecond\n" }, "{script}");
+            let recovered = world.data("one").join("recovered");
+            let aside: Vec<_> = fs::read_dir(&recovered).into_iter().flatten().map(|f| f.unwrap().path()).collect();
+            let contents: Vec<_> = aside.iter().map(|f| fs::read_to_string(f).unwrap()).collect();
+            assert_eq!(contents.concat(), if crash { half } else { "" }, "{script}");
+            aside.iter().for_each(|f| fs::remove_file(f).unwrap());
+            world.kill("one");
+        }
+    }
+}
+
+/// The kernel tells the client a bit later that a file is closed. By then, the
+/// next program may have begun to write, and must not find its half saved. Only
+/// fails now and then, more often while the processors are busy.
+#[test]
+fn closed_files_belong_to_the_next_program() {
+    if !isolated("closed_files_belong_to_the_next_program") {
+        return;
+    }
+    let mut world = World::new("next");
+    let one = world.start("one");
+    let path = one.join("file");
+    let pending = world.data("one").join("pending");
+    let empty = format!("{}.0", blake3_name(b""));
+    let saved = || pending.join(&empty[..2]).join(&empty).exists();
+    // New files are empty for a moment.
+    fs::write(&path, "new").unwrap();
+    world.wait_until_safe("one");
+    wait("the cleanup", || !saved());
+    for round in 0..2000 {
+        fs::write(&path, format!("old {round}")).unwrap();
+        let mut file = File::create(&path).unwrap();
+        sleep(Duration::from_micros(500));
+        assert!(!saved(), "round {round}: an unfinished file was saved");
+        file.write_all(b"new").unwrap();
+    }
 }
 
 /// A power cut while a file is saved may leave a damaged file under the name of
@@ -2386,7 +2500,9 @@ fn files_changed_while_they_are_saved_get_the_right_checksum() {
     // Large enough that it takes longer than the pauses between the writes.
     file.set_len(90 << 20).unwrap();
     let stop = AtomicBool::new(false);
-    let another = File::options().write(true).open(&path).unwrap();
+    // Only opens the file for writing and closes it.
+    let another =
+        || assert!(Command::new("sh").args(["-c", ": >> \"$1\"", "sh"]).arg(&path).status().unwrap().success());
     std::thread::scope(|scope| {
         scope.spawn(|| {
             for n in 1_u64.. {
@@ -2398,7 +2514,7 @@ fn files_changed_while_they_are_saved_get_the_right_checksum() {
             }
         });
         sleep(Duration::from_millis(10));
-        drop(another);
+        another();
         stop.store(true, Ordering::Relaxed);
     });
     check("while someone writes");
@@ -2411,11 +2527,10 @@ fn files_changed_while_they_are_saved_get_the_right_checksum() {
     assert!(fs::read(two.join("file")).unwrap() == fs::read(&path).unwrap());
 
     // What is deleted meanwhile stays deleted.
-    let open = || File::options().write(true).open(&path).unwrap();
-    let (file, another) = (open(), open());
+    let file = File::options().write(true).open(&path).unwrap();
     file.set_len(90 << 20).unwrap();
     std::thread::scope(|scope| {
-        scope.spawn(|| drop(another));
+        scope.spawn(another);
         sleep(Duration::from_millis(20));
         fs::remove_file(&path).unwrap();
     });
