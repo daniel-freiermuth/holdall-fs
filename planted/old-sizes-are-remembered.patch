@@ -5,10 +5,10 @@ Linux uses the old size of a file that was changed elsewhere.
 --- a/client/src/files.rs
 +++ b/client/src/files.rs
 @@ -576,7 +576,7 @@
-     pub fn forget_size(&self, inode: u64) {
+     pub fn forget_size(&self, inode: Inode) {
          if let Some(kernel) = self.kernel.get() {
              // Fails if the kernel doesn't know the file, which is just as well.
--            let _ = kernel.inval_inode(INodeNo(inode), -1, 0);
+-            let _ = kernel.inval_inode(inode.into(), -1, 0);
 +            let _ = (kernel, inode);
          }
      }

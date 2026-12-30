@@ -7,7 +7,7 @@ A file that is deleted while it is copied comes back.
 @@ -540,7 +540,7 @@
  
      /// An open file, if this is still its working copy with unsaved changes.
-     fn working_copy(&self, inode: u64, file: &Arc<File>) -> Option<&OpenFile> {
+     fn working_copy(&self, inode: Inode, file: &Arc<File>) -> Option<&OpenFile> {
 -        self.files.get(&inode).filter(|f| Arc::ptr_eq(&f.file, file) && f.dirty && !f.damaged && !f.detached)
 +        self.files.get(&inode).filter(|f| Arc::ptr_eq(&f.file, file) && f.dirty && !f.damaged)
      }

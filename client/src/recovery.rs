@@ -3,7 +3,7 @@
 //! `core` decides what the server lacks. Here, the content of these files goes
 //! from the cache back to the pending content.
 
-use crate::files::{Shared, State};
+use crate::files::{Inode, Shared, State};
 use holdall_core::client::Recovered;
 use holdall_core::protocol::{Content, NodeId};
 use std::collections::BTreeMap;
@@ -11,7 +11,7 @@ use std::io;
 
 impl State {
     /// Programs that have files open go on with what became of them.
-    fn follow_open_files(&mut self, before: Vec<(u64, NodeId, Option<Content>)>, ids: &BTreeMap<NodeId, NodeId>) {
+    fn follow_open_files(&mut self, before: Vec<(Inode, NodeId, Option<Content>)>, ids: &BTreeMap<NodeId, NodeId>) {
         for (inode, old, content) in before {
             let node = ids.get(&old).copied().unwrap_or(old);
             let Some(view) = self.client.get(node) else { continue };
