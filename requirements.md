@@ -85,7 +85,7 @@ This is the most important section. A slow system is annoying; one that loses fi
 | FS-6 | Parts of large files can be read without downloading the whole file | Must | Derived | Needed to play or skip through movies |
 | FS-7 | The user can clearly see what is pending, failed or safely stored, including upload progress and how long changes have been waiting | Must | Stated | Long pending times were accepted on this condition |
 | FS-8 | Changes by others appear without remounting | Should | Derived | Shared folders must stay current |
-| FS-9 | Renames, permissions, timestamps and file locks work as programs expect | Should | Proposed | Many programs rely on them when saving |
+| FS-9 | Renames, timestamps, file locks and the "executable" permission work as programs expect. Links and other Linux permissions are a non-goal, see [goals.md](goals.md) | Should | Proposed | Many programs rely on them when saving |
 | FS-10 | Thumbnails and search tools don't cause mass downloads | Should | Derived | One photo folder could block the 1 MB/s connection for hours |
 | FS-11 | Pending files can be opened, edited, renamed and deleted like any other file, even during their upload or without a connection. The server never stores a mix of two versions | Must | Stated | Long pending times were accepted on this condition |
 

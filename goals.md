@@ -33,6 +33,7 @@ They keep the project small enough to be done well. "Decided" was a clear decisi
 | A complete copy of all files on every device | They don't fit. Syncthing does this well | Decided |
 | Working offline for weeks | We are almost always connected. Without a connection, opened files stay readable and changes wait, but nothing more is optimized for it | Decided |
 | A complete online workplace, with calendar, contacts, chat and documents edited in the browser | What we develop here is about files. Something like that could be built on top, as a separate layer | Decided |
+| Symbolic links, hard links, extended attributes and Linux file permissions | They raise many questions, for example what a link means on another device or in a shared folder, and none of our uses needs them. Links and attributes are refused with an error; only "executable" is kept. Who may see a shared folder is something else, and is a goal | Likely |
 | Several people typing in the same document | Needs support in every program. We keep both versions instead | Proposed |
 | Several servers sharing the work, automatic failover | One server is much easier to get right, and enough for now. A backup covers its loss | Proposed |
 | Hiding files from whoever runs the server | Encryption on the devices would prevent browser access, thumbnails and a readable copy for emergencies. The group knows its admin | Likely |

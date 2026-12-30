@@ -17,6 +17,8 @@ A central file server for a small group of people. On Linux, its files appear as
 
 Still missing: users, sharing, public links, restoring old versions, access from a browser or phone. `backlog.md` has the complete list.
 
+**Not supported:** symbolic links, hard links and extended attributes give an error. Of the file permissions, only "executable" is kept: `chmod 600` reports success but changes nothing.
+
 ## Build
 
 Needs Linux with FUSE 3 (`fusermount3`), a current stable [Rust](https://rustup.rs) and a C compiler.

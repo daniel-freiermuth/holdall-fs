@@ -30,11 +30,6 @@ Nothing in progress.
 
 ## Next
 
-### 22. Symbolic links, hard links, extended attributes, permissions
-
-- **Why:** symbolic links are common, for example in project folders, and can't be created in the folder. `chmod 600` seems to succeed but has no effect.
-- **Done when:** we have decided what to support, symbolic links work on all devices, and everything else gives a clear error instead of seeming to succeed.
-
 ### 14. Priorities
 
 - **Why:** everything shares the connection equally. At 1 MB/s, opening another file right after playing a movie took 2 s. At 10 KB/s, a download delays changes from others by up to 15 s.
@@ -44,6 +39,11 @@ Nothing in progress.
 
 - **Why:** a small change in a 1 GB file uploads the whole file again. Over a slow connection that takes hours, and it is why large open files are only uploaded now and then.
 - **Done when:** after a small change in a large file, only the changed parts are sent, and the server still checks the complete content before it accepts it. The random tests over bad connections cover it.
+
+### 81. Record when and by which device a version was made
+
+- **Why:** the server only keeps the old contents and their order. Nobody can add the rest later, so it has to be done before real files go in. Restoring the state before an attack needs it, and so does tracking who changed what.
+- **Done when:** the server records time and device for every version, also for renames, moves and deletions, and an existing database is upgraded without losing anything.
 
 ## Later
 
@@ -62,7 +62,6 @@ Nothing in progress.
 - **23. Users and permissions.** Currently every device sees and may change everything. Knowing a checksum must neither reveal that some content exists nor give access to it, also not through `Offer`, `Create` and `SetContent`.
 - **24. Share folders** with chosen users, without an admin.
 - **66. Trash.** Deleting in GNOME Files moves files into a folder `.Trash-1000` at the top, which is uploaded like any other. Others must not see it, and moving something there out of a shared folder must delete it for everyone.
-- **81. Record when and by which device a version was made,** also for renames, moves and deletions. The server only keeps the old contents and their order. Nobody can add the rest later, so do it before real files go in. Restoring the state before an attack needs it, and so does tracking who changed what.
 - **26. Clean up unused content on the server.** Dangerous, see `design.md`, section 6. Until then, nothing is deleted. Needs number 25 first: what can't be listed can't be checked before it is deleted.
 - **27. Storage limits per user.** Also for unfinished uploads: a client can fill the server's disk today.
 - **28. Readable folder tree** for recovery without our software.
