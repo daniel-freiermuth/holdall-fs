@@ -10,6 +10,7 @@ use crate::remote::Remote;
 use fuser::{Errno, INodeNo, Notifier};
 use holdall_core::client::{Client, Error, Handle, Limits, Unknown, View};
 use holdall_core::disk::{ClientLists, Database};
+use holdall_core::parts::Changing;
 use holdall_core::protocol::{Attributes, Content, Id, Kind, NodeId, ROOT, Request, Seq};
 use holdall_storage::{create_new, hash_file};
 use rustix::fs::ioctl_ficlone;
@@ -51,6 +52,10 @@ pub struct OpenFile {
     /// The disk had this very file safely when it was opened. Later, the content
     /// may have been written again to another file, because this one failed.
     proven: bool,
+    /// Opened before anything was written to it, so it hears of every failure.
+    complete: bool,
+    /// The checksums of its parts, unless nothing is known about them.
+    sums: Option<Changing>,
     /// Saving this content has failed. Whatever the file contains later must
     /// still be this, or the disk has lost it.
     failed: Option<Content>,
@@ -148,6 +153,11 @@ impl OpenFile {
         self.dirty
     }
 
+    /// Has something new that belongs to the file with this name.
+    fn needs_saving(&self) -> bool {
+        self.dirty && !self.detached
+    }
+
     /// Whoever has it open sees something else than the current content.
     pub fn differs_from(&self, current: Option<Content>) -> bool {
         self.detached || self.dirty || self.content != current
@@ -156,6 +166,16 @@ impl OpenFile {
 
 pub(crate) fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64)
+}
+
+/// Reads only what isn't known yet. Fails if the file is cut meanwhile.
+fn checksum(file: &File, sums: Option<Changing>) -> io::Result<(Content, Changing)> {
+    let mut sums = sums.map_or_else(|| Ok(Changing::new(file.metadata()?.len())), Ok::<_, io::Error>)?;
+    let content = sums.content(|at, len| {
+        let mut bytes = vec![0; len as usize];
+        file.read_exact_at(&mut bytes, at).map(|()| bytes)
+    })?;
+    Ok((content, sums))
 }
 
 pub(crate) fn errno(e: io::Error) -> Errno {
@@ -376,6 +396,8 @@ impl State {
                 node: view.id,
                 file,
                 download,
+                complete: copy.is_some(),
+                sums: None,
                 copy,
                 since: Instant::now(),
                 damaged: false,
@@ -433,6 +455,17 @@ impl State {
         if f.copy.is_none() {
             let node = self.client.resolve(f.node);
             let view = self.client.get(node);
+            let unsynced = self.client.state().records.get(&node).is_some_and(|r| r.unsynced);
+            if keep && f.failed.is_none() && !f.proven && f.complete && !unsynced {
+                // There is nothing left to write, so this is much faster than
+                // reading everything.
+                match f.file.sync_all() {
+                    Ok(()) => f.proven = true,
+                    // Untested: only a disk that fails gets here, see `just power`.
+                    // It says so only once.
+                    Err(_) => f.failed = f.content,
+                }
+            }
             let trusted = f.failed.is_none() && !f.dirty && f.proven;
             let expected = f.failed.or(f.content);
             let name = view.map_or(String::new(), |v| v.name);
@@ -455,6 +488,7 @@ impl State {
             f.copy = Some(path);
             f.since = Instant::now();
             f.damaged = false;
+            f.complete = true;
             f.file = Arc::new(file);
             f.download = None;
         }
@@ -479,7 +513,14 @@ impl State {
         f.written = now();
         f.modified = None;
         f.waiting.get_or_insert_with(Instant::now);
-        f.file.write_all_at(data, offset).map_err(errno)
+        // After a failure, nobody knows how much was written.
+        let sums = f.sums.take();
+        f.file.write_all_at(data, offset).map_err(errno)?;
+        f.sums = sums.map(|mut sums| {
+            sums.wrote(offset, data.len() as u64);
+            sums
+        });
+        Ok(())
     }
 
     pub fn truncate(&mut self, inode: u64, size: u64) -> Result<(), Errno> {
@@ -490,15 +531,21 @@ impl State {
         f.written = now();
         f.modified = None;
         f.waiting.get_or_insert_with(Instant::now);
-        f.file.set_len(size).map_err(errno)
+        f.file.set_len(size).map_err(errno)?;
+        if let Some(sums) = &mut f.sums {
+            sums.resize(size);
+        }
+        Ok(())
     }
 
     pub fn inode_of(&self, fh: u64) -> Result<u64, Errno> {
         Ok(self.uses.get(&fh).ok_or(Errno::EBADF)?.inode)
     }
 
-    fn store(&mut self, inode: u64, content: Content) -> Result<(), Errno> {
+    fn store(&mut self, inode: u64, summed: io::Result<(Content, Changing)>) -> Result<(), Errno> {
+        let (content, sums) = summed.map_err(errno)?;
         self.repair()?;
+        self.files.get_mut(&inode).ok_or(Errno::EBADF)?.sums = Some(sums);
         self.own_copy(inode, true)?;
         let f = &self.files[&inode];
         let node = self.client.resolve(f.node);
@@ -550,6 +597,7 @@ impl State {
         inode: u64,
         file: &Arc<File>,
         copy: (PathBuf, Content, Attributes),
+        sums: Changing,
         writes: u64,
         from: (Instant, SystemTime),
     ) -> Result<(), Errno> {
@@ -575,6 +623,7 @@ impl State {
             f.waiting = None;
             f.dirty = false;
             f.proven = true;
+            f.sums = Some(sums);
             let _ = f.copy.take().map(fs::remove_file);
         }
         Ok(())
@@ -735,7 +784,7 @@ impl Shared {
     /// Gives programs that are still writing some time to finish.
     pub fn wait_for_writers(&self, limit: Duration) {
         let start = Instant::now();
-        while start.elapsed() < limit && self.lock().files.values().any(|f| f.dirty && !f.detached) {
+        while start.elapsed() < limit && self.lock().files.values().any(OpenFile::needs_saving) {
             thread::sleep(Duration::from_millis(20));
         }
     }
@@ -936,7 +985,7 @@ impl Shared {
         self.sync_open(inode, &file)?;
         let path = self.folder.join(INSTANT_COPY);
         let copy = create_new(&path).map_err(errno)?;
-        let (writes, from, attributes) = {
+        let (writes, from, attributes, sums) = {
             let state = self.lock();
             let Some(f) = state.working_copy(inode, &file) else {
                 // Untested: saved or deleted in the instant since the sync.
@@ -949,39 +998,38 @@ impl Shared {
             }
             let executable = state.client.get(state.client.resolve(f.node)).is_some_and(|v| v.attributes.executable);
             let attributes = Attributes { modified: f.modified.unwrap_or(f.written), executable };
-            (f.writes, (Instant::now(), SystemTime::now()), attributes)
+            (f.writes, (Instant::now(), SystemTime::now()), attributes, f.sums.clone())
         };
         // What couldn't be written may be missing in the copy as well.
         self.sync_open(inode, &file)?;
-        let content = hash_file(&copy).map_err(errno)?;
-        self.lock().store_copy(inode, &file, (path, content, attributes), writes, from)
+        let (content, sums) = checksum(&copy, sums).map_err(errno)?;
+        self.lock().store_copy(inode, &file, (path, content, attributes), sums, writes, from)
     }
 
     /// Makes what was written so far the new content of the file.
     pub fn save(&self, inode: u64) -> Result<(), Errno> {
         for attempt in 0.. {
             let mut state = self.lock();
-            let Some(f) = state.files.get(&inode).filter(|f| f.dirty && !f.detached) else {
+            let Some(f) = state.files.get(&inode).filter(|f| f.needs_saving()) else {
                 return Ok(());
             };
             if f.damaged {
                 return Err(Errno::EIO);
             }
-            let (file, writes, since) = (f.file.clone(), f.writes, f.since);
+            let (file, writes, since, sums) = (f.file.clone(), f.writes, f.since, f.sums.clone());
             state.check_failed(inode)?;
             if attempt == 2 {
                 // Someone keeps writing. Hold them up this time.
-                let content = hash_file(&file).map_err(errno)?;
-                return state.store(inode, content);
+                return state.store(inode, checksum(&file, sums));
             }
             drop(state);
             if since.elapsed() > MAY_BE_WRITTEN {
                 self.sync_open(inode, &file)?;
             }
-            let content = hash_file(&file).map_err(errno)?;
+            let summed = checksum(&file, sums);
             let mut state = self.lock();
             match state.files.get(&inode) {
-                Some(f) if f.dirty && !f.detached && f.writes == writes => return state.store(inode, content),
+                Some(f) if f.needs_saving() && f.writes == writes => return state.store(inode, summed),
                 _ => {}
             }
         }

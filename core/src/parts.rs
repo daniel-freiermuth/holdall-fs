@@ -64,6 +64,64 @@ impl TreeBuilder {
     }
 }
 
+/// The checksum of a file that keeps changing. Only parts that were written
+/// since the last time are read again.
+#[derive(Debug, Clone)]
+pub struct Changing {
+    size: u64,
+    /// `None` if it has to be read.
+    leaves: Vec<Option<Hash>>,
+}
+
+impl Changing {
+    /// A file of which nothing is known yet.
+    pub fn new(size: u64) -> Self {
+        Self { size, leaves: vec![None; count(size) as usize] }
+    }
+
+    /// Something was written here, perhaps beyond the end.
+    pub fn wrote(&mut self, offset: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let end = offset + len;
+        if end > self.size {
+            self.resize(end);
+        }
+        self.forget(offset, end);
+    }
+
+    /// The file was cut or got longer.
+    pub fn resize(&mut self, size: u64) {
+        let old = std::mem::replace(&mut self.size, size);
+        self.leaves.resize(count(size) as usize, None);
+        // The part in which the shorter one ends has another length now.
+        self.forget(old.min(size), old.min(size) + 1);
+    }
+
+    fn forget(&mut self, from: u64, end: u64) {
+        let (first, behind) = ((from / PART) as usize, end.div_ceil(PART) as usize);
+        self.leaves.iter_mut().take(behind).skip(first).for_each(|leaf| *leaf = None);
+    }
+
+    /// `read` gets an offset and a length.
+    pub fn content<E>(&mut self, mut read: impl FnMut(u64, u64) -> Result<Vec<u8>, E>) -> Result<Content, E> {
+        if self.leaves.len() == 1 {
+            return Ok(Content::of(&read(0, self.size)?)); // There is no tree.
+        }
+        let mut leaves = Vec::with_capacity(self.leaves.len());
+        for (part, known) in (0..).zip(&mut self.leaves) {
+            let hash = match known {
+                Some(hash) => *hash,
+                None => leaf(part, &read(part * PART, part_len(self.size, part))?),
+            };
+            *known = Some(hash);
+            leaves.push(hash);
+        }
+        Ok(TreeBuilder { leaves, first: None, size: self.size }.finish().0)
+    }
+}
+
 fn leaf(part: u64, bytes: &[u8]) -> Hash {
     if bytes.is_empty() {
         return Hash::default(); // Only empty content has an empty part.
@@ -301,6 +359,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Compares with reading everything, and counts what is read.
+    #[test]
+    fn checksums_follow_changes() {
+        let mut file = Vec::new();
+        let mut sums = Changing::new(0);
+        let check = |file: &[u8], sums: &mut Changing, most: usize, what: &str| {
+            let mut parts = 0;
+            let content = sums.content(|at, len| {
+                parts += 1;
+                Ok::<_, ()>(file[at as usize..(at + len) as usize].to_vec())
+            });
+            assert_eq!(content, Ok(Content::of(file)), "{what}");
+            assert!(parts <= most, "{what}: read {parts} parts");
+        };
+        check(&file, &mut sums, 1, "empty");
+        let mut random = 1_u64;
+        let mut below = |limit: u64| {
+            random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (random >> 33) % limit
+        };
+        for round in 0..400 {
+            let before = file.len() as u64;
+            // Often exactly at the border of a part.
+            let mut place = || (below(7) * PART + [0, 0, 1, PART - 1, below(PART)][below(5) as usize]) as usize;
+            let (at, other) = (place(), place());
+            let what = format!("round {round}: {before} bytes, {at}, {other}");
+            let touched = if round % 3 == 0 {
+                file.resize(at, 0);
+                sums.resize(at as u64);
+                (before.max(at as u64) - before.min(at as u64)) / PART + 2
+            } else {
+                let len = other % (2 * PART as usize);
+                if len > 0 && file.len() < at + len {
+                    file.resize(at + len, 0);
+                }
+                if len > 0 {
+                    file[at..at + len].fill(round as u8 + 1);
+                }
+                sums.wrote(at as u64, len as u64);
+                (at as u64).saturating_sub(before) / PART + len as u64 / PART + 3
+            };
+            check(&file, &mut sums, touched as usize, &what);
+        }
+        file = bytes(9 * PART + 5);
+        sums = Changing::new(9 * PART + 5);
+        check(&file, &mut sums, 10, "a new file");
+        check(&file, &mut sums, 0, "nothing has changed");
+        file[3 * PART as usize] ^= 1;
+        sums.wrote(3 * PART, 1);
+        check(&file, &mut sums, 1, "one byte");
     }
 
     #[test]

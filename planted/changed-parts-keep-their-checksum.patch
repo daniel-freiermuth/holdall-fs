@@ -1,0 +1,15 @@
+Test: folder
+
+A program writes to a file that was saved before. The checksum doesn't notice.
+
+--- a/client/src/files.rs
++++ b/client/src/files.rs
+@@ -512,7 +512,7 @@
+         let sums = f.sums.take();
+         f.file.write_all_at(data, offset).map_err(errno)?;
+         f.sums = sums.map(|mut sums| {
+-            sums.wrote(offset, data.len() as u64);
++            let _ = (&mut sums, offset);
+             sums
+         });
+         Ok(())

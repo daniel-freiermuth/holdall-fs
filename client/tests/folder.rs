@@ -23,6 +23,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const INSIDE: &str = "HOLDALL_TEST_INSIDE";
 const SERVE: &str = "HOLDALL_TEST_SERVE";
+const MB: usize = 1024 * 1024;
 
 /// Runs the calling test again inside a namespace. Returns true there.
 fn isolated(test: &str) -> bool {
@@ -868,9 +869,9 @@ fn every_version_of_an_open_file_is_from_one_moment() {
                     }
                 }
             });
-            let mut versions = BTreeSet::new();
+            let (mut versions, mut mixed) = (BTreeSet::new(), None);
             let start = Instant::now();
-            while versions.len() < 2 && start.elapsed() < Duration::from_secs(60) {
+            while mixed.is_none() && versions.len() < 2 && start.elapsed() < Duration::from_secs(60) {
                 sleep(Duration::from_millis(50));
                 let Ok(bytes) = fs::read(two.join(name)) else { continue };
                 if bytes.len() as u64 != END + 8 {
@@ -878,10 +879,12 @@ fn every_version_of_an_open_file_is_from_one_moment() {
                 }
                 let number = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
                 let (first, last) = (number(0), number(END as usize));
-                assert!(first == last || first == last + 1, "a mix of {first} and {last}");
+                mixed = (first != last && first != last + 1).then_some((first, last));
                 versions.insert(first);
             }
+            // Before anything can fail, or the other thread would go on forever.
             stop.store(true, Ordering::Relaxed);
+            assert_eq!(mixed, None, "{name}: a mix of two moments");
             assert_eq!(versions.len(), 2, "{name}: {versions:?} {}", world.status("one"));
         });
     }
@@ -1508,7 +1511,6 @@ fn movies_open_without_downloading_them_completely() {
     if !isolated("movies_open_without_downloading_them_completely") {
         return;
     }
-    const MB: usize = 1024 * 1024;
     let mut world = World::new("movies");
     let one = world.start("one");
     let (movie, other) = (noise(1, 40 * MB), noise(2, 10 * MB));
@@ -1560,7 +1562,6 @@ fn parts_forgotten_in_a_crash_take_no_space() {
     if !isolated("parts_forgotten_in_a_crash_take_no_space") {
         return;
     }
-    const MB: usize = 1024 * 1024;
     let mut world = World::new("forgotten");
     let one = world.start("one");
     let movie = noise(12, 60 * MB);
@@ -1682,7 +1683,6 @@ fn the_cache_keeps_its_limit_and_what_was_used_last() {
     if !isolated("the_cache_keeps_its_limit_and_what_was_used_last") {
         return;
     }
-    const MB: usize = 1024 * 1024;
     let mut world = World::new("limit");
     world.cache_size = "10M";
     let one = world.start("one");
@@ -1740,7 +1740,6 @@ fn a_movie_larger_than_the_cache_can_be_played() {
     if !isolated("a_movie_larger_than_the_cache_can_be_played") {
         return;
     }
-    const MB: usize = 1024 * 1024;
     let mut world = World::new("larger");
     let one = world.start("one");
     let movie = noise(7, 80 * MB);
@@ -2359,6 +2358,71 @@ fn listing() {
         let pid = world.clients["one"].id().to_string();
         Command::new("sh").arg("-c").arg(command).env("PID", pid).current_dir(&one).status().unwrap();
     }
+}
+
+/// Calculating a checksum takes a while. Whatever happens to the file meanwhile,
+/// it is never stored under the checksum of something else. Linux lets nobody
+/// write during `fsync`, but it does while another program closes the file.
+#[test]
+fn files_changed_while_they_are_saved_get_the_right_checksum() {
+    if !isolated("files_changed_while_they_are_saved_get_the_right_checksum") {
+        return;
+    }
+    let mut world = World::new("while-saving");
+    let (one, two) = (world.start("one"), world.start("two"));
+    let pending = world.data("one").join("pending");
+    let check = |when: &str| {
+        let mut large = 0;
+        for (path, entry) in tree(&pending) {
+            let Entry::File { content, size, .. } = entry else { continue };
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            assert!(name == format!("{}.{size}", blake3_name(&content)), "a wrong checksum {when}");
+            large += usize::from(size > MB as u64);
+        }
+        assert!(large > 0, "nothing was saved {when}");
+    };
+    let path = one.join("file");
+    let file = File::create(&path).unwrap();
+    // Large enough that it takes longer than the pauses between the writes.
+    file.set_len(90 << 20).unwrap();
+    let stop = AtomicBool::new(false);
+    let another = File::options().write(true).open(&path).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for n in 1_u64.. {
+                file.write_all_at(&n.to_le_bytes(), (n % 90) << 20).unwrap();
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                sleep(Duration::from_millis(1));
+            }
+        });
+        sleep(Duration::from_millis(10));
+        drop(another);
+        stop.store(true, Ordering::Relaxed);
+    });
+    check("while someone writes");
+    file.set_len(5 * MB as u64 + 1).unwrap();
+    file.sync_all().unwrap();
+    check("after cutting it");
+    drop(file);
+    world.wait_until_safe("one");
+    wait("the file", || fs::metadata(two.join("file")).is_ok_and(|m| m.len() == 5 * MB as u64 + 1));
+    assert!(fs::read(two.join("file")).unwrap() == fs::read(&path).unwrap());
+
+    // What is deleted meanwhile stays deleted.
+    let open = || File::options().write(true).open(&path).unwrap();
+    let (file, another) = (open(), open());
+    file.set_len(90 << 20).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| drop(another));
+        sleep(Duration::from_millis(20));
+        fs::remove_file(&path).unwrap();
+    });
+    drop(file);
+    wait("the deletion", || !two.join("file").exists());
+    sleep(Duration::from_secs(1));
+    assert!(!path.exists() && !two.join("file").exists());
 }
 
 /// Otherwise a database that syncs all the time would push everything else out.

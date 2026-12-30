@@ -1,0 +1,15 @@
+Test: power failures_noticed_late
+
+The disk has lost what a program saved, and it goes on with this file.
+
+--- a/client/src/files.rs
++++ b/client/src/files.rs
+@@ -458,7 +458,7 @@
+                     Ok(()) => f.proven = true,
+                     // Untested: only a disk that fails gets here, see `just power`.
+                     // It says so only once.
+-                    Err(_) => f.failed = f.content,
++                    Err(_) => f.proven = true,
+                 }
+             }
+             let trusted = f.failed.is_none() && !f.dirty && f.proven;

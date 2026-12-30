@@ -4,11 +4,15 @@ An open file is uploaded as a mix of several moments.
 
 --- a/client/src/files.rs
 +++ b/client/src/files.rs
-@@ -964,6 +964,7 @@
+@@ -997,6 +997,11 @@
          };
          // What couldn't be written may be missing in the copy as well.
          self.sync_open(inode, &file)?;
-+        io::copy(&mut &*file, &mut &copy).map_err(errno)?;
-         let content = hash_file(&copy).map_err(errno)?;
-         self.lock().store_copy(inode, &file, (path, content, attributes), writes, from)
++        let len = file.metadata().map_err(errno)?.len();
++        for at in (0..len).step_by(1 << 16) {
++            let mut bytes = vec![0; (len - at).min(1 << 16) as usize];
++            file.read_exact_at(&mut bytes, at).and_then(|()| copy.write_all_at(&bytes, at)).map_err(errno)?;
++        }
+         let (content, sums) = checksum(&copy, sums).map_err(errno)?;
+         self.lock().store_copy(inode, &file, (path, content, attributes), sums, writes, from)
      }

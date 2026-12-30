@@ -1,0 +1,16 @@
+Test: folder changed_while
+
+A program writes to a file while another one closes it. It is stored under the
+checksum of something else.
+
+--- a/client/src/files.rs
++++ b/client/src/files.rs
+@@ -1029,7 +1029,7 @@
+             let summed = checksum(&file, sums);
+             let mut state = self.lock();
+             match state.files.get(&inode) {
+-                Some(f) if f.needs_saving() && f.writes == writes => return state.store(inode, summed),
++                Some(f) if f.needs_saving() && f.writes >= writes => return state.store(inode, summed),
+                 _ => {}
+             }
+         }

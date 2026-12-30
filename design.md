@@ -153,6 +153,14 @@ Programs can go on between all steps. What they save meanwhile belongs to the ne
 
 **Not even names are certain.** After a power cut, Btrfs sometimes gives the name of one file to another. Our files never have two names, so the client recognizes this and fetches the file again. It also never writes into a file that is already there, which could be a different one.
 
+**Saving a large file again takes only as long as the change.** Databases sync after every transaction, so nothing may read the whole file:
+
+- **Checksums of the parts are remembered** while the file is open. Only parts of 256 KB that were written since are read again. The checksum of the file is then joined from all of them, see "Checksums and partial transfers".
+- **The next write goes to a new instant copy**, because the saved version must not change any more. Before that, the disk is asked whether it has everything. The client has had this very file open since it was empty, so it hears of every failure. Only after one, the whole file is read and compared.
+- **Replaced versions that were never sent are deleted.** They would only push useful files out of the cache.
+
+Measured with 4 KB changes and `fsync` on Btrfs (`syncing_a_large_open_file`): 5 ms at 1 MB and 8 ms at 1 GB. Reading everything took 2.1 s at 1 GB. Without instant copies, the whole file is still copied each time.
+
 **Many programs save through a temporary file** and then rename it over the original. The client recognizes this as a new version of the original, so its history and conflict checks keep working.
 
 **Files that stay open for a long time**, such as logs and databases, would only be uploaded when they are closed. If the local file system supports instant copies (reflinks, e.g. Btrfs or XFS), a version is uploaded 10 minutes after the first change (`--upload-open-after`), and again 10 minutes after the next one:

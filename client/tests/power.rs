@@ -127,6 +127,7 @@ fn failures_noticed_late_lose_nothing() {
         journal_fails(system);
         database_fails(system);
         content_fails(system);
+        World::new(system, format!("open on {system}")).go_on_after_failure(&mut Rng::new(1));
         World::new(system, format!("append on {system}")).append_after_failure(&mut Rng::new(1));
         World::new(system, format!("replace on {system}")).replace_after_failure(&mut Rng::new(1));
         println!("failures noticed late on {system}: fine");

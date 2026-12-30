@@ -1,0 +1,15 @@
+Test: core checksums
+
+A file gets longer or shorter in the middle of a part.
+
+--- a/core/src/parts.rs
++++ b/core/src/parts.rs
+@@ -96,7 +96,7 @@
+         let old = std::mem::replace(&mut self.size, size);
+         self.leaves.resize(count(size) as usize, None);
+         // The part in which the shorter one ends has another length now.
+-        self.forget(old.min(size), old.min(size) + 1);
++        let _ = old;
+     }
+ 
+     fn forget(&mut self, from: u64, end: u64) {

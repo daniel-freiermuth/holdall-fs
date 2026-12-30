@@ -474,6 +474,34 @@ impl World {
         }
     }
 
+    /// Saving fails, and the client saves the same content again in another
+    /// file. The program still has the first one open and goes on with it.
+    pub(crate) fn go_on_after_failure(&mut self, rng: &mut Rng) {
+        for round in 0..5 {
+            let path = self.files.join(format!("open {round}"));
+            let (first, second) = (contents(rng, 50_000), contents(rng, 5000));
+            let mut file = File::create(&path).unwrap();
+            file.write_all(&first).unwrap();
+            self.laptop.disk.refuse(Refuse::Contents);
+            assert!(file.sync_all().is_err(), "the disk refuses");
+            self.laptop.disk.refuse(Refuse::Nothing);
+            if !wait(20, || File::open(&self.files).and_then(|f| f.sync_all()).is_ok()) {
+                self.fail("the client does not recover");
+            }
+            self.laptop.write_back();
+            let saved = file.write_all(&second).and_then(|()| file.sync_all()).is_ok();
+            self.laptop.disk.cut_everything();
+            self.laptop.power_on();
+            self.start_client("laptop");
+            drop(file);
+            let found = fs::read(&path).unwrap();
+            let both = [&first[..], &second[..]].concat();
+            if found != both && (saved || !(found.is_empty() || found == first[..])) {
+                self.fail(&format!("{} has {} wrong bytes, saved: {saved}", path.display(), found.len()));
+            }
+        }
+    }
+
     /// The disk loses a part of a file that stays open. What is uploaded
     /// meanwhile must not contain the gap.
     pub(crate) fn copy_after_failure(&mut self, rng: &mut Rng) {
