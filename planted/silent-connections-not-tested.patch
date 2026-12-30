@@ -7,7 +7,7 @@ A connection that broke without a sign is kept.
 @@ -60,10 +60,7 @@
      }
      http.redirect(Policy::none())
-         .connect_timeout(Duration::from_secs(5))
+         .connect_timeout(Duration::from_secs(10))
 -        .tcp_keepalive(SILENCE)
 -        .tcp_keepalive_interval(TEST_AGAIN)
 -        .tcp_keepalive_retries(2)

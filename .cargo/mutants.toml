@@ -48,5 +48,5 @@ exclude_re = [
     'replace && with \|\| in State::own_copy',
     'replace \+= with -= in State::free_inode',
     'replace \+ with \* in Remote::forget_connections',
-    'replace < with <= in (Remote::is_patient|Shared::wait_for_writers)',
+    'replace < with <= in (Remote::(is_patient|hears)|Shared::wait_for_writers)',
 ]

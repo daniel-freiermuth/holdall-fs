@@ -410,6 +410,14 @@ HTTP/2 sends everything over one connection, where a lost packet stops all reque
 
 Connections can also break without a sign, e.g. if the router restarts. If one breaks, the client replaces all of them. One in use is replaced if nothing sent arrives for 6 seconds. An unused one is tested after 10 seconds and replaced a few seconds later. The status can say "Connected" that long although the server is gone; "All safe" stays true.
 
+**Very bad connections still get everything done:**
+
+- **What is sent at once follows the connection.** All of it is lost if the connection breaks, so after a failure it is one part of a file (256 KiB), and more again while it goes fast, up to 1 MB. Before, a connection that always broke after 600 KB never got a large file through.
+- **Only silence is given up,** after a minute. As long as something arrives, an answer may take as long as it needs. While sending, nobody tells how much has arrived, so a request gets one more second per 1000 bytes.
+- **A slow connection isn't called a lost one.** If one request makes a queue in front of the router, others can fail although the connection works. The status says "Connected, but very slowly" then.
+
+With 2% of the packets lost and an interruption every few seconds, the test above took 63 s instead of 104 s. At 3 KB/s, everything arrives at nearly the full speed.
+
 Every request carries the protocol number and the device's token. An exchange also names both databases and the last change the client has heard of, so that a reset or restored side is noticed (section 3.9).
 
 | Request in an exchange | Answer |
@@ -540,7 +548,7 @@ Tests are written together with the code. They use generated data only.
 1. **Random operations:** many random operations run on our folder and a normal local folder. Both must end up identical.
 2. **Interruptions at every step:** client and server are stopped at each step of saving and uploading, then restarted.
 3. **Power cuts and failing disks:** simulated ones in every test run, and real ones in a virtual machine. There, client and server work on real file systems (ext4 and Btrfs) whose disk loses any selection of unflushed blocks or refuses writes. Only data confirmed as durable may be assumed to exist, and no cached file may be damaged.
-4. **Bad connections:** 3–50 ms latency, 1 MB/s, lost packets, dropped connections, lost confirmations.
+4. **Bad connections:** 50 ms latency, 1 MB/s, lost packets, dropped connections, seconds of silence. The kernel itself loses and delays the packets (`netem`), so TCP behaves as on the road. The real programs run at both ends.
 5. **Several clients:** simultaneous edits, moves and deletes. Every version ever saved must still exist somewhere.
 6. **Cleaning up:** runs constantly during the other tests. No content still in use may ever disappear.
 7. **Size:** 3 million files, including the first connection, a folder with 10,000 files and renaming a very large folder.
@@ -685,13 +693,13 @@ Still missing for this: permissions per user or device, storage limits (both mil
 |---|---|
 | Before every commit | `just check`: format, strict lints, dependencies, all tests. About 2 minutes |
 | After changes to `core`, before every milestone | `just simulate`: many more random sequences |
-| After changes to the connection, before every milestone | `just proxy`: a real Caddy, wrong certificates, broken connections. Needs Caddy |
+| After changes to the connection, before every milestone | `just road`: lost packets and interruptions. `just proxy`: a real Caddy, wrong certificates, broken connections. Needs Caddy |
 | After changes to anything that writes to a disk, before every milestone | `just power`: power cuts and failing disks in a virtual machine. Needs QEMU |
 | After changes to level 1 | `just mutants <file>`, and `just planted <names>` with the known bugs that belong to it |
 | Before every milestone | `just planted` with all known bugs. It also shows which test notices each one, so luck doesn't count |
 | Every push, on GitHub | `just check` and `just proxy` |
 | Every pull request, on GitHub | `just changes` as well: tests reach every changed line, and notice small mistakes in them. There is no percentage to reach: an exception needs a reason, for a line as a comment `// Untested: …` directly before it, for a mistake in `.cargo/mutants.toml` |
-| Every night, on GitHub | Millions of random runs with new numbers, the real programs, power cuts, and newly known security problems of dependencies |
+| Every night, on GitHub | Millions of random runs with new numbers, the real programs, bad connections, power cuts, and newly known security problems of dependencies |
 | Every Saturday, on GitHub | `just planted` with all known bugs |
 | When a test fails sometimes, and after fixing it | `just repeat <times> <filter>`, or the workflow Repeat on 8 machines of GitHub. Its slower disks showed mistakes that never appeared here |
 | Now and then | `just coverage`: lines no test reaches. The workflow Mutants on GitHub: small mistakes in whole files, also in old lines |

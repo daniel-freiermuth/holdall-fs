@@ -38,6 +38,9 @@ jobs:
           - name: real programs
             seeds: 150
             run: cargo nextest run --profile long -p holdall-client behaves
+          - name: bad connections
+            seeds: 50
+            run: just road 50
           - name: power cuts, ext4
             seeds: 40
             system: ext4

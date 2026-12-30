@@ -7,6 +7,7 @@ use crate::cache::{Cache, LEFT_BY_PROGRAMS, Policy};
 use crate::disk::{Disk, INSTANT_COPY, Saved, Store, touch};
 use crate::download::Download;
 use crate::remote::Remote;
+use crate::sync::MIN_BODY;
 use fuser::{Errno, INodeNo, Notifier};
 use holdall_core::client::{Client, Error, Handle, Limits, Unknown, View};
 use holdall_core::disk::{ClientLists, Database};
@@ -20,7 +21,7 @@ use std::fs::{self, File};
 use std::io::{self, Seek};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -144,6 +145,8 @@ pub struct Shared {
     pub cache: Arc<Cache>,
     /// How long files may stay open before they are uploaded anyway.
     pause: Duration,
+    /// Bytes to send to the server at once.
+    pub(crate) message_limit: AtomicUsize,
     pub ended: AtomicBool,
 }
 
@@ -729,6 +732,7 @@ impl Shared {
             store,
             cache,
             pause,
+            message_limit: AtomicUsize::new(MIN_BODY),
             ended: AtomicBool::new(false),
         })
     }

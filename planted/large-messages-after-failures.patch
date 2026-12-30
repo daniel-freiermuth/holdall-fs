@@ -1,0 +1,16 @@
+Test: folder break_early
+
+After a connection has broken, as much is sent at once as before. If it always
+breaks before that, a large file never arrives.
+
+--- a/client/src/sync.rs
++++ b/client/src/sync.rs
+@@ -61,7 +61,7 @@
+ /// failed.
+ fn next_limit(limit: usize, bytes: usize, took: Option<Duration>) -> usize {
+     match took {
+-        None => MIN_BODY,
++        None => limit,
+         Some(took) if took > LONGEST_MESSAGE => (limit / 2).max(MIN_BODY),
+         // Small ones tell nothing about the connection.
+         Some(took) if took < LONGEST_MESSAGE / 3 && bytes > limit / 2 => (limit * 2).min(MAX_BODY),

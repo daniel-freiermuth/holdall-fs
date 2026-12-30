@@ -1,0 +1,16 @@
+Test: folder slow_answers
+
+The time limit counts for the complete answer. On a very slow connection, no
+part of a file ever arrives.
+
+--- a/client/src/remote.rs
++++ b/client/src/remote.rs
+@@ -199,7 +199,7 @@
+         // Nobody tells how much of it has arrived, so it may take as long as with
+         // 1000 bytes per second.
+         let sending = Duration::from_millis(body.len() as u64);
+-        let request = request.header(PROTOCOL_HEADER, PROTOCOL).body(body);
++        let request = request.header(PROTOCOL_HEADER, PROTOCOL).body(body).timeout(timeout);
+         let answer = self.runtime.block_on(async {
+             tokio::select! {
+                 answer = self.answer(request, used, sending, timeout) => answer,
