@@ -26,7 +26,7 @@ For how we work, this means: **quality comes before features.** Something missin
 
 ## Non-goals
 
-They keep the project small enough to be done well. "Decided" was a clear decision, "proposed" is our current assumption and easy to change.
+They keep the project small enough to be done well. "Decided" was a clear decision, "likely" is where we are leaning, and "proposed" is only an assumption so far.
 
 | We don't want | Why | |
 |---|---|---|
@@ -35,7 +35,7 @@ They keep the project small enough to be done well. "Decided" was a clear decisi
 | A complete online workplace, with calendar, contacts, chat and documents edited in the browser | What we develop here is about files. Something like that could be built on top, as a separate layer | Decided |
 | Several people typing in the same document | Needs support in every program. We keep both versions instead | Proposed |
 | Several servers sharing the work, automatic failover | One server is much easier to get right, and enough for now. A backup covers its loss | Proposed |
-| Hiding files from whoever runs the server | Encryption on the devices would prevent browser access, thumbnails and a readable copy for emergencies. The group knows its admin | Proposed |
+| Hiding files from whoever runs the server | Encryption on the devices would prevent browser access, thumbnails and a readable copy for emergencies. The group knows its admin | Likely |
 | Protecting files that a compromised user may read | Impossible. We only limit what else an attacker reaches | Proposed |
 | Running databases or virtual machines from the folder | They write constantly and expect a real disk. SQLite databases work, but the rest is untested, and a local disk is the better place | Proposed |
 
@@ -43,6 +43,7 @@ They keep the project small enough to be done well. "Decided" was a clear decisi
 
 We may want these later, but they mustn't delay the goals. [backlog.md](backlog.md) has the complete list.
 
+- A comfortable way to restore old versions and deleted files. The server keeps their contents from the start, also because sharing, merging and tracking changes may need them.
 - A folder for Windows or macOS. Linux comes first, a browser covers the rest until then.
 - Apps for phones. A web page comes first.
 - Other access, such as WebDAV or SFTP

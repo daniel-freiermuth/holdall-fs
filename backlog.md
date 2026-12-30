@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 81.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 82.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -58,13 +58,13 @@ Nothing in progress.
 - **21. Config file and proper command line**, e.g. with `clap`.
 - **67. Date of the top folder.** It is always 1970.
 
-### Milestone 3: users, sharing, old versions
+### Milestone 3: users, sharing
 
 - **23. Users and permissions.** Currently every device sees and may change everything. Knowing a checksum must neither reveal that some content exists nor give access to it, also not through `Offer`, `Create` and `SetContent`.
 - **24. Share folders** with chosen users, without an admin.
 - **66. Trash.** Deleting in GNOME Files moves files into a folder `.Trash-1000` at the top, which is uploaded like any other. Others must not see it, and moving something there out of a shared folder must delete it for everyone.
-- **25. List and restore old versions and deleted files.**
-- **26. Clean up unused content on the server.** Dangerous, see `design.md`, section 6. Until then, nothing is deleted.
+- **81. Record when and by which device a version was made,** also for renames, moves and deletions. The server only keeps the old contents and their order. Nobody can add the rest later, so do it before real files go in. Restoring the state before an attack needs it, and so does tracking who changed what.
+- **26. Clean up unused content on the server.** Dangerous, see `design.md`, section 6. Until then, nothing is deleted. Needs number 25 first: what can't be listed can't be checked before it is deleted.
 - **27. Storage limits per user.** Also for unfinished uploads: a client can fill the server's disk today.
 - **28. Readable folder tree** for recovery without our software.
 - **29. Alerts on mass changes.**
@@ -119,8 +119,9 @@ Nothing in progress.
 - **47. WebDAV or SFTP** as an additional access for phones and other programs. Not a replacement for our protocol: neither has pending changes, change lists or conflict checks. WebDAV could spare us a phone app.
 - **48. Other storage than a local disk**, e.g. S3. The core already reaches storage only through an interface; the server's content files don't yet. Needs a reason first.
 - **80. A folder for Windows or macOS.** `core` and most of the client don't depend on Linux; the folder itself does (FUSE), and so do instant copies and noticing new networks. First find out what each system offers for files that are downloaded when opened.
+- **25. List and restore old versions and deleted files.** The server keeps them, but nobody can get at them without reading its database by hand. A command for the admin would be a small first step; the comfortable way for users can wait.
 - **41. Per-folder cache rules**, e.g. "remove movies after one day".
 
 ## Questions for Daniel
 
-Open decisions are in `design.md`, section 11, and `requirements.md`, section 8. The next one needed is how long to keep old versions, before 25 and 26.
+Open decisions are in `design.md`, section 11, and `requirements.md`, section 8. The next one needed is how long to keep old versions, before 26.

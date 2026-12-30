@@ -64,7 +64,7 @@ This is the most important section. A slow system is annoying; one that loses fi
 | SAFE-4 | An interrupted upload never replaces or damages the previous version | Must | Derived | Dropped connections are normal on the internet |
 | SAFE-5 | A missing file is never treated as a deletion. Only an explicit delete removes it | Must | Derived | Prevents a glitch from turning into mass deletion |
 | SAFE-6 | If two people change the same file, both versions are kept and the conflict is shown | Must | Derived | "Last one wins" is silent data loss |
-| SAFE-7 | Deleted, overwritten or encrypted files can be restored from history that users cannot erase | Must | Derived | Covers mistakes, bugs and ransomware |
+| SAFE-7 | Deleted, overwritten or encrypted files can be restored from history that users cannot erase | Must | Derived | Covers mistakes, bugs and ransomware. Keeping the history is the must; a comfortable way for users to restore can come later |
 | SAFE-8 | There is a separate backup that a compromised server cannot delete | Must | Confirmed | History on the same server doesn't survive losing that server |
 | SAFE-9 | Stored files are checked regularly for corruption | Should | Proposed | Finds damage while a good copy still exists |
 | SAFE-10 | Restoring from backup is tested regularly | Should | Proposed | An untested backup may not work |
