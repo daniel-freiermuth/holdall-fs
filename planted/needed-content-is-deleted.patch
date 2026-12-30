@@ -4,12 +4,12 @@ Content is deleted although another pending file has the same.
 
 --- a/core/src/client.rs
 +++ b/core/src/client.rs
-@@ -1082,7 +1082,7 @@
+@@ -1153,7 +1153,7 @@
          let unneeded = self.trashed.iter().filter(|(_, at)| **at <= self.synced);
          let trash: Vec<Content> = unneeded.map(|(c, _)| *c).take(at_most).collect();
          for content in &trash {
 -            if !self.is_used(*content) {
 +            if !self.is_used(*content) || self.commits > 0 {
-                 self.disk.delete_content(*content)?;
+                 self.disk.delete_content(*content, self.unsent.contains(content))?;
              }
          }

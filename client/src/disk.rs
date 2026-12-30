@@ -414,8 +414,9 @@ impl ClientDisk for Disk {
         Ok(read.is_ok().then_some(bytes))
     }
 
-    fn delete_content(&mut self, content: Content) -> Result<()> {
-        self.move_to_cache(content).map_err(|e| self.stop(e))
+    fn delete_content(&mut self, content: Content, unsent: bool) -> Result<()> {
+        let done = if unsent { fs::remove_file(self.pending.path(content)) } else { self.move_to_cache(content) };
+        done.map_err(|e| self.stop(e))
     }
 
     fn list_contents(&mut self) -> Result<Vec<Content>> {

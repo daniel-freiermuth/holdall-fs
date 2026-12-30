@@ -4,12 +4,12 @@ Content that was saved too late to be synced is marked as synced.
 
 --- a/core/src/client.rs
 +++ b/core/src/client.rs
-@@ -877,7 +877,7 @@
-         let mut writes = Vec::new();
-         for record in self.state.records.values().filter(|r| r.unsynced) {
+@@ -1126,7 +1126,7 @@
+         let mut unsent: Vec<Content> = Vec::new();
+         for record in self.state.unsynced() {
              // Others were saved too late.
 -            if record.content.is_some_and(|c| synced.contains(&c)) {
 +            if record.content.is_some_and(|c| synced.len() < usize::MAX && c.size < u64::MAX) {
+                 unsent.extend(record.fallback.iter().filter(|c| !self.state.trash.contains(c)));
                  writes.extend(record.fallback.iter().copied().map(ClientWrite::Trash));
                  writes.push(ClientWrite::Record(Record { unsynced: false, fallback: Vec::new(), ..record.clone() }));
-             }

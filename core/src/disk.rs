@@ -88,7 +88,9 @@ pub trait ClientDisk: Database<State = ClientState, Write = ClientWrite, Lists: 
     fn is_intact(&mut self, content: Content) -> Result<bool>;
     /// `None` if the content is gone or shorter than expected.
     fn read_content(&mut self, content: Content, offset: u64, len: u64) -> Result<Option<Vec<u8>>>;
-    fn delete_content(&mut self, content: Content) -> Result<()>;
+    /// It may be kept as a copy of what the server has, but not if it is known
+    /// to be `unsent`: nobody will ever ask for that.
+    fn delete_content(&mut self, content: Content, unsent: bool) -> Result<()>;
     fn list_contents(&mut self) -> Result<Vec<Content>>;
     /// Keeps the paths of files that a restored server lacks and that aren't
     /// here either, for the user to see. May be called again with the same.

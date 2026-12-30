@@ -483,6 +483,8 @@ pub struct Client<D> {
     /// The commit that made each content trash. Before that is synced, a power
     /// cut could bring back a record that needs the content.
     trashed: BTreeMap<Content, u64>,
+    /// Trash that was replaced before it was sent. Forgotten after a restart.
+    unsent: BTreeSet<Content>,
     /// Counts restored servers. Versions from before can't be compared.
     histories: u64,
 }
@@ -507,6 +509,7 @@ impl<D: ClientDisk> Client<D> {
             needed: 0,
             synced: 0,
             trashed: BTreeMap::new(),
+            unsent: BTreeSet::new(),
             histories: 0,
         };
         let lost = client.restart()?;
@@ -530,6 +533,7 @@ impl<D: ClientDisk> Client<D> {
         self.commits += 1;
         self.needed = self.commits;
         self.trashed = self.state.trash.iter().map(|c| (*c, self.commits)).collect();
+        self.unsent.clear();
 
         let mut writes = Vec::new();
         for record in self.state.unsynced() {
@@ -610,9 +614,11 @@ impl<D: ClientDisk> Client<D> {
             if let ClientWrite::DropTrash(content) = write {
                 // If this gets lost, the content is just deleted again.
                 self.trashed.remove(content);
+                self.unsent.remove(content);
                 continue;
             }
             if let ClientWrite::Trash(content) = write {
+                self.unsent.remove(content);
                 self.trashed.insert(*content, self.commits);
             }
             self.needed = self.commits;
@@ -1117,14 +1123,18 @@ impl<D: ClientDisk> Client<D> {
     pub fn contents_synced(&mut self, synced: &[Content]) -> Result<()> {
         let synced: BTreeSet<&Content> = synced.iter().collect();
         let mut writes = Vec::new();
+        let mut unsent: Vec<Content> = Vec::new();
         for record in self.state.unsynced() {
             // Others were saved too late.
             if record.content.is_some_and(|c| synced.contains(&c)) {
+                unsent.extend(record.fallback.iter().filter(|c| !self.state.trash.contains(c)));
                 writes.extend(record.fallback.iter().copied().map(ClientWrite::Trash));
                 writes.push(ClientWrite::Record(Record { unsynced: false, fallback: Vec::new(), ..record.clone() }));
             }
         }
-        self.commit(writes)
+        self.commit(writes)?;
+        self.unsent.extend(unsent);
+        Ok(())
     }
 
     /// The number of the last commit, for `db_synced`.
@@ -1144,7 +1154,7 @@ impl<D: ClientDisk> Client<D> {
         let trash: Vec<Content> = unneeded.map(|(c, _)| *c).take(at_most).collect();
         for content in &trash {
             if !self.is_used(*content) {
-                self.disk.delete_content(*content)?;
+                self.disk.delete_content(*content, self.unsent.contains(content))?;
             }
         }
         let more = trash.len() == at_most;

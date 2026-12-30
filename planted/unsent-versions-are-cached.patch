@@ -1,0 +1,15 @@
+Test: folder never_had
+
+Every version of a file that syncs all the time stays in the cache.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -1154,7 +1154,7 @@
+         let trash: Vec<Content> = unneeded.map(|(c, _)| *c).take(at_most).collect();
+         for content in &trash {
+             if !self.is_used(*content) {
+-                self.disk.delete_content(*content, self.unsent.contains(content))?;
++                self.disk.delete_content(*content, false)?;
+             }
+         }
+         let more = trash.len() == at_most;

@@ -202,9 +202,9 @@ impl ClientDisk for SimDisk<ClientTables> {
         Ok(self.peek(content).and_then(|b| b.get(offset as usize..(offset + len) as usize)).map(<[u8]>::to_vec))
     }
 
-    fn delete_content(&mut self, content: Content) -> Result<()> {
+    fn delete_content(&mut self, content: Content, unsent: bool) -> Result<()> {
         self.step()?;
-        if let Some(stored) = self.contents.remove(&content) {
+        if let Some(stored) = self.contents.remove(&content).filter(|_| !unsent) {
             self.cache.insert(content, stored.bytes);
         }
         Ok(())

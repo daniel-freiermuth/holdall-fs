@@ -229,7 +229,7 @@ fn wait_or(what: &str, done: impl Fn() -> bool, details: impl Fn() -> String) {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Entry {
     Folder,
     File { content: Vec<u8>, executable: bool, size: u64 },
@@ -2358,6 +2358,69 @@ fn listing() {
     if let Some(command) = std::env::var_os("THEN") {
         let pid = world.clients["one"].id().to_string();
         Command::new("sh").arg("-c").arg(command).env("PID", pid).current_dir(&one).status().unwrap();
+    }
+}
+
+/// Otherwise a database that syncs all the time would push everything else out.
+#[test]
+fn versions_the_server_never_had_do_not_fill_the_cache() {
+    if !isolated("versions_the_server_never_had_do_not_fill_the_cache") {
+        return;
+    }
+    let mut world = World::new("never-sent");
+    let one = world.start("one");
+    let file = File::create(one.join("database")).unwrap();
+    for n in 0..20_u8 {
+        file.write_all_at(&[n; 1000], 0).unwrap();
+        file.sync_all().unwrap();
+    }
+    drop(file);
+    world.wait_until_safe("one");
+    let files = |folder: &str| tree(&world.data("one").join(folder)).into_values().filter(|e| *e != Entry::Folder);
+    let last = Entry::File { content: vec![19; 1000], executable: false, size: 1000 };
+    let cached = || files("cache").filter(|e| !matches!(e, Entry::File { size: 0, .. })).collect::<Vec<_>>();
+    wait_or("the last version", || cached() == [last.clone()], || format!("{} versions are cached", cached().len()));
+    assert_eq!(files("pending").count(), 0);
+}
+
+/// Measures instead of testing: how long a small change with `fsync` takes in
+/// files of different sizes, like a database that commits.
+#[test]
+#[ignore = "takes long and only measures"]
+fn syncing_a_large_open_file() {
+    if !isolated("syncing_a_large_open_file") {
+        return;
+    }
+    let mut world = World::with_instant_copies("syncing");
+    let one = world.start("one");
+    for megabytes in [1_u64, 10, 100, 1000] {
+        let path = one.join(format!("{megabytes} MB"));
+        let mut file = File::create(&path).unwrap();
+        let mut rng = Rng::new(megabytes);
+        for _ in 0..megabytes {
+            let block: Vec<u8> = (0..1 << 17).flat_map(|_| rng.next_u64().to_le_bytes()).collect();
+            file.write_all(&block).unwrap();
+        }
+        file.sync_all().unwrap();
+        let times: Vec<_> = (0..12)
+            .map(|_| {
+                let at = rng.next_u64() % (megabytes << 20) / 4096 * 4096;
+                let start = Instant::now();
+                file.write_all_at(&[rng.next_u64() as u8; 4096], at).unwrap();
+                let written = start.elapsed();
+                file.sync_all().unwrap();
+                (written, start.elapsed())
+            })
+            .collect();
+        let middle = |mut times: Vec<Duration>| {
+            times.sort();
+            times[times.len() / 2]
+        };
+        let writing = middle(times.iter().map(|t| t.0).collect());
+        let all = middle(times.iter().map(|t| t.1).collect());
+        println!("{megabytes:>5} MB: writing takes {writing:.1?}, with fsync {all:.1?}");
+        drop(file);
+        fs::remove_file(&path).unwrap();
     }
 }
 
