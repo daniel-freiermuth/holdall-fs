@@ -667,7 +667,7 @@ Three more simulations work the same way:
 - **Every device has its own access**, which can be limited and withdrawn on its own.
 - **Parts of a lower level never run inside a higher one.** An experimental client is a separate program and shares only the message types.
 
-Still missing for this: permissions per user or device, storage limits and restoring old versions (milestone 3). **Until then, an experimental client can change every file**, though the old content is kept.
+Still missing for this: permissions per user or device, storage limits (both milestone 3) and restoring old versions. **Until then, an experimental client can change every file**, though the old content is kept.
 
 **Rules for level 1:**
 
@@ -707,7 +707,7 @@ Each milestone must pass before the next one starts.
 | 0 | **Riskiest parts tried out**: `core` with the simulator, a minimal server and a simple test folder using `fuser` | Pending changes survive simulated crashes and lost confirmations; normal programs can save through the folder; a list of 3 million files stays fast, and work can start before it is loaded completely |
 | 1 | **Read-only folder** | Instant listing, partial reads, cache policy and network switching work |
 | 2 | **Pending changes** | All rules in section 2 survive the tests in section 7, for one user with several devices |
-| 3 | **Users, sharing, old versions** | Permission, revocation and restore tests pass |
+| 3 | **Users, sharing** | Permission and revocation tests pass, and the server still has every old version. A comfortable way to restore them can come later |
 | 4 | **Web access, links, thumbnails** | Works on phones; links stop when a user is disabled |
 | 5 | **Trial** | Several weeks of daily use with **copies** of real files, without unexplained differences |
 
