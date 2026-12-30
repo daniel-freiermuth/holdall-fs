@@ -1291,6 +1291,52 @@ fn folders_open_before_the_list_is_complete() {
     assert_eq!(fs::read_dir(&one).unwrap().count(), 3_001);
 }
 
+/// `..` in a list, which some programs use to find the way to the top.
+#[test]
+fn listings_name_the_folder_above() {
+    if !isolated("listings_name_the_folder_above") {
+        return;
+    }
+    let mut world = World::new("above");
+    let one = world.start("one");
+    fs::create_dir_all(one.join("a/b")).unwrap();
+    let above = |path: &Path| {
+        let mut entries = rustix::fs::Dir::read_from(File::open(path).unwrap()).unwrap().map(Result::unwrap);
+        entries.find(|e| e.file_name() == c"..").unwrap().ino()
+    };
+    let inode = |path: &Path| fs::metadata(path).unwrap().ino();
+    assert_eq!(above(&one.join("a/b")), inode(&one.join("a")));
+    assert_eq!(above(&one.join("a")), inode(&one));
+}
+
+/// Some programs list the same folder again and again.
+#[test]
+fn finished_listings_take_no_memory() {
+    if !isolated("finished_listings_take_no_memory") {
+        return;
+    }
+    let mut world = World::new("listings");
+    seed_server(&mut world, 1, 10_000);
+    let one = world.start("one");
+    world.wait_until_safe("one");
+    let list = |times| {
+        for _ in 0..times {
+            assert_eq!(fs::read_dir(one.join("Folder 000000")).unwrap().count(), 10_000);
+        }
+    };
+    let used = || -> usize {
+        let status = fs::read_to_string(format!("/proc/{}/status", world.clients["one"].id())).unwrap();
+        let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:")).unwrap();
+        line.trim().trim_end_matches(" kB").parse::<usize>().unwrap() * 1024 / MB
+    };
+    list(10);
+    let before = used();
+    list(100);
+    let more = used().saturating_sub(before);
+    println!("{more} MB more than {before} MB");
+    assert!(more < 50, "{more} MB more than {before} MB");
+}
+
 #[test]
 fn changes_from_other_devices_appear_at_once() {
     if !isolated("changes_from_other_devices_appear_at_once") {
