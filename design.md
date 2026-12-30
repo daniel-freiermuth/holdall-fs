@@ -299,7 +299,7 @@ Numbers also cover a client whose data folder was deleted or restored: its numbe
 - The restored server doesn't know devices that were added after the backup. They have to be added again and keep their data folder; then they bring back their files as well.
 - Without any device that has the newest files, they are lost. Clients keep everything they have saved or opened only until the cache is full.
 
-**If a device is added again** with its data folder, for example because it was removed by mistake, it goes the same way, although the server lacks nothing. The device has another number now, and the server neither accepts new files with the old one nor says what became of changes that were on their way. The list shows it: a new file that is in it has arrived, any other gets a new ID. Without pending changes of this kind, nothing special happens.
+**If a device is added again** with its data folder, for example because it was removed by mistake, it goes the same way, although the server lacks nothing. The device has another number now, and the server neither accepts new files with the old one nor says what became of changes that were on their way. The list shows it: a new file that is in it has arrived, any other gets a new ID. A changed version may have become a conflict copy; it is recognized by its content and by the old number in its name, and isn't sent a second time. Without pending changes of this kind, nothing special happens.
 
 ### 3.10 Status
 

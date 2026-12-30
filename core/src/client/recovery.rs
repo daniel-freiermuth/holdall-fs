@@ -93,6 +93,23 @@ impl<D: ClientDisk> Client<D> {
         self.commit(writes)
     }
 
+    /// Those in the new list with content that is on its way.
+    fn conflict_copies(&self) -> BTreeMap<Content, Vec<Node>> {
+        let sending = |r: &Record| {
+            let Action::SetContent { content, .. } = r.inflight.as_ref()?.action else { return None };
+            Some((content, Vec::new()))
+        };
+        let mut copies: BTreeMap<_, _> = self.state.records.values().filter_map(|r| sending(r)).collect();
+        if !copies.is_empty() {
+            for copy in self.disk.lists().incoming_copies() {
+                if let Some(same) = copy.content.and_then(|c| copies.get_mut(&c)) {
+                    same.push(copy);
+                }
+            }
+        }
+        copies
+    }
+
     /// Whether `finish_recovery` can be called.
     pub fn can_finish_recovery(&self) -> bool {
         self.state.recovery.as_ref().is_some_and(|r| r.complete)
@@ -114,6 +131,7 @@ impl<D: ClientDisk> Client<D> {
             ids: BTreeMap::new(),
             next_node: self.state.next_node,
             missing: Vec::new(),
+            copies: self.conflict_copies(),
         };
         plan.make(&differences);
         let Plan { needed, records, ids, next_node, missing, .. } = plan;
@@ -180,6 +198,8 @@ struct Plan<'a, D> {
     next_node: u32,
     /// Files that are neither on the server nor here.
     missing: Vec<(String, Content)>,
+    /// Conflict copies on the server that may be ours.
+    copies: BTreeMap<Content, Vec<Node>>,
 }
 
 impl<D: ClientDisk> Plan<'_, D> {
@@ -187,7 +207,25 @@ impl<D: ClientDisk> Plan<'_, D> {
         let changed: BTreeSet<NodeId> = differences.iter().filter_map(|(old, _)| old.as_ref()).map(|n| n.id).collect();
         let pending: Vec<NodeId> = self.records.keys().copied().collect();
         for id in &pending {
-            let Some(record) = self.records.remove(id).and_then(|r| self.unsend(r)) else { continue };
+            let Some(mut record) = self.records.remove(id) else { continue };
+            if let Some((original, copy)) = self.became_a_copy(&record) {
+                record.inflight = None;
+                record.attention = None;
+                let later = record.conflicted(&original, &copy, self.client.synced(copy.id).is_some());
+                match later {
+                    // The user has already worked on the copy.
+                    Some(later) if self.client.state.records.contains_key(&copy.id) => {
+                        if later.edited {
+                            self.create(later);
+                        }
+                    }
+                    Some(later) => _ = self.records.insert(copy.id, later),
+                    None => {}
+                }
+                self.records.insert(*id, record);
+                continue;
+            }
+            let Some(record) = self.unsend(record) else { continue };
             let sent = self.client.state.records.get(id).is_some_and(|r| r.inflight.is_some());
             // This device may have been added again, with another number.
             let foreign = id.device != self.client.device;
@@ -265,6 +303,26 @@ impl<D: ClientDisk> Plan<'_, D> {
             self.needed.insert(content);
             true
         })
+    }
+
+    /// The file and the conflict copy that the server has made of our version, if
+    /// only the answer is missing. Sent again, it would become a second copy.
+    fn became_a_copy(&mut self, record: &Record) -> Option<(Node, Node)> {
+        let change = record.inflight.as_ref()?;
+        let Action::SetContent { base, content, .. } = change.action else { return None };
+        let original = self.restored(record.id)?;
+        // Then there was no conflict, so an equal copy is an older one.
+        if original.content_version == base || original.content == Some(content) {
+            return None;
+        }
+        let by_us = format!(", device {})", change.id.device);
+        let ours = self.copies.get(&content)?.iter().position(|copy| {
+            let newer = base == RECOVERED || copy.content_version > base;
+            // Whoever has moved it may also have changed its name.
+            let moved = copy.place_version != copy.content_version;
+            newer && !self.is_lost(copy.content_version) && (moved || copy.name.contains(&by_us))
+        })?;
+        Some((original, self.copies.get_mut(&content)?.swap_remove(ours)))
     }
 
     /// Takes back changes on their way: what they were based on is uncertain.

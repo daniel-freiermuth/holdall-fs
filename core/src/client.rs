@@ -112,6 +112,28 @@ impl Record {
         }
     }
 
+    /// What we have sent became a conflict copy. Later edits and deletes were
+    /// meant for our version, so they go to the copy, and this returns them.
+    /// But if the user has `seen` the copy already, it isn't deleted.
+    fn conflicted(&mut self, original: &Node, copy: &Node, seen: bool) -> Option<Self> {
+        let fallback = std::mem::take(&mut self.fallback);
+        let of_copy = Self::of(copy);
+        let later = if self.edited {
+            let (content, attributes, unsynced) = (self.content, self.attributes, self.unsynced);
+            Some(Self { edited: true, content, attributes, unsynced, fallback, ..of_copy })
+        } else if self.deleted {
+            (!seen).then_some(Self { deleted: true, ..of_copy })
+        } else {
+            self.touched.then_some(Self { touched: true, attributes: self.attributes, ..of_copy })
+        };
+        self.edited = false;
+        self.touched = false;
+        self.deleted = false;
+        self.unsynced = false;
+        self.base_content = original.content_version;
+        later
+    }
+
     fn sending(&self, matches: impl Fn(&Action) -> bool) -> bool {
         self.inflight.as_ref().is_some_and(|c| matches(&c.action))
     }
@@ -1699,33 +1721,17 @@ impl<D: ClientDisk> Client<D> {
             Outcome::Conflict { original, copy } => {
                 learn(&mut writes, &original);
                 learn(&mut writes, &copy);
-                // Later edits and deletes were meant for our version. But the
-                // user may already have seen the copy and worked on it.
-                if record.edited {
-                    let ours = Record {
-                        edited: true,
-                        content: record.content,
-                        attributes: record.attributes,
-                        unsynced: record.unsynced,
-                        fallback: std::mem::take(&mut record.fallback),
-                        ..Record::of(&copy)
-                    };
-                    if self.state.records.contains_key(&copy.id) {
-                        self.as_new_file(ours, &mut writes);
-                    } else {
-                        writes.push(ClientWrite::Record(ours));
+                let later = record.conflicted(&original, &copy, self.synced(copy.id).is_some());
+                match later {
+                    // The user has already worked on the copy.
+                    Some(later) if self.state.records.contains_key(&copy.id) => {
+                        if later.edited {
+                            self.as_new_file(later, &mut writes);
+                        }
                     }
-                } else if record.deleted && self.synced(copy.id).is_none() {
-                    writes.push(ClientWrite::Record(Record { deleted: true, ..Record::of(&copy) }));
-                } else if record.touched && !self.state.records.contains_key(&copy.id) {
-                    let attributes = record.attributes;
-                    writes.push(ClientWrite::Record(Record { touched: true, attributes, ..Record::of(&copy) }));
+                    Some(later) => writes.push(ClientWrite::Record(later)),
+                    None => {}
                 }
-                record.edited = false;
-                record.touched = false;
-                record.deleted = false;
-                record.unsynced = false;
-                record.base_content = original.content_version;
             }
             Outcome::Merged(node) => {
                 learn(&mut writes, &node);

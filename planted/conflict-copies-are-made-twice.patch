@@ -1,0 +1,16 @@
+Test: simulator --test client
+
+A device that is added again doesn't recognize its conflict copy and sends the
+version once more.
+
+--- a/core/src/client/recovery.rs
++++ b/core/src/client/recovery.rs
+@@ -312,7 +312,7 @@
+         let Action::SetContent { base, content, .. } = change.action else { return None };
+         let original = self.restored(record.id)?;
+         // Then there was no conflict, so an equal copy is an older one.
+-        if original.content_version == base || original.content == Some(content) {
++        if original.content_version != base || original.content == Some(content) {
+             return None;
+         }
+         let by_us = format!(", device {})", change.id.device);

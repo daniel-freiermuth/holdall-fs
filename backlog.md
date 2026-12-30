@@ -40,10 +40,10 @@ Nothing in progress.
 - **Why:** in `(first; second) > file`, the half-written state becomes a version on this device when the first program ends. It isn't uploaded before the file is closed or open for 10 minutes, but a crash at that moment would leave it in place of the old version.
 - **Done when:** a crash at any moment leaves the old version or the finished one in place, and the half-written one is set aside as after other crashes. A test with real programs shows it, and a program that closes its file still knows that it is saved.
 
-### 77. One conflict copy too many after adding a device again
+### 22. Symbolic links, hard links, extended attributes, permissions
 
-- **Why:** a change becomes a conflict copy, and the answer gets lost. If the device is then removed and added again, it sends the change once more, which makes a second copy. Nothing is lost, but it can make the nightly simulation fail: `SEED=40051307 cargo test --release -p holdall-simulator --test simulation three`.
-- **Done when:** the device recognizes its own conflict copy in the list, and this run passes.
+- **Why:** symbolic links are common, for example in project folders, and can't be created in the folder. `chmod 600` seems to succeed but has no effect.
+- **Done when:** we have decided what to support, symbolic links work on all devices, and everything else gives a clear error instead of seeming to succeed.
 
 ## Later
 
@@ -56,7 +56,6 @@ Nothing in progress.
 - **76. Deleted files are still uploaded** if their upload has begun while they were open. Nothing is wrong afterwards, but for a large file it wastes time and space.
 - **78. Fast `fsync` without instant copies.** On ext4, the first write after an `fsync` still copies the whole file (see `design.md`, section 3.3). With 1 GB, that takes about as long as writing it.
 - **21. Config file and proper command line**, e.g. with `clap`.
-- **22. Symbolic links, hard links, extended attributes, permissions.** Decide what to support; at least symbolic links are common. Until then, `chmod 600` seems to succeed but has no effect.
 - **67. Date of the top folder.** It is always 1970.
 
 ### Milestone 3: users, sharing, old versions

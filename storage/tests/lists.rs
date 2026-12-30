@@ -127,6 +127,7 @@ fn the_client_lists_match() {
         assert_eq!(sorted(db.synced_named(folder, name)), sorted(tables.synced_named(folder, name)));
         assert_eq!(db.incoming(node), tables.incoming(node));
         assert_eq!(sorted(db.incoming_named(folder, name)), sorted(tables.incoming_named(folder, name)));
+        assert_eq!(sorted(db.incoming_copies()), sorted(tables.incoming_copies()));
         assert_eq!(db.differences(), tables.differences());
         assert_eq!(db.load().unwrap(), *tables.state());
     }

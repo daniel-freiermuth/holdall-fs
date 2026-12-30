@@ -1,0 +1,16 @@
+Test: simulator --test client
+
+A device that is added again takes someone else's conflict copy for its own, so
+its version never arrives where it belongs.
+
+--- a/core/src/client/recovery.rs
++++ b/core/src/client/recovery.rs
+@@ -320,7 +320,7 @@
+             let newer = base == RECOVERED || copy.content_version > base;
+             // Whoever has moved it may also have changed its name.
+             let moved = copy.place_version != copy.content_version;
+-            newer && !self.is_lost(copy.content_version) && (moved || copy.name.contains(&by_us))
++            newer && !self.is_lost(copy.content_version) && (moved || !copy.name.is_empty())
+         })?;
+         Some((original, self.copies.get_mut(&content)?.swap_remove(ours)))
+     }

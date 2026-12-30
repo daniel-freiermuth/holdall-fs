@@ -47,6 +47,8 @@ pub trait ClientLists {
 
     fn incoming(&self, id: NodeId) -> Option<Node>;
     fn incoming_named(&self, folder: NodeId, name: &str) -> Vec<Node>;
+    /// All conflict copies, also deleted ones: files whose ID the server picked.
+    fn incoming_copies(&self) -> Vec<Node>;
     /// Nodes that aren't the same in both lists: first ours, then the incoming.
     fn differences(&self) -> Vec<(Option<Node>, Option<Node>)>;
 }
