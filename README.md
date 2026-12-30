@@ -4,7 +4,7 @@
 
 A central file server for a small group of people. On Linux, its files appear as a normal folder: everything is visible, content is downloaded when a program reads it, and changes are uploaded in the background.
 
-**The most important goal is to never lose data silently.** Speed and features come after that.
+**The most important goal is to never lose data silently.** Speed and features come after that. [goals.md](goals.md) says what else it wants to be, and what not.
 
 > **Not ready for real files.** Every device can see and change everything. Use generated files only.
 
@@ -129,6 +129,7 @@ cargo test --release -p holdall-client --test folder a_million -- --ignored --no
 
 | Document | Answers |
 |---|---|
+| [goals.md](goals.md) | What do we want, and what not? |
 | [requirements.md](requirements.md) | What do we need, and why? |
 | [comparison.md](comparison.md) | Why not use something that exists? |
 | [design.md](design.md) | How does it work? |

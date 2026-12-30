@@ -6,13 +6,7 @@ Status: draft for review. Describes what is needed, not which product or design 
 
 A central file server for five people. Its files appear on Linux as a normal folder: everything is visible, content downloads when opened, and changes upload in the background. Users share folders with each other and create public links without an admin.
 
-If requirements conflict, this order decides:
-
-1. **Never lose data silently.**
-2. **Limit the damage a compromised user can do.**
-3. **Feel like a local disk.**
-4. **Make sharing easy.**
-5. Everything else.
+If requirements conflict, the order of the goals in [goals.md](goals.md) decides. First of all: **never lose data silently.**
 
 ## 2. How to read this
 
@@ -216,14 +210,7 @@ A program can only rely on data surviving a power cut once the system has confir
 
 ## 7. Not planned
 
-These limits keep the project focused. Leaving out Windows and macOS is confirmed; the others are proposed:
-
-- Calendar, contacts, chat or online document editing
-- Several people editing one document at the same time
-- Several servers sharing the work, or automatic failover
-- A Windows or macOS folder client
-- Hiding file contents from the server's administrator
-- Protecting files that a compromised user is allowed to read
+See the non-goals in [goals.md](goals.md).
 
 ## 8. Open questions
 
