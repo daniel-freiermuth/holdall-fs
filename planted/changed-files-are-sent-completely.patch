@@ -1,0 +1,15 @@
+Test: folder only_changed_parts
+
+A small change in a large file uploads all of it.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -1715,7 +1715,7 @@
+                 if self.uploads.contains_key(&content) {
+                     let parts = content.size.div_ceil(self.limits.part_size);
+                     // A single part is sent just as fast.
+-                    let similar = (parts > 1 && compared < parts).then(|| self.known_file(content)).flatten();
++                    let similar = (parts > u64::MAX - 1 && compared < parts).then(|| self.known_file(content)).flatten();
+                     let upload = match similar {
+                         _ if offsets.is_empty() => Upload::Complete,
+                         Some(node) => Upload::Comparing { node, first: compared, hashes: None, offsets },

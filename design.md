@@ -449,11 +449,12 @@ Every request carries the protocol number and the device's token. An exchange al
 | `Name`: what is called this in this folder? | The file or folder, or nothing. Also only until then |
 | `Offer`: I have this content | Which parts are missing |
 | `Part`: here is one of them | None; the next offer shows what arrived |
+| `Compare`: this file is similar to the one you have; here are the hashes of its parts | None; the next offer shows what is still missing |
 | `Commit`: do these changes | A result for each: done, merged, conflict, refused, or content missing |
 
 **Example:** Anna saves `Report.odt` while Ben has the folder open.
 
-1. Anna's client sends `Offer` with the checksum. The server answers `Missing` with the parts it needs.
+1. Anna's client sends `Offer` with the checksum. The server answers `Missing` with the parts it needs. If the file is larger than one part, they first find out which ones have changed, see "Checksums and partial transfers".
 2. The client sends the `Part`s and another `Offer`. Now nothing is missing.
 3. The client sends `Commit`: change 17, new content for this file, based on version 4812. The server checks the content, stores everything durably and answers `Done` with version 4813.
 4. If this answer is lost, the client sends change 17 again. The server knows the number and repeats its answer.
@@ -511,9 +512,31 @@ BLAKE3 calculates a file's checksum as a tree. One checksum therefore covers sev
 
 The trees take about 0.7 GB for 3 TB. They only save time: the server checks every part before sending it, and calculates a missing or damaged tree again.
 
-**Only changed parts are transferred** in both directions if data was edited in place or appended. The server builds the new version from the old one and the new parts, then checks the complete result. If data was inserted near the beginning, everything after it is sent again. Solving that would add complexity with little benefit for media and office files.
+**Uploads only contain changed parts.** A file that the server has another version of is compared before anything is sent:
 
-If ZFS supports block cloning for the copied parts, old and new versions also share disk space. This needs testing; without it only the disk use is higher.
+1. The client sends `Offer` as always. The answer also says up to which part the server has compared already.
+2. The client sends the hashes of the next parts with `Compare`, at most 1000 at once (256 MB). That is 32 bytes for 256 KB, so 128 KB for a file of 1 GB. They are read while programs go on, and other changes go ahead in between.
+3. The server compares them with its current version of this file, whichever that is, and copies the equal parts into the upload, as if they had been sent.
+4. The client sends the parts that are still missing. The server checks the complete content as always, so nothing depends on the comparison being right.
+
+- **The client needs no old version and remembers nothing.** This also works after a restart, and if a program has written the whole file again. A connection that keeps breaking doesn't start over, because the server says how far it got.
+- **A damaged old version can't stop a new one.** If the complete content turns out wrong although parts were copied, the server doesn't compare again, and the client sends everything.
+- **Hashes tell nothing about other files.** The server only compares with the file that is being changed.
+- **If data was inserted near the beginning**, everything after it is sent again. Solving that would add complexity with little benefit for media and office files. New files are sent completely too, even if they are similar to others.
+
+Measured with 4 KB changed in the middle, over 1 MB/s and 50 ms (`changing_a_large_file`):
+
+| File | Sent | Uploaded after |
+|---|---|---|
+| 10 MB | 0.3 MB | 0.7 s |
+| 100 MB | 0.3 MB | 0.9 s |
+| 1 GB | 0.4 MB | 3 s |
+
+About 1 s of the 3 s is the client reading the file when it is closed. Sending all of it takes 17 minutes.
+
+Downloads still fetch every part that is read (number 85).
+
+**Old and new versions share the equal parts on the server's disk** if the file system supports it. Seen with `filefrag` on Btrfs. ZFS calls it block cloning, which still needs testing; without it only the disk use is higher.
 
 ### Cleaning up
 

@@ -4,9 +4,14 @@ use crate::files::{BREAK, LONGEST_TURN, Shared};
 use crate::remote::FIRST_REST;
 use crate::status::{self, halted};
 use holdall_core::client::Unknown;
-use holdall_core::protocol::{Envelope, Halt, LONGEST_WAIT, Reply, Request, Response, Seq};
+use holdall_core::parts::{Hash, PART, leaf, part_len};
+use holdall_core::protocol::{Content, Envelope, Halt, LONGEST_WAIT, Reply, Request, Response, Seq};
+use std::fs::File;
 use std::io;
 use std::iter::Peekable;
+use std::ops::Range;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -37,6 +42,7 @@ const GATHER: Duration = Duration::from_millis(100);
 fn size(request: &Request) -> usize {
     match request {
         Request::Part { bytes, .. } => bytes.len() + 64,
+        Request::Compare { hashes, .. } => size_of_val(hashes.as_slice()) + 64,
         // They stay together: some depend on each other.
         Request::Commit { changes } => changes.len() * 256,
         _ => 64,
@@ -52,7 +58,7 @@ fn in_portions(response: Response) -> Vec<Response> {
 }
 
 fn is_content(request: &Request) -> bool {
-    matches!(request, Request::Part { .. } | Request::Offer { .. })
+    matches!(request, Request::Part { .. } | Request::Offer { .. } | Request::Compare { .. })
 }
 
 /// Takes as much as fits into one message, but at least one request.
@@ -80,7 +86,31 @@ fn next_limit(limit: usize, bytes: usize, took: Option<Duration>) -> usize {
     }
 }
 
+fn hash_parts(file: &Path, content: Content, parts: Range<u64>) -> io::Result<Vec<Hash>> {
+    let file = File::open(file)?;
+    let mut bytes = Vec::new();
+    let hash = |part| {
+        bytes.resize(part_len(content.size, part) as usize, 0);
+        file.read_exact_at(&mut bytes, part * PART).map(|()| leaf(part, &bytes))
+    };
+    parts.map(hash).collect()
+}
+
 impl Shared {
+    /// Lets the server find out which parts of changed files it has already.
+    /// Programs can go on while they are read.
+    fn compare_parts(&self) {
+        let (wanted, pending) = {
+            let state = self.lock();
+            (state.client.to_compare(), state.client.disk.pending())
+        };
+        for (content, parts) in wanted {
+            let hashes = hash_parts(&pending.path(content), content, parts);
+            // Then it is sent completely, which also tells the user if it is gone.
+            self.lock().client.compare(content, hashes.ok());
+        }
+    }
+
     fn send(&self, requests: Vec<Request>) -> Result<Seq, String> {
         let sent = self.try_send(requests);
         let mut state = self.lock();
@@ -154,6 +184,7 @@ impl Shared {
     /// Returns when to go on if there may be more to do.
     fn exchange(&self) -> Result<Option<Duration>, String> {
         self.finish_recovery()?;
+        self.compare_parts();
         let start = Instant::now();
         let durable = self.lock().client.is_durable();
         let mut requests = self.save_all(true).map_err(|_| "local storage failed")?;
@@ -306,7 +337,7 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use holdall_core::protocol::{Action, Change, ChangeId, Content, ROOT};
+    use holdall_core::protocol::{Action, Change, ChangeId, ROOT};
 
     #[test]
     fn messages_have_a_limited_size() {
@@ -332,6 +363,14 @@ mod tests {
         assert_eq!(counts(vec![part(1000), part(1000), part(1000), part(1000)]), [4]);
         // Too large for any message, so it is sent alone.
         assert_eq!(counts(vec![part(2 * MAX_BODY), part(10)]), [1, 1]);
+
+        let compare = |count| {
+            let (content, node) = (Content::of(b""), ROOT);
+            Request::Compare { content, node, first: 0, hashes: vec![Hash::default(); count] }
+        };
+        let most = (half - 64) / size_of::<Hash>();
+        assert_eq!(counts(vec![compare(most), compare(most)]), [2]);
+        assert_eq!(counts(vec![compare(most), compare(most + 1)]), [1, 1]);
 
         // Changes don't wait for much content.
         let feed = || Request::Feed { since: 1 };

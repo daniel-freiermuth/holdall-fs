@@ -4,12 +4,12 @@ Every round asks again about all files that wait for their upload.
 
 --- a/core/src/client.rs
 +++ b/core/src/client.rs
-@@ -1546,7 +1546,7 @@
- 
-     fn upload(&mut self, content: Content, budget: &mut u64, requests: &mut Vec<Request>) -> Result<()> {
-         if let Some(Upload::Missing(offsets)) = self.uploads.get(&content) {
--            if *budget == 0 {
-+            if *budget == u64::MAX {
-                 return Ok(()); // Its turn comes later. Asking again would tell nothing new.
-             }
-             for offset in offsets {
+@@ -1597,7 +1597,7 @@
+         if matches!(upload, Some(Upload::Comparing { hashes: None, .. })) {
+             return Ok(()); // The caller has to do something first.
+         }
+-        if *budget == 0 && matches!(upload, Some(Upload::Comparing { .. } | Upload::Missing(_))) {
++        if *budget == u64::MAX && matches!(upload, Some(Upload::Comparing { .. } | Upload::Missing(_))) {
+             return Ok(()); // Its turn comes later. Asking again would tell nothing new.
+         }
+         if let Some(Upload::Comparing { node, first, hashes: Some(hashes), .. }) = upload {

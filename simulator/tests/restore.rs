@@ -6,12 +6,11 @@
 use holdall_core::client::{Client, Error, Handle, Recovered, Unknown, View};
 use holdall_core::disk::{ClientLists, Database};
 use holdall_core::protocol::*;
-use holdall_core::server::{Limits, Server};
-use holdall_simulator::{ClientTables, Crash, Rng, ServerTables, SimDisk, client_limits, for_each_seed};
+use holdall_core::server::Server;
+use holdall_simulator::{
+    ClientTables, Crash, Rng, SERVER_LIMITS, ServerTables, SimDisk, client_limits, compare_parts, for_each_seed,
+};
 use std::collections::{BTreeMap, BTreeSet};
-
-const PART: u64 = 5;
-const SERVER: Limits = Limits { part_size: PART, feed_nodes: 3 };
 
 type Device = Client<SimDisk<ClientTables>>;
 type Tree = BTreeMap<String, (Option<Content>, Attributes)>;
@@ -81,7 +80,7 @@ fn tree(client: &Device) -> Tree {
 
 impl World {
     fn new(seed: u64, clients: u32, log: bool) -> Self {
-        let server = Server::start(SimDisk::default(), SERVER, [0; 16]).unwrap();
+        let server = Server::start(SimDisk::default(), SERVER_LIMITS, [0; 16]).unwrap();
         Self {
             rng: Rng::new(seed),
             backup: server.disk.clone(),
@@ -114,7 +113,7 @@ impl World {
         self.runs += 1;
         let mut id = [0; 16];
         id[..4].copy_from_slice(&self.runs.to_le_bytes());
-        self.server = Server::start(disk, SERVER, id).unwrap();
+        self.server = Server::start(disk, SERVER_LIMITS, id).unwrap();
     }
 
     fn back_up(&mut self) {
@@ -128,7 +127,9 @@ impl World {
 
     fn text(&mut self) -> Vec<u8> {
         self.texts += 1;
-        format!("{}:{}", self.texts, "x".repeat(self.rng.below(9))).into_bytes()
+        // Everything after the first part is similar in all of them.
+        let start = format!("{}:", self.texts);
+        format!("{start:x<5}{}", "x".repeat(self.rng.below(9))).into_bytes()
     }
 
     /// Something a user does.
@@ -275,6 +276,7 @@ impl World {
                 self.exchange(i, requests);
             }
         } else {
+            compare_parts(&mut self.clients[i], &mut self.rng);
             let requests = self.clients[i].poll().unwrap();
             self.recent[i].clear();
             self.exchange(i, requests);

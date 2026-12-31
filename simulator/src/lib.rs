@@ -7,8 +7,8 @@ mod run;
 mod seeds;
 mod tables;
 
-pub use disk::{Crash, SimDisk};
+pub use disk::{Crash, PART, SimDisk, compare_parts};
 pub use rng::Rng;
-pub use run::{Config, Stats, client_limits, run};
+pub use run::{Config, SERVER_LIMITS, Stats, client_limits, run};
 pub use seeds::for_each_seed;
 pub use tables::{ClientTables, ServerTables, Tables};

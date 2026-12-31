@@ -1,11 +1,11 @@
 //! Exact rules of the server that random sequences rarely or never reach.
 
 use holdall_core::disk::{Database, ServerLists};
+use holdall_core::parts::leaf;
 use holdall_core::protocol::*;
-use holdall_core::server::{Limits, Server};
-use holdall_simulator::{ServerTables, SimDisk};
+use holdall_core::server::Server;
+use holdall_simulator::{PART, SERVER_LIMITS, ServerTables, SimDisk};
 
-const PART: u64 = 5;
 const SERVER: Id = [9; 16];
 const CLIENT: Id = [1; 16];
 const RUN: Id = [5; 16];
@@ -18,8 +18,7 @@ struct World {
 
 impl World {
     fn new() -> Self {
-        let limits = Limits { part_size: PART, feed_nodes: 3 };
-        Self { server: Server::start(SimDisk::default(), limits, RUN).unwrap(), changes: 0 }
+        Self { server: Server::start(SimDisk::default(), SERVER_LIMITS, RUN).unwrap(), changes: 0 }
     }
 
     fn handle(&mut self, request: Request) -> Option<Response> {
@@ -124,6 +123,110 @@ fn only_fitting_parts_of_an_upload_count() {
     assert_eq!(world.missing(empty), [0u64; 0]);
 }
 
+impl World {
+    /// Offsets of missing parts, and how far comparing got.
+    fn progress(&mut self, content: Content) -> (Vec<u64>, u64) {
+        match self.handle(Request::Offer { content }) {
+            Some(Response::Missing { offsets, compared, .. }) => (offsets, compared),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn compare(&mut self, node: NodeId, text: &str, first: usize, count: usize) {
+        let parts = (0..).zip(text.as_bytes().chunks(PART as usize)).skip(first).take(count);
+        let hashes = parts.map(|(part, bytes)| leaf(part, bytes)).collect();
+        let content = Content::of(text.as_bytes());
+        assert_eq!(self.handle(Request::Compare { content, node, first: first as u64, hashes }), None);
+    }
+}
+
+fn set(base: &Node, text: &str) -> Action {
+    Action::SetContent { base: base.content_version, content: Content::of(text.as_bytes()), attributes: ATTRIBUTES }
+}
+
+#[test]
+fn only_changed_parts_are_missing() {
+    let mut world = World::new();
+    let old = world.file(1, ROOT, "a", "aaaaabbbbbcccccdd");
+    // The second part is new, and the last one has got longer.
+    let text = "aaaaaBbbbbcccccddd";
+    let content = Content::of(text.as_bytes());
+    let all = vec![0, 5, 10, 15];
+    let nothing = (all.clone(), 0);
+
+    world.compare(old.id, text, 1, 2);
+    assert_eq!(world.progress(content), nothing, "the first part was skipped");
+    world.compare(old.id, text, 0, 3);
+    assert_eq!(world.progress(content), nothing, "more than allowed at once");
+    let request = Request::Compare { content, node: old.id, first: 0, hashes: vec![leaf(0, b"aaaaa")] };
+    assert_eq!(world.server.handle(false, 1, request).unwrap(), None);
+    assert_eq!(world.progress(content), nothing, "compared without access");
+
+    world.compare(old.id, text, 0, 2);
+    assert_eq!(world.progress(content), (vec![5, 10, 15], 2));
+    world.compare(old.id, text, 0, 2);
+    assert_eq!(world.progress(content), (vec![5, 10, 15], 2), "a repeated message counted");
+    world.compare(old.id, text, 2, 2);
+    assert_eq!(world.progress(content), (vec![5, 15], 4));
+    let request = Request::Compare { content, node: old.id, first: 4, hashes: vec![[0; 32]] };
+    world.handle(request);
+    assert_eq!(world.progress(content).1, 4, "there is nothing after the end");
+    world.part(content, 5, b"Bbbbb");
+    assert_eq!(world.change(old.id, set(&old, text)), Outcome::NeedContent);
+    world.part(content, 15, b"ddd");
+    assert_eq!(world.done(old.id, set(&old, text)).content, Some(content));
+    assert_eq!(world.server.disk.peek(content), Some(text.as_bytes()));
+}
+
+#[test]
+fn unknown_files_have_no_parts_in_common() {
+    let mut world = World::new();
+    let folder = world.folder(1, ROOT, "folder");
+    let content = Content::of(b"aaaaabbbbb");
+    for node in [folder.id, id(7)] {
+        world.compare(node, "aaaaabbbbb", 0, 1);
+    }
+    // The client goes on and sends everything.
+    assert_eq!(world.progress(content), (vec![0, 5], 1));
+    assert!(!world.server.is_receiving(1, content));
+}
+
+/// Otherwise the client would compare with the damaged version forever.
+#[test]
+fn a_damaged_old_version_does_not_stop_new_ones() {
+    let mut world = World::new();
+    let old = world.file(1, ROOT, "a", "aaaaabbbbb");
+    world.server.disk.damage(old.content.unwrap());
+    let text = "aaaaaBBBBB";
+    let content = Content::of(text.as_bytes());
+    world.compare(old.id, text, 0, 2);
+    assert_eq!(world.progress(content), (vec![5], 2));
+    world.part(content, 5, b"BBBBB");
+    assert_eq!(world.change(old.id, set(&old, text)), Outcome::NeedContent, "damaged content became a version");
+
+    let (missing, compared) = world.progress(content);
+    assert_eq!(missing, [0, 5]);
+    assert!(compared > 2, "the client would compare again");
+    world.compare(old.id, text, 0, 2);
+    assert_eq!(world.progress(content).0, [0, 5], "took over damaged parts again");
+    world.upload(text);
+    assert_eq!(world.done(old.id, set(&old, text)).content, Some(content));
+
+    // Damage on the way tells nothing about the old version.
+    let other = Content::of(b"0123456789");
+    world.part(other, 0, b"01234");
+    world.part(other, 5, b"wrong");
+    let create = Action::Create {
+        parent: ROOT,
+        name: "b".into(),
+        kind: Kind::File,
+        content: Some(other),
+        attributes: ATTRIBUTES,
+    };
+    assert_eq!(world.change(id(2), create), Outcome::NeedContent);
+    assert_eq!(world.progress(other), (vec![0, 5], 0));
+}
+
 #[test]
 fn uploads_are_refused_without_access_or_above_the_limit() {
     let mut world = World::new();
@@ -137,6 +240,14 @@ fn uploads_are_refused_without_access_or_above_the_limit() {
     // The part would fit, only the content is too large.
     world.part(too_large, 0, b"01234");
     world.part(largest, 0, b"01234");
+
+    // The same if the server has a part of it already.
+    let old = world.file(1, ROOT, "a", "aaaaabbbbb");
+    let compare = |content| Request::Compare { content, node: old.id, first: 0, hashes: vec![leaf(0, b"aaaaa")] };
+    world.handle(compare(too_large));
+    assert_eq!(world.server.disk.copied_parts, 0);
+    world.handle(compare(Content { hash: [1; 32], ..largest }));
+    assert_eq!(world.server.disk.copied_parts, 1);
     assert_eq!(world.missing(largest)[0], PART);
     assert!(!world.server.is_receiving(1, too_large), "stored a part of something that is refused");
 }

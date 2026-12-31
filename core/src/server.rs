@@ -4,10 +4,11 @@
 //! change valid. Nothing is answered before that transaction is durable.
 
 use crate::disk::{Result, ServerDisk, ServerLists};
+use crate::parts::Hash;
 use crate::places::Places;
 use crate::protocol::{
-    Action, Attributes, Change, ChangeId, Content, Envelope, Halt, Id, Kind, Node, NodeId, Outcome, Position,
-    RECOVERED, ROOT, Refusal, Reply, Request, Response, Seq,
+    Action, Attributes, Change, ChangeId, Content, Envelope, Halt, Id, Kind, MAX_COMPARED, Node, NodeId, Outcome,
+    Position, RECOVERED, ROOT, Refusal, Reply, Request, Response, Seq,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,11 +27,13 @@ pub struct Limits {
     pub part_size: u64,
     /// Nodes in one answer.
     pub feed_nodes: usize,
+    /// Parts compared by one request.
+    pub compare_parts: u64,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { part_size: 256 * 1024, feed_nodes: 10_000 }
+        Self { part_size: 256 * 1024, feed_nodes: 10_000, compare_parts: MAX_COMPARED }
     }
 }
 
@@ -105,6 +108,16 @@ impl ServerState {
     }
 }
 
+#[derive(Default)]
+struct Staged {
+    /// Offsets.
+    parts: BTreeSet<u64>,
+    /// Up to this part, the client has sent the hashes.
+    compared: u64,
+    /// Some parts come from an older version.
+    copied: bool,
+}
+
 pub struct Server<D> {
     pub disk: D,
     state: ServerState,
@@ -112,7 +125,7 @@ pub struct Server<D> {
     run_id: Id,
     /// Received parts of uploads in progress. Losing them only costs time.
     /// Each device has its own, so none can spoil the upload of another.
-    staged: BTreeMap<(u32, Content), BTreeSet<u64>>,
+    staged: BTreeMap<(u32, Content), Staged>,
 }
 
 impl<D: ServerDisk> Server<D> {
@@ -220,11 +233,18 @@ impl<D: ServerDisk> Server<D> {
             Request::Offer { content } => {
                 let missing = self.missing(device, content, (*offsets).clamp(1, MAX_OFFSETS));
                 *offsets = offsets.saturating_sub(missing.len());
-                Some(Response::Missing { content, offsets: missing })
+                let compared = self.staged.get(&(device, content)).map_or(0, |s| s.compared);
+                Some(Response::Missing { content, offsets: missing, compared })
             }
             Request::Part { content, offset, bytes } => {
                 if may_write {
                     self.receive(device, content, offset, &bytes)?;
+                }
+                None
+            }
+            Request::Compare { content, node, first, hashes } => {
+                if may_write {
+                    self.compare(device, content, node, first, &hashes)?;
                 }
                 None
             }
@@ -274,7 +294,7 @@ impl<D: ServerDisk> Server<D> {
             return Vec::new();
         }
         let staged = self.staged.get(&(device, content));
-        self.offsets(content.size).filter(|o| staged.is_none_or(|s| !s.contains(o))).take(limit).collect()
+        self.offsets(content.size).filter(|o| staged.is_none_or(|s| !s.parts.contains(o))).take(limit).collect()
     }
 
     fn receive(&mut self, device: u32, content: Content, offset: u64, bytes: &[u8]) -> Result<()> {
@@ -290,13 +310,38 @@ impl<D: ServerDisk> Server<D> {
             return Ok(());
         }
         self.disk.put_part(device, content, offset, bytes)?;
-        self.staged.entry((device, content)).or_default().insert(offset);
+        self.staged.entry((device, content)).or_default().parts.insert(offset);
+        Ok(())
+    }
+
+    /// Only for the next parts. What arrives twice or in another order is
+    /// ignored, and the client asks how far it got.
+    fn compare(&mut self, device: u32, content: Content, node: NodeId, first: u64, hashes: &[Hash]) -> Result<()> {
+        let parts = content.size.div_ceil(self.limits.part_size);
+        let end = first.saturating_add(hashes.len() as u64);
+        let next = self.staged.get(&(device, content)).map_or(0, |s| s.compared);
+        if content.size > MAX_CONTENT
+            || first != next
+            || end > parts
+            || hashes.len() as u64 > self.limits.compare_parts
+            || self.disk.lists().has_content(content)
+        {
+            return Ok(());
+        }
+        let copied = match self.disk.lists().node(node).and_then(|n| n.content) {
+            Some(old) => self.disk.copy_parts(device, content, old, first, hashes)?,
+            None => Vec::new(),
+        };
+        let staged = self.staged.entry((device, content)).or_default();
+        staged.compared = end;
+        staged.copied |= !copied.is_empty();
+        staged.parts.extend(copied.into_iter().map(|part| part * self.limits.part_size));
         Ok(())
     }
 
     /// Whether parts of an unfinished upload are kept.
     pub fn is_receiving(&self, device: u32, content: Content) -> bool {
-        self.staged.contains_key(&(device, content))
+        self.staged.get(&(device, content)).is_some_and(|s| !s.parts.is_empty())
     }
 
     /// Checks a complete upload.
@@ -304,8 +349,14 @@ impl<D: ServerDisk> Server<D> {
         if !self.missing(device, content, 1).is_empty() {
             return Ok(false);
         }
-        self.staged.remove(&(device, content));
-        self.disk.finish_upload(device, content)
+        let staged = self.staged.remove(&(device, content));
+        let right = self.disk.finish_upload(device, content)?;
+        if !right && staged.is_some_and(|s| s.copied) {
+            // The older version may be damaged. Comparing again could go on
+            // forever, so now the client has to send everything.
+            self.staged.insert((device, content), Staged { compared: u64::MAX, ..Staged::default() });
+        }
+        Ok(right)
     }
 
     fn commit(&mut self, may_write: bool, device: u32, changes: Vec<Change>) -> Result<Vec<(ChangeId, Outcome)>> {

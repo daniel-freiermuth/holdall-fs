@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 85.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 87.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -30,11 +30,6 @@ Nothing in progress.
 
 ## Next
 
-### 13. Upload only changed parts of large files
-
-- **Why:** a small change in a 1 GB file uploads the whole file again. Over a slow connection that takes hours, and it is why large open files are only uploaded now and then.
-- **Done when:** after a small change in a large file, only the changed parts are sent, and the server still checks the complete content before it accepts it. The random tests over bad connections cover it.
-
 ### 82. Lost packets slow uploads down
 
 - **Why:** with 2% of them lost, 50 ms and 1 MB/s, uploads only reached a quarter of the speed and downloads half. Uploads use one connection, and TCP takes every loss for a jam.
@@ -45,12 +40,18 @@ Nothing in progress.
 - **Why:** the server only keeps the old contents and their order. Nobody can add the rest later, so it has to be done before real files go in. Restoring the state before an attack needs it, and so does tracking who changed what.
 - **Done when:** the server records time and device for every version, also for renames, moves and deletions, and an existing database is upgraded without losing anything.
 
+### 86. Checking a large upload holds up everyone
+
+- **Why:** the server reads a finished upload completely while no other request can go on, not even reading a movie. That takes about 1 s per GB on a fast disk, and probably ten times as long on hard disks. Copying equal parts without shared blocks does the same.
+- **Done when:** measured with a file of several GB: opening files and other changes don't wait for it. Nothing becomes valid before it is checked.
+
 ## Later
 
 ### Milestone 2: pending changes
 
 - **19. Instant moving and copying inside the folder.** Moving already is, except between shared folders later. Copies could reuse the content instead of reading and storing it again.
 - **60. Full speed on a gigabit connection:** at least 80 MB/s for large files in both directions, as in the requirements. So far only measured on one machine, without a real network. With 50 ms and 100 MB/s, both directions only reach about 11 MB/s: too little is under way at once.
+- **85. Download only changed parts of large files.** Uploads already do. After a small change elsewhere, a movie or disk image that is here completely is fetched again when it is read.
 - **83. Priorities between devices.** Each client only orders its own transfers. If one downloads something large, others still wait behind it on the server's 1 MB/s. The server would have to answer small requests first.
 - **84. Smaller pieces over very slow connections.** Everything waits for the part under way, 256 KB. At 10 KB/s that is 25 s, and opening a file beside a movie takes 27 s, even longer than before number 14 (18 s). Probably rare.
 - **76. Deleted files are still uploaded** if their upload has begun while they were open. Nothing is wrong afterwards, but for a large file it wastes time and space.

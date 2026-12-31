@@ -5,14 +5,16 @@
 
 use holdall_core::client::Client;
 use holdall_core::disk::{Database, ServerLists};
+use holdall_core::parts::leaf;
 use holdall_core::protocol::*;
-use holdall_core::server::{Limits, Server};
-use holdall_simulator::{ClientTables, Rng, ServerTables, SimDisk, client_limits, for_each_seed};
+use holdall_core::server::Server;
+use holdall_simulator::{
+    ClientTables, PART, Rng, SERVER_LIMITS, ServerTables, SimDisk, client_limits, compare_parts, for_each_seed,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 const HONEST: u32 = 1;
 const HOSTILE: u32 = 2;
-const PART: u64 = 5;
 const NAMES: [&str; 9] = ["a", "b", "c.txt", "", "..", "x/y", "nul\0", "a (conflict, device 2)", "ü"];
 
 type Disk = SimDisk<ServerTables>;
@@ -87,7 +89,7 @@ impl World {
     }
 
     fn request(&mut self) -> Request {
-        match self.rng.below(12) {
+        match self.rng.below(14) {
             0 => Request::Feed { since: [0, 5, u64::MAX][self.rng.below(3)] },
             1 => Request::Folder { folder: self.id(), after: NAMES[self.rng.below(NAMES.len())].into() },
             2 => Request::Name { folder: self.id(), name: NAMES[self.rng.below(NAMES.len())].into() },
@@ -103,6 +105,19 @@ impl World {
                 let strange = [1, 7, u64::MAX, u64::MAX - u64::MAX % PART, 1 << 62][self.rng.below(5)];
                 let offset = if self.rng.percent(90) { at as u64 } else { strange };
                 Request::Part { content, offset, bytes: part }
+            }
+            8..10 => {
+                let bytes = text(self.rng.below(6));
+                let content = if self.rng.percent(85) { Content::of(&bytes) } else { self.content() };
+                let mut hashes: Vec<_> =
+                    (0..).zip(bytes.chunks(PART as usize)).map(|(part, bytes)| leaf(part, bytes)).collect();
+                let first = if self.rng.percent(90) { self.rng.below(3) } else { [3, usize::MAX][self.rng.below(2)] };
+                hashes.drain(..first.min(hashes.len()));
+                hashes.truncate(self.rng.below(4));
+                if self.rng.percent(10) {
+                    hashes.push([0; 32]);
+                }
+                Request::Compare { content, node: self.id(), first: first as u64, hashes }
             }
             _ => Request::Commit { changes: (0..=self.rng.below(5)).map(|_| self.change()).collect() },
         }
@@ -134,6 +149,7 @@ impl World {
     }
 
     fn sync(&mut self) {
+        compare_parts(&mut self.honest, &mut self.rng);
         for request in self.honest.poll().expect("no crash armed") {
             let sent = request.clone();
             if let Some(response) = self.server.handle(true, HONEST, request).expect("no crash armed") {
@@ -188,7 +204,7 @@ impl World {
 }
 
 fn run(seed: u64) {
-    let server = Server::start(Disk::default(), Limits { part_size: PART, feed_nodes: 3 }, [1; 16]);
+    let server = Server::start(Disk::default(), SERVER_LIMITS, [1; 16]);
     let (honest, _) = Client::start(SimDisk::default(), HONEST, client_limits(seed)).expect("no crash armed");
     let mut world = World {
         rng: Rng::new(seed),

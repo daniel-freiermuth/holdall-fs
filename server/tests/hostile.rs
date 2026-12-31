@@ -43,6 +43,8 @@ fn requests(rng: &mut Rng) -> Vec<Request> {
         Request::Part { content, offset: number(), bytes: vec![1; 3] },
         Request::Part { content, offset: number(), bytes: vec![1; 1 << 18] },
         Request::Part { content: own, offset: 0, bytes: b"abc".into() },
+        Request::Compare { content, node, first: number(), hashes: vec![[1; 32]; 3] },
+        Request::Compare { content, node, first: 0, hashes: vec![[1; 32]; 1000] },
         Request::Commit {
             changes: vec![
                 change(1, create),

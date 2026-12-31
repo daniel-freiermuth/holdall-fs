@@ -122,7 +122,9 @@ impl Changing {
     }
 }
 
-fn leaf(part: u64, bytes: &[u8]) -> Hash {
+/// The hash of one part in the tree. Equal ones at the same place mean equal
+/// bytes, also in different contents.
+pub fn leaf(part: u64, bytes: &[u8]) -> Hash {
     if bytes.is_empty() {
         return Hash::default(); // Only empty content has an empty part.
     }

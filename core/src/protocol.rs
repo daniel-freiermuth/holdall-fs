@@ -1,17 +1,22 @@
 //! Identifiers and messages shared by client and server.
 
+use crate::parts::Hash;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::time::Duration;
 
 /// Client and server only talk if this is the same on both sides. Increase it
 /// with every change to the messages; `server/tests/protocol.rs` notices them.
-pub const PROTOCOL: u32 = 6;
+pub const PROTOCOL: u32 = 7;
 /// The HTTP header that carries it, in every request and every answer.
 pub const PROTOCOL_HEADER: &str = "holdall-protocol";
 
 /// Position in the server's order of changes.
 pub type Seq = u64;
+
+/// Parts compared at once, see [`Request::Compare`]. With 256 MB, neither side is
+/// busy for long.
+pub const MAX_COMPARED: u64 = 1_000;
 
 /// The base of content that a server restored from a backup may lack: if it was
 /// already a version of the file, nothing is changed. Otherwise both are kept.
@@ -203,6 +208,15 @@ pub enum Request {
     Commit {
         changes: Vec<Change>,
     },
+    /// This content is similar to what `node` has on the server. These are the
+    /// hashes of its parts from number `first` on, see [`crate::parts::leaf`].
+    /// The server takes over those that it has at the same place.
+    Compare {
+        content: Content,
+        node: NodeId,
+        first: u64,
+        hashes: Vec<Hash>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,6 +251,8 @@ pub enum Response {
     Missing {
         content: Content,
         offsets: Vec<u64>,
+        /// Comparing goes on with this part. After the last one, it is over.
+        compared: u64,
     },
     /// This device may not upload.
     Denied {

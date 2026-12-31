@@ -1,8 +1,13 @@
 use crate::Rng;
 use crate::tables::{ClientTables, ServerTables, Tables};
+use holdall_core::client::Client;
 use holdall_core::disk::{ClientDisk, Database, Result, ServerDisk, Stopped};
+use holdall_core::parts::{Hash, leaf};
 use holdall_core::protocol::Content;
 use std::collections::BTreeMap;
+
+/// Tiny, so that short contents have several.
+pub const PART: u64 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Crash {
@@ -41,6 +46,10 @@ pub struct SimDisk<T: Tables> {
     /// What `note_missing` was told.
     pub missing: Vec<(String, Content)>,
     parts: BTreeMap<(u32, Content), BTreeMap<u64, Vec<u8>>>,
+    /// The hashes of the parts of what the server has stored.
+    known: BTreeMap<Content, Vec<Hash>>,
+    /// How many parts were taken over from older versions.
+    pub copied_parts: usize,
     /// Stops at this many more operations.
     fuse: Option<usize>,
 }
@@ -56,6 +65,8 @@ impl<T: Tables> Default for SimDisk<T> {
             cache: BTreeMap::new(),
             missing: Vec::new(),
             parts: BTreeMap::new(),
+            known: BTreeMap::new(),
+            copied_parts: 0,
             fuse: None,
         }
     }
@@ -122,6 +133,12 @@ impl<T: Tables> SimDisk<T> {
     /// Looks at stored content without counting as an operation.
     pub fn peek(&self, content: Content) -> Option<&[u8]> {
         self.contents.get(&content).map(|c| c.bytes.as_slice())
+    }
+
+    /// As if the disk had failed long after everything was synced.
+    pub fn damage(&mut self, content: Content) {
+        let bytes = &mut self.contents.get_mut(&content).expect("only what exists can be damaged").bytes;
+        bytes.iter_mut().for_each(|b| *b ^= 1);
     }
 
     /// Whether a power cut could still damage this content.
@@ -229,12 +246,39 @@ impl ServerDisk for SimDisk<ServerTables> {
         Ok(())
     }
 
+    fn copy_parts(
+        &mut self,
+        device: u32,
+        content: Content,
+        old: Content,
+        first: u64,
+        hashes: &[Hash],
+    ) -> Result<Vec<u64>> {
+        self.step()?;
+        // The hashes were calculated when it was stored, so they don't tell
+        // whether it was damaged since.
+        let known = self.known.get(&old).cloned().unwrap_or_default();
+        let now = self.peek(old).unwrap_or_default().to_vec();
+        let mut copied = Vec::new();
+        for (part, hash) in (first..).zip(hashes) {
+            if known.get(part as usize) == Some(hash)
+                && let Some(bytes) = now.chunks(PART as usize).nth(part as usize)
+            {
+                self.parts.entry((device, content)).or_default().insert(part * PART, bytes.to_vec());
+                copied.push(part);
+            }
+        }
+        self.copied_parts += copied.len();
+        Ok(copied)
+    }
+
     fn finish_upload(&mut self, device: u32, content: Content) -> Result<bool> {
         self.step()?;
         let bytes: Vec<u8> =
             self.parts.remove(&(device, content)).unwrap_or_default().into_values().flatten().collect();
         let matches = Content::of(&bytes) == content;
         if matches {
+            self.known.insert(content, leaves(&bytes));
             self.store(bytes);
         }
         Ok(matches)
@@ -244,5 +288,18 @@ impl ServerDisk for SimDisk<ServerTables> {
         self.step()?;
         self.contents.values_mut().for_each(|c| c.synced = true);
         Ok(())
+    }
+}
+
+fn leaves(bytes: &[u8]) -> Vec<Hash> {
+    (0..).zip(bytes.chunks(PART as usize)).map(|(part, bytes)| leaf(part, bytes)).collect()
+}
+
+/// Gives the client the hashes it needs next. Now and then, the content can't
+/// be read.
+pub fn compare_parts(client: &mut Client<SimDisk<ClientTables>>, rng: &mut Rng) {
+    for (content, parts) in client.to_compare() {
+        let known = client.disk.peek(content).filter(|_| !rng.percent(10)).map(leaves);
+        client.compare(content, known.and_then(|k| Some(k.get(parts.start as usize..parts.end as usize)?.to_vec())));
     }
 }

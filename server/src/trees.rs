@@ -2,11 +2,12 @@
 //!
 //! They only save time: a missing or damaged one is calculated again.
 
-use holdall_core::parts::{Hash, PART, is_part, part_len, proof};
+use holdall_core::parts::{Hash, PART, count, is_part, part_len, proof};
 use holdall_core::protocol::{Content, Part};
 use holdall_storage::{create_new, hash_tree};
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -48,6 +49,31 @@ impl Trees {
         wanted.iter().map(read).collect()
     }
 
+    fn calculate(&self, file: &File, content: Content) -> io::Result<Vec<Hash>> {
+        let (found, tree) = hash_tree(file)?;
+        if found != content {
+            return Err(io::Error::other(format!("stored content {content:?} is damaged")));
+        }
+        self.write(content, &tree);
+        Ok(tree)
+    }
+
+    /// The hashes of these parts, without those that don't exist. Damaged hashes
+    /// may be wrong.
+    pub(crate) fn leaves(&self, file: &File, content: Content, parts: Range<u64>) -> io::Result<Vec<Hash>> {
+        let all = count(content.size);
+        let (first, end) = (parts.start.min(all), parts.end.min(all));
+        let mut hashes = vec![Hash::default(); (end - first) as usize];
+        let read = File::open(self.path(content))
+            .and_then(|tree| tree.read_exact_at(hashes.as_flattened_mut(), first * size_of::<Hash>() as u64));
+        if read.is_ok() {
+            return Ok(hashes);
+        }
+        let _one = self.calculating.lock().unwrap_or_else(PoisonError::into_inner);
+        let tree = self.calculate(file, content)?;
+        Ok(tree.into_iter().take(end as usize).skip(first as usize).collect())
+    }
+
     /// Reads a part, which must exist. Never returns damaged data.
     pub(crate) fn read_part(&self, file: &Path, content: Content, part: u64) -> io::Result<Part> {
         let file = File::open(file)?;
@@ -61,11 +87,7 @@ impl Trees {
         if let Some(proof) = proven() {
             return Ok(Part { proof, bytes });
         }
-        let (found, tree) = hash_tree(&file)?;
-        if found != content {
-            return Err(io::Error::other(format!("stored content {content:?} is damaged")));
-        }
-        self.write(content, &tree);
+        let tree = self.calculate(&file, content)?;
         // Not read back, since there may be no space for saving it.
         let hashes = proof(part, content.size).into_iter().map(|at| tree.get(at as usize).copied());
         let proof = hashes.collect::<Option<Vec<Hash>>>().filter(|p| is_part(content, part, &bytes, p));

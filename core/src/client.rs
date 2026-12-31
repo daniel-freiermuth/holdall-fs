@@ -14,16 +14,17 @@ mod recovery;
 pub use recovery::{Recovered, Recovery};
 
 use crate::disk::{ClientDisk, ClientLists, Result, Stopped};
+use crate::parts::Hash as PartHash;
 use crate::places::{FIRST, LAST};
 use crate::protocol::{
-    Action, Attributes, Change, ChangeId, Content, Id, Kind, Node, NodeId, Outcome, Position, ROOT, Refusal, Request,
-    Response, Seq,
+    Action, Attributes, Change, ChangeId, Content, Id, Kind, MAX_COMPARED, Node, NodeId, Outcome, Position, ROOT,
+    Refusal, Request, Response, Seq,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::ops::Bound;
+use std::ops::{Bound, Range};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -31,6 +32,8 @@ pub struct Limits {
     /// How much content one `poll` hands out, so that memory stays small and
     /// other messages get their turn. See [`Client::set_upload_limit`].
     pub upload_per_poll: u64,
+    /// Parts whose hashes one `poll` sends, see [`Client::to_compare`].
+    pub compare_per_poll: u64,
     /// How many changes one `poll` looks at and sends. More only go together if
     /// they depend on each other.
     pub changes_per_poll: usize,
@@ -38,7 +41,12 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { part_size: 256 * 1024, upload_per_poll: 8 * 1024 * 1024, changes_per_poll: 10_000 }
+        Self {
+            part_size: 256 * 1024,
+            upload_per_poll: 8 * 1024 * 1024,
+            compare_per_poll: MAX_COMPARED,
+            changes_per_poll: 10_000,
+        }
     }
 }
 
@@ -470,6 +478,16 @@ struct Candidates {
 
 enum Upload {
     Asking,
+    /// The server has an older version of this file, which may have the same
+    /// parts from number `first` on.
+    Comparing {
+        node: NodeId,
+        first: u64,
+        /// `None` until the caller has calculated them.
+        hashes: Option<Vec<PartHash>>,
+        /// In case that isn't possible.
+        offsets: Vec<u64>,
+    },
     Missing(Vec<u64>),
     Complete,
 }
@@ -1544,11 +1562,49 @@ impl<D: ClientDisk> Client<D> {
         order.into_iter().map(|(_, _, id)| (id, batch.remove(&id).expect("each once"))).collect()
     }
 
-    fn upload(&mut self, content: Content, budget: &mut u64, requests: &mut Vec<Request>) -> Result<()> {
-        if let Some(Upload::Missing(offsets)) = self.uploads.get(&content) {
-            if *budget == 0 {
-                return Ok(()); // Its turn comes later. Asking again would tell nothing new.
+    /// Parts of pending content whose hashes (see [`crate::parts::leaf`]) are
+    /// needed next, so that only what has changed is sent. Reading them takes
+    /// long, so the caller does it and then calls `compare`.
+    pub fn to_compare(&self) -> Vec<(Content, Range<u64>)> {
+        let mut left = self.limits.compare_per_poll;
+        let mut found = Vec::new();
+        for (content, upload) in &self.uploads {
+            if let Upload::Comparing { first, hashes: None, .. } = upload
+                && left > 0
+            {
+                let end = content.size.div_ceil(self.limits.part_size).min(first + left);
+                left -= end - first;
+                found.push((*content, *first..end));
             }
+        }
+        found
+    }
+
+    /// The hashes for `to_compare`, or `None` if the content can't be read.
+    pub fn compare(&mut self, content: Content, found: Option<Vec<PartHash>>) {
+        if let Some(upload) = self.uploads.get_mut(&content)
+            && let Upload::Comparing { hashes, offsets, .. } = upload
+        {
+            match found {
+                None => *upload = Upload::Missing(std::mem::take(offsets)),
+                found => *hashes = found,
+            }
+        }
+    }
+
+    fn upload(&mut self, content: Content, budget: &mut u64, requests: &mut Vec<Request>) -> Result<()> {
+        let upload = self.uploads.get(&content);
+        if matches!(upload, Some(Upload::Comparing { hashes: None, .. })) {
+            return Ok(()); // The caller has to do something first.
+        }
+        if *budget == 0 && matches!(upload, Some(Upload::Comparing { .. } | Upload::Missing(_))) {
+            return Ok(()); // Its turn comes later. Asking again would tell nothing new.
+        }
+        if let Some(Upload::Comparing { node, first, hashes: Some(hashes), .. }) = upload {
+            *budget = budget.saturating_sub(size_of_val(hashes.as_slice()) as u64);
+            requests.push(Request::Compare { content, node: *node, first: *first, hashes: hashes.clone() });
+        }
+        if let Some(Upload::Missing(offsets)) = upload {
             for offset in offsets {
                 if *budget == 0 {
                     break;
@@ -1655,9 +1711,17 @@ impl<D: ClientDisk> Client<D> {
                 }
                 Ok(())
             }
-            Response::Missing { content, offsets } => {
-                if let Some(upload) = self.uploads.get_mut(&content) {
-                    *upload = if offsets.is_empty() { Upload::Complete } else { Upload::Missing(offsets) };
+            Response::Missing { content, offsets, compared } => {
+                if self.uploads.contains_key(&content) {
+                    let parts = content.size.div_ceil(self.limits.part_size);
+                    // A single part is sent just as fast.
+                    let similar = (parts > 1 && compared < parts).then(|| self.known_file(content)).flatten();
+                    let upload = match similar {
+                        _ if offsets.is_empty() => Upload::Complete,
+                        Some(node) => Upload::Comparing { node, first: compared, hashes: None, offsets },
+                        None => Upload::Missing(offsets),
+                    };
+                    self.uploads.insert(content, upload);
                 }
                 Ok(())
             }
@@ -1669,6 +1733,11 @@ impl<D: ClientDisk> Client<D> {
                 Ok(())
             }
         }
+    }
+
+    /// A file with this new content that the server has another version of.
+    fn known_file(&self, content: Content) -> Option<NodeId> {
+        self.state.using(content).find(|r| !r.created).map(|r| r.id)
     }
 
     fn is_news(&self, node: &Node) -> bool {

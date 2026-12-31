@@ -1,5 +1,5 @@
 use crate::Rng;
-use crate::disk::{Crash, SimDisk};
+use crate::disk::{Crash, PART, SimDisk, compare_parts};
 use crate::tables::{ClientTables, ServerTables};
 use holdall_core::client::{self, Client, Error, Prepared, Recovered, Unknown, View};
 use holdall_core::disk::{ClientDisk, ClientLists, Database};
@@ -9,8 +9,8 @@ use holdall_core::protocol::{
 use holdall_core::server::{self, Server};
 use std::collections::{BTreeMap, BTreeSet};
 
-const PART: u64 = 5;
-const SERVER: server::Limits = server::Limits { part_size: PART, feed_nodes: 3 };
+/// So few that everything takes several messages.
+pub const SERVER_LIMITS: server::Limits = server::Limits { part_size: PART, feed_nodes: 3, compare_parts: 2 };
 const NAMES: [&str; 5] = ["a", "b", "c.txt", "d.txt", "tmp"];
 /// Content that several users may create independently.
 const COMMON: &[u8] = b"same everywhere";
@@ -27,7 +27,7 @@ pub struct Config {
 /// Some clients send very few changes at once, so that others have to wait.
 pub fn client_limits(seed: u64) -> client::Limits {
     let changes_per_poll = [1, 3, 1_000][(seed % 3) as usize];
-    client::Limits { part_size: PART, upload_per_poll: 4 * PART, changes_per_poll }
+    client::Limits { part_size: PART, upload_per_poll: 4 * PART, compare_per_poll: 2, changes_per_poll }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -39,6 +39,7 @@ pub struct Stats {
     pub lost_messages: usize,
     pub repeated_messages: usize,
     pub damaged_parts: usize,
+    pub copied_parts: usize,
     pub refusals: usize,
     pub conflict_copies: usize,
     pub merges: usize,
@@ -60,6 +61,7 @@ impl std::ops::AddAssign for Stats {
         self.lost_messages += o.lost_messages;
         self.repeated_messages += o.repeated_messages;
         self.damaged_parts += o.damaged_parts;
+        self.copied_parts += o.copied_parts;
         self.refusals += o.refusals;
         self.conflict_copies += o.conflict_copies;
         self.merges += o.merges;
@@ -155,7 +157,7 @@ struct World {
 }
 
 pub fn run(seed: u64, config: Config, log: bool) -> Stats {
-    let server = Server::start(SimDisk::default(), SERVER, [1; 16]).expect("no crash armed");
+    let server = Server::start(SimDisk::default(), SERVER_LIMITS, [1; 16]).expect("no crash armed");
     let limits = client_limits(seed);
     let machines = (0..config.clients).map(|i| Machine::new(i as u32 + 1, 0, limits)).collect();
     let mut rng = Rng::new(seed);
@@ -183,6 +185,7 @@ pub fn run(seed: u64, config: Config, log: bool) -> Stats {
     world.log(|| "everything works again, all changes must arrive".into());
     world.settle();
     world.check();
+    world.stats.copied_parts = world.server.disk.copied_parts;
     world.stats
 }
 
@@ -206,6 +209,9 @@ fn describe(message: &Message) -> String {
                 Request::Name { name, .. } => format!("what is {name}?"),
                 Request::Offer { content } => format!("which parts of {content:?} are missing?"),
                 Request::Part { content, offset, .. } => format!("part of {content:?} at {offset}"),
+                Request::Compare { content, first, hashes, .. } => {
+                    format!("hashes of {} parts of {content:?} from number {first}", hashes.len())
+                }
                 Request::Commit { changes } => {
                     let list = changes.iter().map(|c| match &c.action {
                         Action::Create { name, content: Some(content), .. } => format!("create {name} {content:?}"),
@@ -228,8 +234,10 @@ fn describe(message: &Message) -> String {
                 Response::Folder { nodes: list, .. } | Response::Name { nodes: list, .. } => {
                     format!("found: {}", nodes(list))
                 }
-                Response::Missing { content, offsets } if offsets.is_empty() => format!("{content:?} is complete"),
-                Response::Missing { content, offsets } => format!("{content:?} is missing parts at {offsets:?}"),
+                Response::Missing { content, offsets, .. } if offsets.is_empty() => format!("{content:?} is complete"),
+                Response::Missing { content, offsets, compared } => {
+                    format!("{content:?} is missing parts at {offsets:?}, compared {compared}")
+                }
                 Response::Denied { content } => format!("{content:?} is not allowed"),
                 Response::Results(results) => {
                     let list = results.iter().map(|(_, outcome)| match outcome {
@@ -381,7 +389,9 @@ impl World {
         }
         self.next_token += 1;
         let padding = self.rng.below(14);
-        let bytes = format!("{}:{}", self.next_token, "x".repeat(padding)).into_bytes();
+        // Everything after the first part is similar in all of them.
+        let start = format!("{}:", self.next_token);
+        let bytes = format!("{start:x<5}{}", "x".repeat(padding)).into_bytes();
         self.written.insert(Content::of(&bytes));
         bytes
     }
@@ -689,6 +699,7 @@ impl World {
                 None
             }),
             Some(Saving::Records { unsynced, covered }) => {
+                compare_parts(&mut m.client, &mut self.rng);
                 m.client.contents_synced(&unsynced).and_then(|()| m.client.prepare()).map(|prepared| {
                     let (commits, on_disk) = (m.client.commits(), m.client.disk.commits());
                     m.saving = Some(Saving::Database { prepared, commits, on_disk, covered });
@@ -728,6 +739,7 @@ impl World {
     fn poll(&mut self, i: usize) {
         self.finish_saving(i);
         let m = &mut self.machines[i];
+        compare_parts(&mut m.client, &mut self.rng);
         match m.client.poll() {
             Err(_) => self.crash_client(i, None),
             Ok(requests) => {
@@ -743,7 +755,9 @@ impl World {
         let disk = &self.machines[i].client.disk;
         for request in &requests {
             let contents: Vec<Content> = match request {
-                Request::Offer { content } | Request::Part { content, .. } => vec![*content],
+                Request::Offer { content } | Request::Part { content, .. } | Request::Compare { content, .. } => {
+                    vec![*content]
+                }
                 Request::Commit { changes } => changes.iter().filter_map(|c| c.action.content()).collect(),
                 Request::Feed { .. } | Request::Folder { .. } | Request::Name { .. } => Vec::new(),
             };

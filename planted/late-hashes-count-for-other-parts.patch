@@ -1,0 +1,15 @@
+Test: simulator only_changed_parts
+
+A message that arrives twice or in another order makes the server skip parts.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -321,7 +321,7 @@
+         let end = first.saturating_add(hashes.len() as u64);
+         let next = self.staged.get(&(device, content)).map_or(0, |s| s.compared);
+         if content.size > MAX_CONTENT
+-            || first != next
++            || first < next
+             || end > parts
+             || hashes.len() as u64 > self.limits.compare_parts
+             || self.disk.lists().has_content(content)

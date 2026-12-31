@@ -1790,7 +1790,7 @@ fn damaged_data_on_the_server_is_never_shown() {
     world.wait_until_safe("one");
     let name = format!("{}.{}", blake3_name(&bytes), bytes.len());
     let tree = world.root.join("server/trees").join(&name);
-    let stored = world.root.join("server/contents").join(&name[..2]).join(&name);
+    let stored = stored_path(&world, &bytes);
 
     // Trees are only a help and are made again.
     fs::write(&tree, vec![7; fs::metadata(&tree).unwrap().len() as usize]).unwrap();
@@ -2024,6 +2024,12 @@ fn data_damaged_on_its_way_is_never_shown() {
 
 fn blake3_name(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
+}
+
+/// Where the server keeps this content.
+fn stored_path(world: &World, bytes: &[u8]) -> PathBuf {
+    let name = format!("{}.{}", blake3_name(bytes), bytes.len());
+    world.root.join("server/contents").join(&name[..2]).join(name)
 }
 
 impl World {
@@ -2630,6 +2636,107 @@ fn versions_the_server_never_had_do_not_fill_the_cache() {
     assert_eq!(files("pending").count(), 0);
 }
 
+/// Bytes sent so far in the network of this test, by all its processes.
+fn traffic() -> u64 {
+    let lines = fs::read_to_string("/proc/net/dev").unwrap();
+    let line = lines.lines().find_map(|l| l.trim().strip_prefix("lo:")).expect("there is always a loopback");
+    line.split_whitespace().next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn only_changed_parts_are_uploaded() {
+    if !isolated("only_changed_parts_are_uploaded") {
+        return;
+    }
+    const SIZE: usize = 20_000_000;
+    let mut world = World::new("changed-parts");
+    let (one, two) = (world.start("one"), world.start("two"));
+    let (file, other) = (one.join("file"), two.join("file"));
+    let mut bytes = noise(1, SIZE);
+    fs::write(&file, &bytes).unwrap();
+    world.wait_until_safe("one");
+    assert!(traffic() > SIZE as u64, "{}", traffic());
+    assert!(fs::read(&other).unwrap() == bytes);
+
+    // Two parts are sent at most, and 2.5 KB of hashes. The rest are lists, and
+    // the status that is asked for again and again.
+    let small = |what: &str, world: &World, change: &dyn Fn()| {
+        let before = traffic();
+        change();
+        world.wait_until_safe("one");
+        let sent = traffic() - before;
+        assert!((1_000..1_000_000).contains(&sent), "{what}: {sent} bytes");
+    };
+    bytes[9_000_000..9_004_096].fill(1);
+    small("changed", &world, &|| {
+        File::options().write(true).open(&file).unwrap().write_all_at(&[1; 4096], 9_000_000).unwrap();
+    });
+    bytes.extend([2; 1000]);
+    small("appended", &world, &|| File::options().append(true).open(&file).unwrap().write_all(&[2; 1000]).unwrap());
+    bytes[100] ^= 1;
+    small("saved through a temporary file", &world, &|| {
+        fs::write(one.join(".new"), &bytes).unwrap();
+        fs::rename(one.join(".new"), &file).unwrap();
+    });
+    bytes.truncate(15_000_000);
+    small("cut", &world, &|| File::options().write(true).open(&file).unwrap().set_len(15_000_000).unwrap());
+
+    // Nothing but the file itself says which parts have changed.
+    world.kill_server();
+    bytes[1_000_000] ^= 1;
+    File::options().write(true).open(&file).unwrap().write_all_at(&bytes[1_000_000..=1_000_000], 1_000_000).unwrap();
+    world.kill("one");
+    world.start_server();
+    let before = traffic();
+    world.start("one");
+    world.wait_until_safe("one");
+    assert!(traffic() - before < 1_000_000, "after a restart: {} bytes", traffic() - before);
+    assert_eq!(fs::metadata(&other).unwrap().len(), 15_000_000);
+    wait("the last change", || fs::read(&other).unwrap() == bytes);
+
+    // The old version is damaged on the server, but nobody has noticed yet.
+    let stored = stored_path(&world, &bytes);
+    fs::set_permissions(&stored, fs::Permissions::from_mode(0o644)).unwrap();
+    File::options().write(true).open(&stored).unwrap().write_all_at(&[3; 10], 12_000_000).unwrap();
+    bytes[5] ^= 1;
+    File::options().write(true).open(&file).unwrap().write_all_at(&bytes[5..6], 5).unwrap();
+    world.wait_until_safe("one");
+    assert!(fs::read(stored_path(&world, &bytes)).unwrap() == bytes, "damaged content became a new version");
+}
+
+/// Measures instead of testing: a small change in a large file, over 1 MB/s.
+#[test]
+#[ignore = "takes long and only measures"]
+fn changing_a_large_file() {
+    if !isolated("changing_a_large_file") {
+        return;
+    }
+    let mut world = World::with_instant_copies("changing");
+    let _line = BadLine::new(u64::MAX);
+    world.url = "http://127.0.0.1:7171".into();
+    let one = world.start("one");
+    for megabytes in [10_u64, 100, 1000] {
+        let path = one.join(format!("{megabytes} MB"));
+        let mut file = File::create(&path).unwrap();
+        (0..megabytes).for_each(|n| file.write_all(&noise(megabytes + n, 1 << 20)).unwrap());
+        drop(file);
+        world.wait_until_safe("one");
+        degrade_line("delay 25ms rate 8mbit");
+        for change in 0..3 {
+            let (before, start) = (traffic(), Instant::now());
+            let file = File::options().write(true).open(&path).unwrap();
+            file.write_all_at(&[change; 4096], (megabytes << 20) / 2).unwrap();
+            drop(file);
+            let saved = start.elapsed();
+            world.wait_until_safe("one");
+            // Everything is sent twice: to `BadLine` and from there to the server.
+            let (sent, all) = ((traffic() - before) / 2000, start.elapsed());
+            println!("{megabytes:>5} MB: saved after {saved:.1?}, uploaded after {all:.1?} with {sent} KB");
+        }
+        tc("qdisc del dev lo root");
+    }
+}
+
 /// Measures instead of testing: how long a small change with `fsync` takes in
 /// files of different sizes, like a database that commits.
 #[test]
@@ -3200,6 +3307,15 @@ fn large_files_arrive_although_connections_break_early() {
     }
 }
 
+/// Ends the other threads of a test, also if it fails.
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Two devices work together: one at home, one on the road, where packets get
 /// lost, connections end, and sometimes nothing arrives for a while.
 #[test]
@@ -3224,6 +3340,7 @@ fn everything_arrives_over_bad_connections() {
         let road = world.start("road");
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
+            let _end = SetOnDrop(&done);
             scope.spawn(|| {
                 let mut rng = Rng::new(seed);
                 while !done.load(Ordering::Relaxed) {
@@ -3243,9 +3360,19 @@ fn everything_arrives_over_bad_connections() {
                 let (count, size) = [(1, 100), (100, 2_000), (1, 300_000), (1, 1_500_000)][rng.below(4)];
                 let what = format!("seed {seed}, step {step}, {count} files with {size} bytes");
                 let folder = format!("folder {}", rng.below(4));
-                let files: Vec<_> = (0..count)
+                let mut files: Vec<_> = (0..count)
                     .map(|n| (format!("{folder}/{n}"), noise(seed * 1_000_000 + step * 1000 + n, size)))
                     .collect();
+                // Often only a small change in what is there.
+                if let [(name, bytes)] = files.as_mut_slice()
+                    && let Ok(old) = fs::read(from.join(name))
+                    && old.len() > 1000
+                    && rng.percent(70)
+                {
+                    let at = rng.below(old.len() - 1000);
+                    *bytes = old;
+                    bytes[at..at + 100].copy_from_slice(&noise(seed + step, 104)[..100]);
+                }
                 let start = Instant::now();
                 fs::create_dir_all(from.join(&folder)).unwrap();
                 for (name, bytes) in &files {
@@ -3268,7 +3395,6 @@ fn everything_arrives_over_bad_connections() {
                 }
                 println!("  {what}: arrived after {:.1} s", start.elapsed().as_secs_f64());
             }
-            done.store(true, Ordering::Relaxed);
         });
         world.wait_until_safe("home");
         world.wait_until_safe("road");

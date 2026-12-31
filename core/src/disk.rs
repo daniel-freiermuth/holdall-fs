@@ -1,6 +1,7 @@
 //! What the core needs from storage.
 
 use crate::client::{ClientState, ClientWrite};
+use crate::parts::Hash;
 use crate::protocol::{ChangeId, Content, Node, NodeId, Outcome, Seq};
 use crate::server::{ServerState, ServerWrite};
 
@@ -102,6 +103,17 @@ pub trait ClientDisk: Database<State = ClientState, Write = ClientWrite, Lists: 
 /// The server's storage for content.
 pub trait ServerDisk: Database<State = ServerState, Write = ServerWrite, Lists: ServerLists> {
     fn put_part(&mut self, device: u32, content: Content, offset: u64, bytes: &[u8]) -> Result<()>;
+    /// Takes over parts of a stored content that have these hashes, from number
+    /// `first` on, as if this device had sent them. Returns which. Whatever goes
+    /// wrong, they just have to be sent.
+    fn copy_parts(
+        &mut self,
+        device: u32,
+        content: Content,
+        old: Content,
+        first: u64,
+        hashes: &[Hash],
+    ) -> Result<Vec<u64>>;
     /// Puts the parts from this device together if they match the checksum.
     /// Otherwise they are discarded. Only for content that isn't stored yet.
     fn finish_upload(&mut self, device: u32, content: Content) -> Result<bool>;

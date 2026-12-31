@@ -125,7 +125,7 @@ fn a_failed_delete_does_not_hide_what_someone_else_has_saved() {
     client.handle(Response::Results(vec![(delete.id, Outcome::Done(theirs))])).unwrap();
 
     client.poll().unwrap(); // Offers the content.
-    client.handle(Response::Missing { content: Content::of(b"ours"), offsets: Vec::new() }).unwrap();
+    client.handle(Response::Missing { content: Content::of(b"ours"), offsets: Vec::new(), compared: 0 }).unwrap();
     let action = sent(&mut client).expect("the new version is sent").action;
     assert!(matches!(action, Action::SetContent { base: 1, .. }), "nobody has seen theirs: {action:?}");
 }
@@ -140,7 +140,7 @@ fn a_lost_version_takes_its_attributes_along() {
         client.handle(feed(0, 0, Vec::new())).unwrap();
         let file = client.create_file(ROOT, "file", b"old".to_vec(), attributes(1)).unwrap();
         client.poll().unwrap();
-        client.handle(Response::Missing { content: Content::of(b"old"), offsets: Vec::new() }).unwrap();
+        client.handle(Response::Missing { content: Content::of(b"old"), offsets: Vec::new(), compared: 0 }).unwrap();
         assert!(sent(&mut client).is_some());
         let handle = client.open(file).unwrap();
         client.close(handle, b"new".to_vec(), attributes(2)).unwrap();
@@ -161,7 +161,7 @@ fn added_again(server_has: Vec<Node>) -> Client<SimDisk<ClientTables>> {
     client.handle(feed(0, 0, Vec::new())).unwrap();
     client.create_file(ROOT, "file", b"old".to_vec(), Attributes::default()).unwrap();
     client.poll().unwrap(); // Offers the content.
-    client.handle(Response::Missing { content: Content::of(b"old"), offsets: Vec::new() }).unwrap();
+    client.handle(Response::Missing { content: Content::of(b"old"), offsets: Vec::new(), compared: 0 }).unwrap();
     sent(&mut client).expect("the file is sent");
     let (mut client, _) = Client::start(std::mem::take(&mut client.disk), 2, Limits::default()).unwrap();
     let file = client.lookup(ROOT, "file").unwrap().expect("still there");
@@ -200,7 +200,7 @@ fn a_device_that_is_added_again_replaces_nothing_unseen() {
     };
     let mut client = added_again(vec![theirs]);
     client.poll().unwrap(); // Offers the content.
-    client.handle(Response::Missing { content: Content::of(b"new"), offsets: Vec::new() }).unwrap();
+    client.handle(Response::Missing { content: Content::of(b"new"), offsets: Vec::new(), compared: 0 }).unwrap();
     let change = sent(&mut client).expect("the new version is sent");
     assert_eq!(change.node, NodeId { device: 1, number: 0 }, "the file exists already");
     assert!(matches!(change.action, Action::SetContent { base: 0, .. }), "nobody has seen theirs: {change:?}");
@@ -258,7 +258,7 @@ fn after_a_conflict(
     let program = client.open(id(1)).unwrap();
     client.close(program, b"ours".to_vec(), Attributes::default()).unwrap();
     client.poll().unwrap(); // Offers the content.
-    client.handle(Response::Missing { content: Content::of(b"ours"), offsets: Vec::new() }).unwrap();
+    client.handle(Response::Missing { content: Content::of(b"ours"), offsets: Vec::new(), compared: 0 }).unwrap();
     let change = sent(&mut client).expect("our version is sent");
     if copy_is_known {
         client.handle(feed(1, 3, vec![now.clone(), copy.clone()])).unwrap();
@@ -289,7 +289,7 @@ fn sent_after_a_conflict(
     let mut client = after_a_conflict(learns, now, copy, copy_is_known, user);
     for bytes in [b"ours".as_slice(), b"later"] {
         client.poll().unwrap(); // Offers the content.
-        client.handle(Response::Missing { content: Content::of(bytes), offsets: Vec::new() }).unwrap();
+        client.handle(Response::Missing { content: Content::of(bytes), offsets: Vec::new(), compared: 0 }).unwrap();
     }
     let device = client.device();
     let requests = client.poll().unwrap().into_iter();
@@ -413,7 +413,7 @@ fn what_is_sent_early_is_not_replaced() {
     client.handle(Response::Results(vec![(change.id, Outcome::NeedContent)])).unwrap();
     let offered: Vec<_> = client.poll().unwrap().into_iter().filter(|r| matches!(r, Request::Offer { .. })).collect();
     assert_eq!(offered, [Request::Offer { content: early }]);
-    client.handle(Response::Missing { content: early, offsets: Vec::new() }).unwrap();
+    client.handle(Response::Missing { content: early, offsets: Vec::new(), compared: 0 }).unwrap();
     assert_eq!(sent(&mut client), Some(change.clone()));
     let node = Node { id: file, name: "file".into(), content: Some(early), ..node(1, ROOT, Kind::File, 1, false) };
     client.handle(Response::Results(vec![(change.id, Outcome::Done(node))])).unwrap();
@@ -421,7 +421,7 @@ fn what_is_sent_early_is_not_replaced() {
     assert_eq!(sent(&mut client), None, "the later one waits until the file is closed");
     client.set_held(BTreeSet::new());
     client.poll().unwrap();
-    client.handle(Response::Missing { content: Content::of(b"later"), offsets: Vec::new() }).unwrap();
+    client.handle(Response::Missing { content: Content::of(b"later"), offsets: Vec::new(), compared: 0 }).unwrap();
     assert_eq!(sent(&mut client).unwrap().action.content(), Some(Content::of(b"later")));
 }
 
@@ -490,7 +490,7 @@ fn only_a_limited_amount_is_uploaded_at_once() {
             match request {
                 Request::Offer { content } => {
                     found.push("asks");
-                    client.handle(Response::Missing { content, offsets: vec![0] }).unwrap();
+                    client.handle(Response::Missing { content, offsets: vec![0], compared: 0 }).unwrap();
                 }
                 Request::Part { bytes, .. } => {
                     assert_eq!(bytes.len(), 100);
@@ -503,6 +503,98 @@ fn only_a_limited_amount_is_uploaded_at_once() {
     };
     assert_eq!(uploads(), ["asks"; 3]);
     assert_eq!(uploads(), ["sends", "asks", "sends", "asks"]);
+}
+
+/// The messages about content that are sent next.
+fn about_content(client: &mut Client<SimDisk<ClientTables>>) -> Vec<Request> {
+    let requests = client.poll().unwrap().into_iter();
+    requests.filter(|r| !matches!(r, Request::Feed { .. } | Request::Commit { .. })).collect()
+}
+
+#[test]
+fn only_changed_parts_are_sent() {
+    let limits = Limits { part_size: 5, compare_per_poll: 2, ..Limits::default() };
+    let (mut client, _) = Client::start(SimDisk::default(), 1, limits).unwrap();
+    client.handle(feed(0, 1, vec![file_1()])).unwrap();
+    let new = b"aaaaabbbbbccccc";
+    save(&mut client, new);
+    let content = Content::of(new);
+    let offer = Request::Offer { content };
+    assert_eq!(about_content(&mut client), std::slice::from_ref(&offer));
+    assert_eq!(client.to_compare(), []);
+    let missing = |offsets, compared| Response::Missing { content, offsets, compared };
+
+    client.handle(missing(vec![0, 5, 10], 0)).unwrap();
+    assert_eq!(client.to_compare(), [(content, 0..2)]);
+    assert_eq!(about_content(&mut client), [], "sent before it was compared");
+    let hashes = vec![[1; 32], [2; 32]];
+    client.compare(content, Some(hashes.clone()));
+    assert_eq!(client.to_compare(), [], "asks for them twice");
+    let compare = Request::Compare { content, node: id(1), first: 0, hashes };
+    client.set_upload_limit(0);
+    assert_eq!(about_content(&mut client), [], "it has to wait for its turn");
+    client.set_upload_limit(64);
+    assert_eq!(about_content(&mut client), [compare, offer.clone()]);
+
+    client.handle(missing(vec![5, 10], 2)).unwrap();
+    assert_eq!(client.to_compare(), [(content, 2..3)]);
+    client.compare(content, Some(vec![[3; 32]]));
+    about_content(&mut client);
+    client.handle(missing(vec![5], 3)).unwrap();
+    assert_eq!(client.to_compare(), []);
+    let part = Request::Part { content, offset: 5, bytes: b"bbbbb".into() };
+    assert_eq!(about_content(&mut client), [part, offer.clone()]);
+
+    // After it has lost everything, the server takes the parts without hashes.
+    client.handle(missing(vec![0, 5, 10], 0)).unwrap();
+    client.compare(content, None);
+    assert_eq!(about_content(&mut client).len(), 4, "three parts and an offer");
+    client.handle(missing(Vec::new(), 0)).unwrap();
+    assert_eq!(client.to_compare(), [], "nothing is missing");
+    assert!(sent(&mut client).is_some());
+}
+
+#[test]
+fn small_and_new_files_are_not_compared() {
+    let limits = Limits { part_size: 5, ..Limits::default() };
+    let (mut client, _) = Client::start(SimDisk::default(), 1, limits).unwrap();
+    client.handle(feed(0, 1, vec![file_1()])).unwrap();
+    save(&mut client, b"small");
+    client.create_file(ROOT, "new", b"new and long".to_vec(), Attributes::default()).unwrap();
+    for request in about_content(&mut client) {
+        let Request::Offer { content } = request else { panic!("unexpected {request:?}") };
+        client.handle(Response::Missing { content, offsets: vec![0], compared: 0 }).unwrap();
+    }
+    assert_eq!(client.to_compare(), []);
+    assert_eq!(about_content(&mut client).len(), 4);
+}
+
+/// Reading all of them at once would hold up everything else.
+#[test]
+fn many_changed_files_are_compared_one_after_the_other() {
+    let limits = Limits { part_size: 5, compare_per_poll: 3, ..Limits::default() };
+    let (mut client, _) = Client::start(SimDisk::default(), 1, limits).unwrap();
+    client.handle(feed(0, 4, (1..5).map(|n| node(n, ROOT, Kind::File, 1, false)).collect())).unwrap();
+    for n in 1..5 {
+        let program = client.open(id(n)).unwrap();
+        client.close(program, format!("1234567 {n}").into_bytes(), CHANGED).unwrap();
+    }
+    let mut parts = 0;
+    for _ in 0..4 {
+        for (content, range) in client.to_compare() {
+            assert!(!range.is_empty() && range.end <= 2, "{range:?}");
+            parts += range.end - range.start;
+            client.compare(content, Some(vec![[0; 32]; (range.end - range.start) as usize]));
+        }
+        for request in about_content(&mut client) {
+            if let Request::Offer { content } = request {
+                client.handle(Response::Missing { content, offsets: vec![0, 5], compared: 0 }).unwrap();
+            }
+        }
+        let next: u64 = client.to_compare().iter().map(|(_, range)| range.end - range.start).sum();
+        assert_eq!(next, 3);
+    }
+    assert_eq!(parts, 9);
 }
 
 /// After a failure the client starts again while the answer is still coming.
