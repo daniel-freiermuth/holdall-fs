@@ -1,0 +1,15 @@
+Test: simulator nobody_hears
+
+A folder is listed with changes that a power cut can still undo.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -431,7 +431,7 @@
+ 
+     /// The last transaction that changed what is in this folder.
+     fn changed_by(&self, folder: NodeId) -> u64 {
+-        self.unsynced.iter().rfind(|u| u.changed.contains(&folder)).map_or(0, |u| u.commit)
++        self.unsynced.iter().rfind(|u| u.changed.contains(&folder)).map_or(0, |_| 0)
+     }
+ 
+     /// Nobody may hear of this before it is synced.

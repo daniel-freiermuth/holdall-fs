@@ -1,0 +1,25 @@
+Test: power others_save
+
+Nobody can open a file while the disk is busy with the changes of others.
+
+--- a/server/src/lib.rs
++++ b/server/src/lib.rs
+@@ -153,12 +153,13 @@
+             if server.is_synced(after) {
+                 return Ok(());
+             }
+-            (server.commits(), server.disk.journal())
++            let journal = server.disk.journal();
++            if let Some(journal) = &journal {
++                // `finish_sync` notices a failure and tries another way.
++                drop(journal.sync());
++            }
++            (server.commits(), journal)
+         };
+-        if let Some(journal) = &journal {
+-            // `finish_sync` notices a failure and tries another way.
+-            drop(journal.sync());
+-        }
+         self.with_core(|server| {
+             server.disk.finish_sync(journal.as_ref())?;
+             server.db_synced(commits);

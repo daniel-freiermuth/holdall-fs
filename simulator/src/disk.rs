@@ -3,12 +3,13 @@ use crate::tables::{ClientTables, ServerTables, Tables};
 use holdall_core::client::Client;
 use holdall_core::disk::{ClientDisk, Database, Done, Result, ServerDisk, Stopped};
 use holdall_core::parts::{Hash, leaf};
-use holdall_core::protocol::{Content, Request, Response};
-use holdall_core::server::{Server, Work};
+use holdall_core::protocol::{Content, Envelope, Id, Reply, Request, Response};
+use holdall_core::server::{Answer, Server, Work};
 use std::collections::BTreeMap;
 
 /// Tiny, so that short contents have several.
 pub const PART: u64 = 5;
+const SERVER: Id = [9; 16];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Crash {
@@ -317,7 +318,32 @@ pub fn work(server: &mut Server<SimDisk<ServerTables>>, work: Work<Job>) -> Resu
     Ok(())
 }
 
-/// Handles a request after doing all of its work, as if nobody else was there.
+/// Sends one request, without waiting for anything.
+pub fn ask(
+    server: &mut Server<SimDisk<ServerTables>>,
+    may_write: bool,
+    device: u32,
+    request: Request,
+) -> Result<Answer<Option<Response>>> {
+    let installation = device.to_le_bytes().repeat(4).try_into().expect("16 bytes");
+    let requests = vec![request];
+    // Messages may be old here, which real connections prevent.
+    let envelope = Envelope { installation, server: None, reached: None, next_change: u64::MAX, requests };
+    let Answer { content, after } = server.exchange(SERVER, may_write, device, envelope)?;
+    match content {
+        Reply::Ok { mut responses, .. } => Ok(Answer { content: responses.pop(), after }),
+        Reply::Halt(halt) => panic!("stopped: {halt:?}"),
+    }
+}
+
+/// Makes everything durable that the server has stored.
+pub fn sync(server: &mut Server<SimDisk<ServerTables>>) -> Result<()> {
+    server.disk.sync_db()?;
+    server.db_synced(server.commits());
+    Ok(())
+}
+
+/// Handles a request with all of its work, as if nobody else was there.
 pub fn handle(
     server: &mut Server<SimDisk<ServerTables>>,
     may_write: bool,
@@ -327,7 +353,9 @@ pub fn handle(
     for begun in server.begin(may_write, device, &request)? {
         work(server, begun)?;
     }
-    server.handle(may_write, device, request)
+    let answer = ask(server, may_write, device, request)?;
+    sync(server)?;
+    Ok(answer.content)
 }
 
 fn leaves(bytes: &[u8]) -> Vec<Hash> {

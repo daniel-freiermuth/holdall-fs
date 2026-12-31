@@ -1,10 +1,11 @@
 //! Ordering, checking and recording changes on the server.
 //!
 //! Content is made durable first; one database transaction then makes the
-//! change valid. Nothing is answered before that transaction is durable.
+//! change valid. Nobody hears of a change before that transaction is durable.
 //!
-//! Checking and copying content takes long. The caller does that between
-//! [`Server::begin`] and [`Server::finish`], while other requests go on.
+//! Whatever takes long is done by the caller while other requests go on:
+//! checking and copying content between [`Server::begin`] and
+//! [`Server::finish`], and syncing the database before [`Server::db_synced`].
 
 use crate::disk::{Done, Result, ServerDisk, ServerLists, Stopped};
 use crate::parts::Hash;
@@ -14,7 +15,7 @@ use crate::protocol::{
     Position, RECOVERED, ROOT, Refusal, Reply, Request, Response, Seq,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Enough for a client to go on; it asks again for the rest.
 const MAX_OFFSETS: usize = 1_000;
@@ -144,6 +145,24 @@ pub struct WorkId {
     number: u64,
 }
 
+/// Must not be told before `db_synced` with at least `after`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer<T> {
+    pub content: T,
+    pub after: u64,
+}
+
+/// A transaction that a power cut may still undo.
+struct Unsynced {
+    commit: u64,
+    /// The last change before it.
+    before: Seq,
+    /// Folders that looked different before, and all changed nodes.
+    changed: BTreeSet<NodeId>,
+    /// A device that is new since then.
+    device: Option<u32>,
+}
+
 /// Has to be done, and its result passed to [`Server::finish`].
 pub struct Work<J> {
     pub id: WorkId,
@@ -162,6 +181,9 @@ pub struct Server<D> {
     stored: BTreeSet<Content>,
     /// How much work was begun, also before `restart`.
     begun: u64,
+    /// How many transactions there were, also before `restart`.
+    commits: u64,
+    unsynced: VecDeque<Unsynced>,
 }
 
 impl<D: ServerDisk> Server<D> {
@@ -169,7 +191,8 @@ impl<D: ServerDisk> Server<D> {
     pub fn start(disk: D, limits: Limits, run_id: Id) -> Result<Self> {
         let state = ServerState::default();
         let (staged, stored) = (BTreeMap::new(), BTreeSet::new());
-        let mut server = Self { disk, state, limits, run_id, staged, stored, begun: 0 };
+        let unsynced = VecDeque::new();
+        let mut server = Self { disk, state, limits, run_id, staged, stored, begun: 0, commits: 0, unsynced };
         server.restart()?;
         Ok(server)
     }
@@ -187,13 +210,35 @@ impl<D: ServerDisk> Server<D> {
             self.state.apply(&write);
         }
         // The loaded state may still be waiting to reach the disk.
-        self.disk.sync_db()
+        self.disk.sync_db()?;
+        self.unsynced.clear();
+        Ok(())
     }
 
-    /// The last change and the run that made it. Naming the current run instead
-    /// would stop clients that a restored backup took nothing from.
-    pub fn position(&self) -> Position {
-        let seq = self.state.seq;
+    /// How many transactions there were. Syncing the database now makes all of
+    /// them durable.
+    pub fn commits(&self) -> u64 {
+        self.commits
+    }
+
+    /// The first so many transactions are durable.
+    pub fn db_synced(&mut self, commits: u64) {
+        while self.unsynced.pop_front_if(|u| u.commit <= commits).is_some() {}
+    }
+
+    /// Whether an answer may be told that has to wait for this.
+    pub fn is_synced(&self, after: u64) -> bool {
+        self.unsynced.front().is_none_or(|u| u.commit > after)
+    }
+
+    /// The last change that no power cut can undo.
+    pub fn durable(&self) -> Seq {
+        self.unsynced.front().map_or(self.state.seq, |u| u.before)
+    }
+
+    /// The run that made this change. Naming the current run instead would stop
+    /// clients that a restored backup took nothing from.
+    fn position(&self, seq: Seq) -> Position {
         let mut runs = self.state.runs.iter();
         let made_it = runs.clone().rfind(|(_, (_, start))| *start < seq).or_else(|| runs.next());
         let (run, (run_id, _)) = made_it.expect("every start adds a run");
@@ -211,7 +256,7 @@ impl<D: ServerDisk> Server<D> {
         &self.state
     }
 
-    /// The work that has to be done before `handle` or `exchange` can do what
+    /// The work that has to be done before `exchange` can do what
     /// this request asks for. If the request is handled earlier, the client is
     /// told that something is still missing, and asks again.
     pub fn begin(&mut self, may_write: bool, device: u32, request: &Request) -> Result<Vec<Work<D::Job>>> {
@@ -290,22 +335,27 @@ impl<D: ServerDisk> Server<D> {
     }
 
     /// Handles everything one authenticated device sent at once.
-    pub fn exchange(&mut self, own_id: Id, may_write: bool, device: u32, envelope: Envelope) -> Result<Reply> {
+    pub fn exchange(&mut self, own_id: Id, may_write: bool, device: u32, envelope: Envelope) -> Result<Answer<Reply>> {
         if let Some(halt) = self.mismatch(own_id, device, &envelope) {
-            return Ok(Reply::Halt(halt));
+            return Ok(Answer { content: Reply::Halt(halt), after: 0 });
         }
+        let mut after = 0;
         if !self.state.installations.contains_key(&device) {
             let write = ServerWrite::Installation(device, envelope.installation);
-            self.disk.commit(std::slice::from_ref(&write))?;
-            self.disk.sync_db()?;
-            self.state.apply(&write);
+            self.write(&[write], BTreeSet::new(), Some(device))?;
+            after = self.commits;
         }
         let mut responses = Vec::new();
         let mut offsets = MAX_ALL_OFFSETS;
         for request in envelope.requests {
-            responses.extend(self.answer(may_write, device, request, &mut offsets)?);
+            let answer = self.answer(may_write, device, request, &mut offsets)?;
+            after = after.max(answer.after);
+            responses.extend(answer.content);
         }
-        Ok(Reply::Ok { server: own_id, position: self.position(), responses })
+        // By then, everything up to there is durable.
+        let seq = if self.is_synced(after) { self.durable() } else { self.state.seq };
+        let after = if self.is_synced(after) { 0 } else { self.commits };
+        Ok(Answer { content: Reply::Ok { server: own_id, position: self.position(seq), responses }, after })
     }
 
     /// Both sides count on numbers never being used twice. After a reset or a
@@ -326,11 +376,6 @@ impl<D: ServerDisk> Server<D> {
         }
     }
 
-    /// Handles one request of an authenticated device.
-    pub fn handle(&mut self, may_write: bool, device: u32, request: Request) -> Result<Option<Response>> {
-        self.answer(may_write, device, request, &mut MAX_ALL_OFFSETS.clone())
-    }
-
     /// `offsets` is how many may still be sent. One is always possible, because
     /// none would mean that the content is complete.
     fn answer(
@@ -339,36 +384,67 @@ impl<D: ServerDisk> Server<D> {
         device: u32,
         request: Request,
         offsets: &mut usize,
-    ) -> Result<Option<Response>> {
+    ) -> Result<Answer<Option<Response>>> {
+        let at_once = |content| Answer { content, after: 0 };
         Ok(match request {
-            Request::Feed { since } => Some(self.feed(since)),
-            Request::Folder { folder, after } => Some(self.folder(folder, after)),
-            Request::Name { folder, name } => Some(self.name(folder, name)),
-            Request::Offer { content } if !may_write || content.size > MAX_CONTENT => {
-                Some(Response::Denied { content })
+            Request::Feed { since } if since >= self.durable() && !self.is_new(device) => {
+                at_once(Some(Response::Feed { since, upto: since, complete: true, nodes: Vec::new() }))
             }
+            Request::Feed { since } => Answer { content: Some(self.feed(since)), after: self.commits },
+            Request::Folder { folder, after } => {
+                Answer { after: self.changed_by(folder), content: Some(self.folder(folder, after)) }
+            }
+            Request::Name { folder, name } => {
+                Answer { after: self.changed_by(folder), content: Some(self.name(folder, name)) }
+            }
+            Request::Offer { content } if !may_write || content.size > MAX_CONTENT => {
+                at_once(Some(Response::Denied { content }))
+            }
+            // Asking again after a power cut does no harm, so this can't be wrong.
             Request::Offer { content } => {
                 let missing = self.missing(device, content, (*offsets).clamp(1, MAX_OFFSETS));
                 *offsets = offsets.saturating_sub(missing.len());
                 let compared = self.staged.get(&(device, content)).map_or(0, |s| s.compared);
-                Some(Response::Missing { content, offsets: missing, compared })
+                at_once(Some(Response::Missing { content, offsets: missing, compared }))
             }
             Request::Part { content, offset, bytes } => {
                 if may_write {
                     self.receive(device, content, offset, &bytes)?;
                 }
-                None
+                at_once(None)
             }
             // Everything is done in `begin` and `finish`.
-            Request::Compare { .. } => None,
-            Request::Commit { changes } => Some(Response::Results(self.commit(may_write, device, changes)?)),
+            Request::Compare { .. } => at_once(None),
+            // Repeated changes may still wait for the disk, too.
+            Request::Commit { changes } => {
+                let results = self.commit(may_write, device, changes)?;
+                Answer { content: Some(Response::Results(results)), after: self.commits }
+            }
         })
     }
 
+    /// A device that was added again first has to know everything it did under
+    /// its old number. That was before this, so it is durable no later.
+    fn is_new(&self, device: u32) -> bool {
+        self.unsynced.iter().any(|u| u.device == Some(device))
+    }
+
+    /// The last transaction that changed what is in this folder.
+    fn changed_by(&self, folder: NodeId) -> u64 {
+        self.unsynced.iter().rfind(|u| u.changed.contains(&folder)).map_or(0, |u| u.commit)
+    }
+
+    /// Nobody may hear of this before it is synced.
+    fn write(&mut self, writes: &[ServerWrite], changed: BTreeSet<NodeId>, device: Option<u32>) -> Result<()> {
+        let before = self.state.seq;
+        self.disk.commit(writes)?;
+        writes.iter().for_each(|write| self.state.apply(write));
+        self.commits += 1;
+        self.unsynced.push_back(Unsynced { commit: self.commits, before, changed, device });
+        Ok(())
+    }
+
     fn feed(&self, since: Seq) -> Response {
-        if since >= self.state.seq {
-            return Response::Feed { since, upto: since, complete: true, nodes: Vec::new() };
-        }
         let (nodes, complete) = self.page(|limit| self.disk.lists().changed(since, limit));
         let upto = if complete { self.state.seq } else { nodes.last().map_or(since, |n| n.seq) };
         Response::Feed { since, upto, complete, nodes }
@@ -522,6 +598,7 @@ impl<D: ServerDisk> Server<D> {
         }
         let mut tx = Tx::new(self.disk.lists(), &self.state, device);
         let done = tx.run(runnable);
+        let changed = tx.changed();
         let mut writes: Vec<ServerWrite> = used.iter().copied().map(ServerWrite::Content).collect();
         writes.extend(tx.finish());
         for (id, outcome) in done {
@@ -530,11 +607,7 @@ impl<D: ServerDisk> Server<D> {
             }
             results.push((id, outcome));
         }
-        self.disk.commit(&writes)?;
-        self.disk.sync_db()?;
-        for write in &writes {
-            self.state.apply(write);
-        }
+        self.write(&writes, changed, None)?;
         for content in &used {
             self.stored.remove(content);
         }
@@ -571,6 +644,12 @@ impl<'a, L: ServerLists> Tx<'a, L> {
             merged: BTreeMap::new(),
             leaving: BTreeSet::new(),
         }
+    }
+
+    /// Everything that looks different now: nodes, and folders with other content.
+    fn changed(&self) -> BTreeSet<NodeId> {
+        let before = |n: &Node| self.lists.node(n.id).map_or(n.parent, |old| old.parent);
+        self.nodes.values().flat_map(|n| [n.id, n.parent, before(n)]).collect()
     }
 
     fn finish(self) -> Vec<ServerWrite> {

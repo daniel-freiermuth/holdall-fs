@@ -3,7 +3,7 @@ use holdall_core::disk::{Database, Done, Result, ServerDisk, Stopped};
 use holdall_core::parts::{Hash, PART};
 use holdall_core::protocol::{Content, Id, Part};
 use holdall_core::server::{ServerState, ServerWrite, Work, WorkId};
-use holdall_storage::{Contents, Db, hash_tree};
+use holdall_storage::{Contents, Db, Journal, hash_tree};
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -157,6 +157,16 @@ impl Disk {
 
     pub(crate) fn identity(&mut self) -> io::Result<Id> {
         self.db.identity()
+    }
+
+    /// See `Db::journal`.
+    pub(crate) fn journal(&self) -> Option<Arc<Journal>> {
+        self.db.journal()
+    }
+
+    /// See `Db::finish_sync`.
+    pub(crate) fn finish_sync(&mut self, journal: Option<&Arc<Journal>>) -> Result<()> {
+        self.db.finish_sync(journal).map_err(stop)
     }
 
     fn open_upload(&mut self, device: u32, content: Content) -> io::Result<File> {

@@ -8,7 +8,8 @@ use holdall_core::disk::{ClientLists, Database};
 use holdall_core::protocol::*;
 use holdall_core::server::Server;
 use holdall_simulator::{
-    ClientTables, Crash, Rng, SERVER_LIMITS, ServerTables, SimDisk, client_limits, compare_parts, for_each_seed, work,
+    ClientTables, Crash, Rng, SERVER_LIMITS, ServerTables, SimDisk, client_limits, compare_parts, for_each_seed, sync,
+    work,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -238,7 +239,8 @@ impl World {
                 work(&mut self.server, begun).unwrap();
             }
         }
-        let reply = self.server.exchange([0; 16], true, i as u32 + 1, envelope).unwrap();
+        let reply = self.server.exchange([0; 16], true, i as u32 + 1, envelope).unwrap().content;
+        sync(&mut self.server).unwrap();
         if self.lossy && self.rng.percent(10) {
             self.log(|| format!("{}: the answer is lost", i + 1));
             return;

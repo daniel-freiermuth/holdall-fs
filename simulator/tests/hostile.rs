@@ -9,8 +9,8 @@ use holdall_core::parts::leaf;
 use holdall_core::protocol::*;
 use holdall_core::server::{Server, Work};
 use holdall_simulator::{
-    ClientTables, Job, PART, Rng, SERVER_LIMITS, ServerTables, SimDisk, client_limits, compare_parts, for_each_seed,
-    handle, work,
+    ClientTables, Job, PART, Rng, SERVER_LIMITS, ServerTables, SimDisk, ask, client_limits, compare_parts,
+    for_each_seed, handle, sync, work,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -85,7 +85,7 @@ impl World {
 
     fn change(&mut self) -> Change {
         self.changes += 1;
-        let number = if self.rng.percent(90) { self.changes } else { [0, 1, u64::MAX][self.rng.below(3)] };
+        let number = if self.rng.percent(90) { self.changes } else { [0, 1, u64::MAX - 1][self.rng.below(3)] };
         let device = if self.rng.percent(90) { HOSTILE } else { [0, HONEST][self.rng.below(2)] };
         let node = self.id();
         Change { id: ChangeId { device, number }, node, action: self.action(node) }
@@ -137,7 +137,10 @@ impl World {
                     work(&mut self.server, begun).expect("no crash armed");
                 }
             }
-            let _ = self.server.handle(true, HOSTILE, request).expect("a request must not stop the server");
+            let _ = ask(&mut self.server, true, HOSTILE, request).expect("a request must not stop the server");
+            if self.rng.percent(70) {
+                sync(&mut self.server).expect("no crash armed");
+            }
             self.check(&sent);
         }
     }

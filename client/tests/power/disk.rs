@@ -48,7 +48,12 @@ struct State {
     /// Unflushed blocks that cuts have kept and lost.
     kept: u64,
     lost: u64,
+    slow: bool,
 }
+
+/// About what a hard disk manages.
+const FLUSH: Duration = Duration::from_millis(20);
+const BYTES_PER_MICROSECOND: u64 = 100;
 
 /// Recognizes a page of a SQLite tree by its header.
 fn is_page(block: &[u8]) -> bool {
@@ -132,6 +137,7 @@ impl Disk {
             fuse: None,
             kept: 0,
             lost: 0,
+            slow: false,
         })))
     }
 
@@ -141,6 +147,17 @@ impl Disk {
 
     pub(crate) fn mount(&self, folder: &Path) -> (BackgroundSession, PathBuf) {
         (fuser::spawn_mount(self.clone(), folder, &Config::default()).unwrap(), folder.join("disk"))
+    }
+
+    /// Requests come one after the other, so all of them wait.
+    pub(crate) fn slow_down(&self) {
+        self.lock().slow = true;
+    }
+
+    fn take_time(&self, time: Duration) {
+        if self.lock().slow {
+            std::thread::sleep(time);
+        }
     }
 
     /// From now on nothing works until `revive`.
@@ -260,6 +277,7 @@ impl Filesystem for Disk {
         _: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
+        self.take_time(Duration::from_micros(data.len() as u64 / BYTES_PER_MICROSECOND));
         assert!((offset as usize | data.len()).is_multiple_of(BLOCK), "the loop device uses other blocks");
         let mut state = self.lock();
         match state.fuse.take() {
@@ -286,6 +304,7 @@ impl Filesystem for Disk {
     }
 
     fn fsync(&self, _: &Request, _: INodeNo, _: FileHandle, _: bool, reply: ReplyEmpty) {
+        self.take_time(FLUSH);
         let mut state = self.lock();
         if state.dead {
             return reply.error(Errno::EIO);

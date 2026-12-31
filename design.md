@@ -554,7 +554,28 @@ Measured with 2 GB on an NVMe disk with Btrfs (`others_during_a_large_check`), t
 | Another device asks for changes | 1.0 s, 1.0 s | 0.2 ms, 6 ms |
 | Another device saves a small file | 1.6 s, 1.6 s | 4 ms, 0.2 s |
 
-The check itself takes about as long as before, 1.2 s. Hard disks aren't measured yet. Storing the changes themselves still waits for the disk while it holds the lock (number 87).
+The check itself takes about as long as before, 1.2 s. Hard disks aren't measured yet.
+
+### Saving while others go on
+
+A change must be on the disk before anyone hears of it, and on a hard disk that takes 40 ms or more. So the lock is only held while a change is stored, not while the database is synced (`App::sync`).
+
+- **One sync covers everyone who waits.** Whoever comes while it runs waits for the next one together.
+- **An answer waits only if it tells something that isn't durable yet** (`Answer::after`). Results of changes always do. Listing a folder does if it was just changed. Opening a file never does, because clients only know durable versions.
+- **"Everything up to here" means what is durable.** Clients that wait for news hear of a change after its sync, and a client that knows everything durable gets "nothing new" at once.
+- **A new device hears everything, though.** It may have been added again and sent changes under its old number. If it didn't hear of them, it would send them a second time.
+- **After a failure**, the server reads its state again and syncs all of it before it goes on.
+
+Measured with five devices that save all the time, beside an upload of 50 MB, on a simulated hard disk (100 MB/s, 20 ms per flush) with ext4 (`others_save_on_a_slow_disk`):
+
+| | Before: 5% above | longest | Now: 5% above | longest |
+|---|---|---|---|---|
+| Opening a file | 82 ms | 839 ms | 0.6 ms | 2 ms |
+| Listing a folder | 81 ms | 248 ms | 0.7 ms | 2 ms |
+| Changes of others | 83 ms | 649 ms | 101 ms | 184 ms |
+| Saving, typically | 0.38 s | | 0.25 s | |
+
+Btrfs is similar. In two runs on ext4, a few of thousands of openings still took 60 ms, and one took 0.6 s: the file system can hold up a write while it syncs, and storing a change writes with the lock. So does emptying the journal (number 88).
 
 **Old and new versions share the equal parts on the server's disk** if the file system supports it. Seen with `filefrag` on Btrfs. ZFS calls it block cloning, which still needs testing; without it only the disk use is higher.
 
@@ -759,7 +780,7 @@ Still missing for this: permissions per user or device, storage limits (both mil
 | Before every commit | `just check`: format, strict lints, dependencies, all tests. About 2 minutes |
 | After changes to `core`, before every milestone | `just simulate`: many more random sequences |
 | After changes to the connection, before every milestone | `just road`: lost packets and interruptions. `just proxy`: a real Caddy, wrong certificates, broken connections. Needs Caddy |
-| After changes to anything that writes to a disk, before every milestone | `just power`: power cuts and failing disks in a virtual machine. Needs QEMU |
+| After changes to anything that writes to a disk, before every milestone | `just power`: power cuts, failing disks and a slow one in a virtual machine. Needs QEMU |
 | After changes to level 1 | `just mutants <file>`, and `just planted <names>` with the known bugs that belong to it |
 | Before every milestone | `just planted` with all known bugs. It also shows which test notices each one, so luck doesn't count |
 | Every push, on GitHub | `just check` and `just proxy` |

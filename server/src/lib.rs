@@ -33,12 +33,12 @@ use disk::{Disk, Files, Job};
 use holdall_core::disk::{Database, Result as Stored, ServerLists};
 use holdall_core::parts;
 use holdall_core::protocol::{
-    self as protocol, Envelope, Id, LONGEST_WAIT, PROTOCOL, PROTOCOL_HEADER, ReadRequest, Reply, Seq, WaitRequest,
+    self as protocol, Envelope, Id, LONGEST_WAIT, PROTOCOL, PROTOCOL_HEADER, ReadRequest, Seq, WaitRequest,
 };
 use holdall_core::server::{Limits, Server, Work};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -61,7 +61,10 @@ struct App {
     files: Arc<Files>,
     /// Some work is finished.
     finished: Condvar,
-    /// The number of the last change. Whoever waits for it needs neither the
+    /// Held while the database is synced. Whoever waited here usually finds that
+    /// its change was taken along.
+    syncing: Mutex<()>,
+    /// The number of the last durable change. Whoever waits for it needs neither the
     /// lock nor the database.
     last_change: watch::Sender<Seq>,
 }
@@ -98,10 +101,10 @@ fn groups<T>(mut all: Vec<T>, size: impl Fn(&T) -> u64) -> Vec<Vec<T>> {
 
 impl App {
     fn new(folder: &Path, id: Id, server: Server<Disk>) -> Self {
-        let last_change = watch::Sender::new(server.position().seq);
+        let last_change = watch::Sender::new(server.durable());
         let files = server.disk.files.clone();
         let (core, finished) = (Mutex::new(server), Condvar::new());
-        Self { folder: folder.to_owned(), id, core, files, finished, last_change }
+        Self { folder: folder.to_owned(), id, core, files, finished, syncing: Mutex::new(()), last_change }
     }
 
     /// A crashed request must not take the others down. It may have left the
@@ -126,7 +129,7 @@ impl App {
             // Untested: ends the process.
             std::process::exit(1);
         }
-        let seq = server.position().seq;
+        let seq = server.durable();
         self.last_change.send_if_modified(|last| std::mem::replace(last, seq) != seq);
         result.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
     }
@@ -140,6 +143,27 @@ impl App {
             drop(server);
             self.finished.notify_all();
         }
+    }
+
+    /// Waits for the disk, but not with the lock.
+    fn sync(&self, after: u64) -> Answer<()> {
+        let _one = self.syncing.lock().unwrap_or_else(PoisonError::into_inner);
+        let (commits, journal) = {
+            let server = self.core();
+            if server.is_synced(after) {
+                return Ok(());
+            }
+            (server.commits(), server.disk.journal())
+        };
+        if let Some(journal) = &journal {
+            // `finish_sync` notices a failure and tries another way.
+            drop(journal.sync());
+        }
+        self.with_core(|server| {
+            server.disk.finish_sync(journal.as_ref())?;
+            server.db_synced(commits);
+            Ok(())
+        })
     }
 
     fn device(&self, headers: &HeaderMap) -> Answer<u32> {
@@ -161,8 +185,11 @@ impl App {
         }
         let working = |server: &mut Server<Disk>| envelope.requests.iter().any(|r| server.is_working(device, r));
         drop(self.finished.wait_timeout_while(self.core(), PATIENCE, working));
-        let reply: Reply = self.with_core(|server| server.exchange(self.id, true, device, envelope))?;
-        let bytes = postcard::to_stdvec(&reply).map_err(|e| broken(io::Error::other(e)))?;
+        let answer = self.with_core(|server| server.exchange(self.id, true, device, envelope))?;
+        if answer.after > 0 {
+            self.sync(answer.after)?;
+        }
+        let bytes = postcard::to_stdvec(&answer.content).map_err(|e| broken(io::Error::other(e)))?;
         zstd::bulk::compress(&bytes, COMPRESSION).map_err(broken)
     }
 
@@ -239,7 +266,7 @@ mod tests {
     use super::*;
     use holdall_core::disk::Stopped;
     use holdall_core::protocol::{
-        Action, Attributes, Change, ChangeId, Content, Kind, NodeId, Outcome, ROOT, Response,
+        Action, Attributes, Change, ChangeId, Content, Kind, NodeId, Outcome, ROOT, Reply, Response,
     };
     use holdall_core::server::ServerWrite;
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -369,6 +396,44 @@ mod tests {
         let content = Content::of(CONTENT);
         let missing = exchange(&app, 1, protocol::Request::Offer { content });
         assert_eq!(missing, Ok(Some(Response::Missing { content, offsets: vec![0], compared: 0 })));
+        std::fs::remove_dir_all(&app.folder).unwrap();
+    }
+
+    #[test]
+    fn nobody_waits_while_others_sync() {
+        let app = start("syncing");
+        let commit = upload(&app);
+        exchange(&app, 2, protocol::Request::Feed { since: 0 }).unwrap();
+        let work = app.core().begin(true, 1, &commit).unwrap();
+        app.work(work);
+        let news = app.last_change.subscribe();
+        let stored = app.core().commits() + 2;
+        // As if the disk took very long.
+        let slow = app.syncing.lock().unwrap();
+        std::thread::scope(|s| {
+            let saving = s.spawn(|| exchange(&app, 1, commit));
+            let new = s.spawn(|| exchange(&app, 3, protocol::Request::Feed { since: 0 }));
+            while app.core().commits() < stored && !saving.is_finished() && !new.is_finished() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let folder = NodeId { device: 1, number: 7 };
+            for request in
+                [protocol::Request::Feed { since: 0 }, protocol::Request::Folder { folder, after: String::new() }]
+            {
+                let answer = exchange(&app, 2, request).unwrap();
+                assert!(matches!(answer, Some(Response::Feed { upto: 0, .. } | Response::Folder { .. })));
+            }
+            assert!(!saving.is_finished() && !new.is_finished(), "confirmed what a power cut can undo");
+            assert!(!news.has_changed().unwrap(), "others hear of what a power cut can undo");
+            drop(slow);
+            // One of them syncs for both.
+            let answer = saving.join().unwrap().unwrap();
+            assert!(matches!(answer, Some(Response::Results(r)) if matches!(r[0].1, Outcome::Done(_))));
+            assert!(matches!(new.join().unwrap(), Ok(Some(Response::Feed { .. }))));
+        });
+        assert!(news.has_changed().unwrap());
+        assert!(app.core().is_synced(u64::MAX));
+        assert!(app.core().disk.journal().is_some(), "the next sync would need the lock");
         std::fs::remove_dir_all(&app.folder).unwrap();
     }
 }

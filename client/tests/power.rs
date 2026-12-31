@@ -10,10 +10,12 @@ mod power {
     pub(crate) mod model;
     pub(crate) mod vm;
 }
+#[path = "../../server/tests/common/mod.rs"]
+mod common;
 
 use holdall_core::client::ClientWrite;
 use holdall_core::disk::ClientLists;
-use holdall_core::protocol::{Attributes, Content, Kind, Node, NodeId, ROOT};
+use holdall_core::protocol::{Attributes, Content, Kind, Node, NodeId, ROOT, Request};
 use holdall_simulator::Rng;
 use holdall_storage::{Contents, Db};
 use power::disk::Refuse;
@@ -21,6 +23,9 @@ use power::machine::{BROKEN, Machine, World};
 use power::vm;
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// Not a test: the process that `World` starts as the server.
 #[test]
@@ -202,4 +207,64 @@ fn content_fails(system: &'static str) {
     machine.power_on();
     let contents = Contents::open(machine.folder.join("contents")).unwrap();
     assert!(!synced || contents.is_intact(content).unwrap(), "synced content is damaged");
+}
+
+/// What one device waits for while others save, on something like a hard disk.
+#[test]
+#[ignore = "needs a virtual machine, see `just power`"]
+fn others_save_on_a_slow_disk() {
+    if !vm::inside("others_save_on_a_slow_disk") {
+        return;
+    }
+    for system in ["ext4", "btrfs"] {
+        let machine = Machine::new("slow", system);
+        machine.disk.slow_down();
+        let server = common::Server::start(machine.folder.join("data"));
+        let numbers = AtomicU64::new(1);
+        let save = || {
+            let n = numbers.fetch_add(1, Ordering::Relaxed);
+            let content = server.upload(1, |_| n.to_le_bytes().to_vec(), 1);
+            server.create(1, n, content)
+        };
+        let file = save();
+        let folder = NodeId { device: 1, number: 0 };
+        let ask = |request: &Request| drop(server.exchange(2, vec![request.clone()]));
+        let list = Request::Folder { folder, after: String::new() };
+        let news = Request::Feed { since: 0 };
+        for (beside, savers, parts) in [("one saves", 1, 0), ("five save", 5, 0), ("five save beside 50 MB", 5, 200)] {
+            let measure = |what: &str, others: &(dyn Fn(u64) + Sync)| {
+                let saved = Mutex::new(Vec::new());
+                let end = Instant::now() + Duration::from_secs(5);
+                let saver = || {
+                    while Instant::now() < end {
+                        let start = Instant::now();
+                        save();
+                        saved.lock().unwrap().push(start.elapsed());
+                    }
+                };
+                let work = |server: &common::Server| {
+                    std::thread::scope(|s| {
+                        (0..savers).for_each(|_| drop(s.spawn(saver)));
+                        if parts > 0 {
+                            let n = numbers.fetch_add(1, Ordering::Relaxed);
+                            let content = server.upload(2, |part| common::noise((n << 32) + part), parts);
+                            server.create(2, n, content);
+                        }
+                    });
+                };
+                let (_, mut waited) = common::meanwhile(&server, Duration::from_millis(3), others, work);
+                let saved = common::typical(saved.into_inner().unwrap());
+                println!("{system}, {beside}, {what}: {}; saving: {saved}", common::typical(waited.clone()));
+                waited.sort();
+                waited[waited.len() * 95 / 100]
+            };
+            // One flush alone takes 20 ms, and a change needs several.
+            let limit = Duration::from_millis(20);
+            assert!(measure("opening", &|_| drop(server.read(2, file.id, file.content.unwrap()))) < limit);
+            assert!(measure("listing", &|_| ask(&list)) < limit);
+            // These wait until they are durable.
+            measure("changes", &|_| ask(&news));
+        }
+        drop(server);
+    }
 }

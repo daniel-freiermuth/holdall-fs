@@ -1,5 +1,5 @@
 use crate::Rng;
-use crate::disk::{Crash, Job, PART, SimDisk, compare_parts, work};
+use crate::disk::{Crash, Job, PART, SimDisk, ask, compare_parts, handle, work};
 use crate::tables::{ClientTables, ServerTables};
 use holdall_core::client::{self, Client, Error, Prepared, Recovered, Unknown, View};
 use holdall_core::disk::{ClientDisk, ClientLists, Database};
@@ -144,7 +144,11 @@ struct World {
     network: Vec<Message>,
     /// What the server does while other requests go on.
     working: Vec<Work<Job>>,
-    /// The server finishes all work before it answers.
+    /// What the server may only tell once enough transactions are durable.
+    held: Vec<(u64, usize, Response)>,
+    /// The transactions that a sync will make durable, for server and disk.
+    syncing: Option<(u64, usize)>,
+    /// The server finishes everything before it goes on.
     patient: bool,
     last_device: u32,
     next_token: u64,
@@ -174,6 +178,8 @@ pub fn run(seed: u64, config: Config, log: bool) -> Stats {
         server,
         network: Vec::new(),
         working: Vec::new(),
+        held: Vec::new(),
+        syncing: None,
         patient: false,
         last_device: config.clients as u32,
         next_token: 0,
@@ -303,6 +309,9 @@ impl World {
                 if !self.working.is_empty() && self.rng.percent(30) {
                     self.work();
                 }
+                if self.rng.percent(30) {
+                    self.sync_server();
+                }
             }
             86 if self.config.clients > 1 && self.rng.percent(60) => self.replace_device(i),
             86 if self.rng.percent(40) => self.add_again(i),
@@ -366,8 +375,8 @@ impl World {
             self.log(|| format!("laptop {}: replaced by a new one", i + 1));
             self.stats.new_devices += 1;
             self.last_device += 1;
-            self.machines[i] = Machine::new(self.last_device, self.server.state().seq, self.limits);
-            self.network.retain(|m| !matches!(m, Message::ToServer(at, _) | Message::ToClient(at, _) if *at == i));
+            self.machines[i] = Machine::new(self.last_device, self.server.durable(), self.limits);
+            self.disconnect(i);
         }
     }
 
@@ -383,7 +392,12 @@ impl World {
         m.device = self.last_device;
         let disk = std::mem::take(&mut m.client.disk);
         m.client = Client::start(disk, m.device, self.limits).expect("no crash armed").0;
+        self.disconnect(i);
+    }
+
+    fn disconnect(&mut self, i: usize) {
         self.network.retain(|m| !matches!(m, Message::ToServer(at, _) | Message::ToClient(at, _) if *at == i));
+        self.held.retain(|(_, at, _)| *at != i);
     }
 
     // ---- Users ----
@@ -598,7 +612,7 @@ impl World {
                     // Happens after many names.
                     requests = self.machines[i].client.ask(&Unknown::Folder(*folder));
                 }
-                let seq = self.server.state().seq;
+                let seq = self.server.durable();
                 for request in requests {
                     let asked = match &request {
                         Request::Folder { folder, .. } => Unknown::Folder(*folder),
@@ -647,6 +661,9 @@ impl World {
             | Message::ToClient(to, Response::Folder { .. } | Response::Name { .. }) => *to != i,
             _ => true,
         });
+        self.held.retain(|(_, to, response)| {
+            *to != i || !matches!(response, Response::Folder { .. } | Response::Name { .. })
+        });
         let m = &mut self.machines[i];
         for hash in m.client.unconfirmed() {
             let intact = m.client.disk.peek(hash).is_some_and(|b| Content::of(b) == hash);
@@ -690,6 +707,8 @@ impl World {
         self.log(|| format!("server: {}, starts again", crash.name()));
         self.server.disk.crash(crash, &mut self.rng);
         self.working.clear();
+        self.held.clear();
+        self.syncing = None;
         self.server.restart().expect("no crash armed");
     }
 
@@ -839,10 +858,10 @@ impl World {
                         self.work();
                     }
                 }
-                match self.server.handle(access, self.machines[i].device, request) {
+                match ask(&mut self.server, access, self.machines[i].device, request) {
                     Err(_) => self.crash_server(),
-                    Ok(None) => {}
-                    Ok(Some(response)) => {
+                    Ok(server::Answer { content: None, .. }) => {}
+                    Ok(server::Answer { content: Some(response), after }) => {
                         if let Response::Results(results) = &response {
                             for (id, outcome) in results {
                                 match outcome {
@@ -859,8 +878,12 @@ impl World {
                                 }
                             }
                         }
-                        self.network.push(Message::ToClient(i, response));
+                        self.held.push((after, i, response));
                     }
+                }
+                self.answer();
+                while self.patient && !self.held.is_empty() {
+                    self.sync_server();
                 }
             }
             Message::ToClient(i, response) => {
@@ -872,6 +895,27 @@ impl World {
                 }
             }
         }
+    }
+
+    /// Sends what may be told by now.
+    fn answer(&mut self) {
+        let ready = |held: &mut (u64, usize, Response)| self.server.is_synced(held.0);
+        self.network.extend(self.held.extract_if(.., ready).map(|(_, i, response)| Message::ToClient(i, response)));
+    }
+
+    /// Begins or ends syncing the server's database. What is stored in between
+    /// has to wait for the next time.
+    fn sync_server(&mut self) {
+        let Some((commits, on_disk)) = self.syncing.take() else {
+            self.syncing = Some((self.server.commits(), self.server.disk.commits()));
+            return;
+        };
+        if self.server.disk.sync_first(on_disk).is_err() {
+            return self.crash_server();
+        }
+        self.log(|| "server: earlier changes are durable".into());
+        self.server.db_synced(commits);
+        self.answer();
     }
 
     /// The server finishes something that others didn't have to wait for.
@@ -979,7 +1023,7 @@ impl World {
 
 fn load(server: &mut Server<SimDisk<ServerTables>>, machine: &mut Machine, folder: NodeId) {
     while let Some(request) = machine.client.ask(&Unknown::Folder(folder)).pop() {
-        let response = server.handle(true, machine.device, request).expect("no crash armed");
+        let response = handle(server, true, machine.device, request).expect("no crash armed");
         machine.client.handle(response.expect("always answered")).expect("no crash armed");
     }
 }

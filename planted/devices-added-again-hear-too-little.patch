@@ -1,0 +1,15 @@
+Test: simulator --test simulation
+
+A device that was added again sends changes a second time, because it does not hear that the server is still storing them.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -387,7 +387,7 @@
+     ) -> Result<Answer<Option<Response>>> {
+         let at_once = |content| Answer { content, after: 0 };
+         Ok(match request {
+-            Request::Feed { since } if since >= self.durable() && !self.is_new(device) => {
++            Request::Feed { since } if since >= self.durable() => {
+                 at_once(Some(Response::Feed { since, upto: since, complete: true, nodes: Vec::new() }))
+             }
+             Request::Feed { since } => Answer { content: Some(self.feed(since)), after: self.commits },

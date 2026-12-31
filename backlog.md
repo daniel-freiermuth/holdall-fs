@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 88.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 89.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -29,11 +29,6 @@ Empty.
 Nothing in progress.
 
 ## Next
-
-### 87. Saving holds up everyone while the disk is busy
-
-- **Why:** the server waits for the disk while it holds its lock, whenever it stores changes or hears from a new device. On a fast disk, a save beside a large upload once took 0.2 s. With 20 servers flooding the same disk, it took over 1 s, and nobody could even open a file meanwhile. On a hard disk, one large upload may be enough.
-- **Done when:** measured on a slow disk: reading and listing don't wait for the changes of others. No device hears of a change that a power cut could still undo.
 
 ### 82. Lost packets slow uploads down
 
@@ -89,6 +84,7 @@ Nothing in progress.
 
 ### Any time
 
+- **88. Storing changes can still hold up everyone, rarely.** The server writes to its database with the lock, and ext4 sometimes makes a write wait for a sync: once 0.6 s in thousands of openings on a simulated hard disk. Emptying the database's journal, once it has 32 MB, also happens with the lock. By my estimate that is every thousand saves or so, and could take a second or more. Measure first. A second connection only for reading might solve both.
 - **58. A full disk on the server** makes it forget which parts of all unfinished uploads it has, so they start again. Nothing is lost.
 - **59. Old answers are never removed.** The server keeps its answer to every change, to recognize repeated ones. Clients could say which they no longer need.
 - **61. Btrfs makes mistakes after a power cut**, both rarely. In about 1 of 300 test runs with many cuts each, it could not be mounted (`failed to recover log trees`, `Object already exists`). In others, it gave the name of one file to another. The client notices wrong names in its cache and fetches those files again. On GitHub, `SYSTEM=btrfs SEED=74 just power` showed the first one (Ubuntu 26.04). Find out whether these are known bugs, report them with a small example otherwise, and decide which file system to recommend for laptops.

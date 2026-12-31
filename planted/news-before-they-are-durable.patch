@@ -1,0 +1,15 @@
+Test: server nobody_waits_while
+
+Others hear of changes that a power cut can still undo.
+
+--- a/server/src/lib.rs
++++ b/server/src/lib.rs
+@@ -129,7 +129,7 @@
+             // Untested: ends the process.
+             std::process::exit(1);
+         }
+-        let seq = server.durable();
++        let seq = server.state().seq;
+         self.last_change.send_if_modified(|last| std::mem::replace(last, seq) != seq);
+         result.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+     }

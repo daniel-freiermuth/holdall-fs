@@ -4,10 +4,10 @@ use holdall_core::disk::{Database, Done, ServerLists, Stopped};
 use holdall_core::parts::leaf;
 use holdall_core::protocol::*;
 use holdall_core::server::{Server, Work};
-use holdall_simulator::{Job, PART, SERVER_LIMITS, ServerTables, SimDisk, handle, work};
+use holdall_simulator::{Job, PART, SERVER_LIMITS, ServerTables, SimDisk, ask, handle, work};
 
 const SERVER: Id = [9; 16];
-const CLIENT: Id = [1; 16];
+const CLIENT: Id = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
 const RUN: Id = [5; 16];
 const ATTRIBUTES: Attributes = Attributes { modified: 5, executable: true };
 
@@ -260,7 +260,7 @@ fn sides_that_do_not_fit_together_stop() {
     let mut ask = |server, installation, seq, next_change| {
         let reached = Some(Position { run: 1, run_id: RUN, seq });
         let envelope = Envelope { installation, server, reached, next_change, requests: Vec::new() };
-        match world.server.exchange(SERVER, true, 1, envelope).unwrap() {
+        match world.server.exchange(SERVER, true, 1, envelope).unwrap().content {
             Reply::Ok { server, .. } => {
                 assert_eq!(server, SERVER);
                 None
@@ -419,7 +419,9 @@ fn many_offers_have_a_small_answer() {
     let offer = |n: u8| Request::Offer { content: Content { hash: [n; 32], size: 1 << 44 } };
     let requests = (0..100).map(offer).collect();
     let envelope = Envelope { installation: CLIENT, server: None, reached: None, next_change: 1, requests };
-    let Reply::Ok { responses, .. } = world.server.exchange(SERVER, true, 1, envelope).unwrap() else { panic!() };
+    let Reply::Ok { responses, .. } = world.server.exchange(SERVER, true, 1, envelope).unwrap().content else {
+        panic!()
+    };
     let count = |r: &Response| match r {
         Response::Missing { offsets, .. } => offsets.len(),
         other => panic!("unexpected {other:?}"),
@@ -472,7 +474,7 @@ impl World {
 
     /// Without doing any work.
     fn answer(&mut self, device: u32, request: &Request) -> Result<Option<Response>, Stopped> {
-        self.server.handle(true, device, request.clone())
+        ask(&mut self.server, true, device, request.clone()).map(|answer| answer.content)
     }
 }
 
@@ -588,4 +590,77 @@ fn a_failure_while_checking_is_reported() {
     assert_eq!(world.answer(1, &commit), Err(Stopped), "nobody hears of the failure");
     world.server.restart().unwrap();
     assert_eq!(world.missing(content), [0, 5]);
+}
+
+#[test]
+fn nobody_hears_of_a_change_before_it_is_durable() {
+    let mut world = World::new();
+    let [from, to, other] = [(1, "from"), (2, "to"), (3, "other")].map(|(n, name)| world.folder(n, ROOT, name));
+    let file = world.file(4, from.id, "a", "text");
+    let exchange = |world: &mut World, device: u32, request: Request| {
+        let installation = device.to_le_bytes().repeat(4).try_into().unwrap();
+        let requests = vec![request];
+        let envelope = Envelope { installation, server: None, reached: None, next_change: 5_000, requests };
+        let answer = world.server.exchange(SERVER, true, device, envelope).unwrap();
+        let Reply::Ok { position, mut responses, .. } = answer.content else { panic!("stopped") };
+        (responses.pop().unwrap(), position.seq, answer.after)
+    };
+    let feed = |since| Request::Feed { since };
+    let before = world.server.durable();
+    assert_eq!(before, world.server.state().seq);
+    let (_, position, after) = exchange(&mut world, 2, feed(before));
+    assert!(position == before && after > 0, "a new device isn't remembered yet");
+    world.server.db_synced(world.server.commits());
+    assert_eq!(exchange(&mut world, 2, feed(0)).2, 0);
+
+    let change = |number, node: &Node, parent: NodeId| {
+        let action = Action::Move { base: node.place_version, parent, name: node.name.clone() };
+        Request::Commit { changes: vec![Change { id: ChangeId { device: 1, number }, node: node.id, action }] }
+    };
+    let moved = change(100, &file, to.id);
+    let (_, position, after) = exchange(&mut world, 1, moved.clone());
+    assert_eq!((position, world.server.durable()), (before + 1, before));
+    assert!(after > 0 && !world.server.is_synced(after));
+    assert!(exchange(&mut world, 1, moved).2 > 0, "a repeated change was confirmed too early");
+    assert!(exchange(&mut world, 2, feed(before - 1)).2 > 0);
+    for folder in [from.id, to.id, file.id] {
+        assert!(exchange(&mut world, 2, Request::Folder { folder, after: String::new() }).2 > 0, "{folder:?}");
+        assert!(exchange(&mut world, 2, Request::Name { folder, name: "a".into() }).2 > 0, "{folder:?}");
+    }
+
+    // Perhaps this was the same device under another number. It has to hear of
+    // what it did before, also if it asks twice.
+    for _ in 0..2 {
+        let (answer, position, after) = exchange(&mut world, 3, feed(before));
+        assert!(matches!(answer, Response::Feed { nodes, .. } if nodes.len() == 1));
+        assert!(position == before + 1 && after > 0);
+    }
+
+    // Whatever is durable anyway can be told at once.
+    let nothing = Response::Feed { since: before, upto: before, complete: true, nodes: Vec::new() };
+    assert_eq!(exchange(&mut world, 2, feed(before)), (nothing, before, 0));
+    let elsewhere = [
+        Request::Folder { folder: other.id, after: String::new() },
+        Request::Folder { folder: ROOT, after: String::new() },
+        Request::Name { folder: ROOT, name: "other".into() },
+        Request::Offer { content: file.content.unwrap() },
+    ];
+    for request in elsewhere {
+        let (_, position, after) = exchange(&mut world, 2, request.clone());
+        assert_eq!((position, after), (before, 0), "{request:?}");
+    }
+
+    // A sync only counts for what was stored before it began.
+    let syncing = world.server.commits();
+    let (_, position, later) = exchange(&mut world, 1, change(101, &other, to.id));
+    assert_eq!(position, before + 2);
+    world.server.db_synced(syncing);
+    assert!(world.server.is_synced(after) && !world.server.is_synced(later));
+    assert_eq!(world.server.durable(), before + 1);
+    assert_eq!(exchange(&mut world, 2, Request::Folder { folder: from.id, after: String::new() }).2, 0);
+    world.server.db_synced(world.server.commits());
+    assert_eq!(world.server.durable(), before + 2);
+    let (answer, position, after) = exchange(&mut world, 2, feed(before));
+    assert!(matches!(answer, Response::Feed { nodes, .. } if nodes.len() == 2));
+    assert_eq!((position, after), (before + 2, 0));
 }
