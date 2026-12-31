@@ -71,9 +71,11 @@ mutants file seeds="500":
     SEEDS={{ seeds }} cargo mutants --file {{ file }} --jobs 4 --output target/mutants
 
 # Which lines no test reaches. The tests kill programs on purpose, so these
-# count while they run, not only at their end.
+# count while they run, not only at their end. Without incremental compiling, small
+# functions become part of the programs that use them. The report then takes the
+# number of any program, often one that never calls them.
 coverage *options="--summary-only":
-    LLVM_PROFILE_FILE_NAME='holdall-%c%8m.profraw' RUSTFLAGS='-C llvm-args=-runtime-counter-relocation' \
+    CARGO_INCREMENTAL=1 LLVM_PROFILE_FILE_NAME='holdall-%c%8m.profraw' RUSTFLAGS='-C llvm-args=-runtime-counter-relocation' \
         cargo llvm-cov nextest --workspace {{ options }}
 
 # What GitHub asks of every pull request: tests that reach all changed lines and
