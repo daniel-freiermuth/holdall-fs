@@ -10,7 +10,7 @@ use holdall_storage::Db;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -1429,6 +1429,28 @@ fn break_connections(port: u16) {
     }
 }
 
+/// Whether something accepts connections there. A new connection can get a port
+/// that `break_connections` has blocked, and the kernel only gives up after two
+/// minutes. The next try gets another port.
+fn answers(address: SocketAddr) -> bool {
+    TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok()
+}
+
+#[test]
+fn a_blocked_port_does_not_hold_up_a_test() {
+    if !isolated("a_blocked_port_does_not_hold_up_a_test") {
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    assert!(answers(address));
+    let port = address.port().to_string();
+    run(Command::new("iptables").args(["-A", "INPUT", "-p", "tcp", "--dport", &port, "-j", "DROP"]));
+    let start = Instant::now();
+    assert!(!answers(address));
+    assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+}
+
 /// Forwards connections to the server like an internet connection: answers
 /// share `rate` bytes per second, and everything takes half of `delay` each
 /// way. Counts the bytes of the answers.
@@ -2740,8 +2762,8 @@ impl World {
         command.stderr(File::create(&messages).unwrap());
         self.proxy = Some(command.spawn().expect("Caddy is installed, or its path is in CADDY"));
         self.url = format!("https://{host}:7443");
-        let answers = || TcpStream::connect((address, 7443)).is_ok();
-        wait_or("Caddy", answers, || fs::read_to_string(&messages).unwrap());
+        let address = SocketAddr::new(address.parse().unwrap(), 7443);
+        wait_or("Caddy", || answers(address), || fs::read_to_string(&messages).unwrap());
     }
 
     fn kill_proxy(&mut self) {
