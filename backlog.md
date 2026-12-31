@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 83.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 85.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -30,15 +30,15 @@ Nothing in progress.
 
 ## Next
 
-### 14. Priorities
-
-- **Why:** everything shares the connection equally. At 1 MB/s, opening another file right after playing a movie took 2 s. At 10 KB/s, a download delays changes from others by up to 15 s.
-- **Done when:** opening a file comes first, then lists and small changes, then large uploads and what is read ahead. Lower ones still use what is left. Measured with `BadLine` in the tests, before and after.
-
 ### 13. Upload only changed parts of large files
 
 - **Why:** a small change in a 1 GB file uploads the whole file again. Over a slow connection that takes hours, and it is why large open files are only uploaded now and then.
 - **Done when:** after a small change in a large file, only the changed parts are sent, and the server still checks the complete content before it accepts it. The random tests over bad connections cover it.
+
+### 82. Lost packets slow uploads down
+
+- **Why:** with 2% of them lost, 50 ms and 1 MB/s, uploads only reached a quarter of the speed and downloads half. Uploads use one connection, and TCP takes every loss for a jam.
+- **Done when:** measured both ways out, several connections as for downloads and BBR instead of Cubic (a setting of the system), and uploads are at least as fast as downloads. Changes still don't wait for them (`waiting_for_a_busy_line`).
 
 ### 81. Record when and by which device a version was made
 
@@ -50,8 +50,9 @@ Nothing in progress.
 ### Milestone 2: pending changes
 
 - **19. Instant moving and copying inside the folder.** Moving already is, except between shared folders later. Copies could reuse the content instead of reading and storing it again.
-- **60. Full speed on a gigabit connection:** at least 80 MB/s for large files in both directions, as in the requirements. So far only measured on one machine, without a real network. Many small files are number 18.
-- **82. Lost packets slow uploads down.** With 2% of them lost, 50 ms and 1 MB/s, uploads only reached a quarter of the speed and downloads half. Uploads use one connection, and TCP takes every loss for a jam. Several connections would help, as for downloads; so would BBR instead of Cubic, a setting of the system. Measure both.
+- **60. Full speed on a gigabit connection:** at least 80 MB/s for large files in both directions, as in the requirements. So far only measured on one machine, without a real network. With 50 ms and 100 MB/s, both directions only reach about 11 MB/s: too little is under way at once.
+- **83. Priorities between devices.** Each client only orders its own transfers. If one downloads something large, others still wait behind it on the server's 1 MB/s. The server would have to answer small requests first.
+- **84. Smaller pieces over very slow connections.** Everything waits for the part under way, 256 KB. At 10 KB/s that is 25 s, and opening a file beside a movie takes 27 s, even longer than before number 14 (18 s). Probably rare.
 - **76. Deleted files are still uploaded** if their upload has begun while they were open. Nothing is wrong afterwards, but for a large file it wastes time and space.
 - **78. Fast `fsync` without instant copies.** On ext4, the first write after an `fsync` still copies the whole file (see `design.md`, section 3.3). With 1 GB, that takes about as long as writing it.
 - **21. Config file and proper command line**, e.g. with `clap`.

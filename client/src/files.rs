@@ -8,7 +8,7 @@ use crate::disk::{Disk, INSTANT_COPY, Saved, Store, touch};
 use crate::download::Download;
 use crate::programs::{FileId, is_still_written, process_of};
 use crate::remote::Remote;
-use crate::sync::MIN_BODY;
+use crate::sync::MIN_ROUND;
 use fuser::{Errno, INodeNo, Notifier};
 use holdall_core::client::{Client, Error, Handle, Limits, Unknown, View};
 use holdall_core::disk::{ClientLists, Database};
@@ -149,8 +149,8 @@ pub struct Shared {
     pub cache: Arc<Cache>,
     /// How long files may stay open before they are uploaded anyway.
     pause: Duration,
-    /// Bytes to send to the server at once.
-    pub(crate) message_limit: AtomicUsize,
+    /// Bytes to send to the server before looking for changes again.
+    pub(crate) round_limit: AtomicUsize,
     pub ended: AtomicBool,
 }
 
@@ -742,7 +742,7 @@ impl Shared {
             store,
             cache,
             pause,
-            message_limit: AtomicUsize::new(MIN_BODY),
+            round_limit: AtomicUsize::new(MIN_ROUND),
             ended: AtomicBool::new(false),
         })
     }
@@ -843,6 +843,7 @@ impl Shared {
             if send {
                 let held = state.being_written().into_iter().collect();
                 state.client.set_held(held);
+                state.client.set_upload_limit(self.round_limit.load(Ordering::Relaxed) as u64);
                 prepared = Some(state.client.prepare().map_err(|_| state.stopped())?);
             }
             if state.client.is_durable() {
@@ -891,7 +892,7 @@ impl Shared {
             let fetched = match opened {
                 Ok(fh) => return Ok(fh),
                 Err(download) if writes => self.need_all(&download),
-                Err(download) => self.need(&download, 0),
+                Err(download) => self.need(&download, 0, true),
             };
             fetched.map_err(|e| {
                 eprintln!("download failed: {e}");

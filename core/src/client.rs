@@ -29,7 +29,7 @@ use std::ops::Bound;
 pub struct Limits {
     pub part_size: u64,
     /// How much content one `poll` hands out, so that memory stays small and
-    /// other messages get their turn.
+    /// other messages get their turn. See [`Client::set_upload_limit`].
     pub upload_per_poll: u64,
     /// How many changes one `poll` looks at and sends. More only go together if
     /// they depend on each other.
@@ -610,6 +610,12 @@ impl<D: ClientDisk> Client<D> {
         let mut lost = self.disk.list_contents()?;
         lost.retain(|c| !self.state.trash.contains(c) && !self.is_used(*c));
         Ok(lost)
+    }
+
+    /// Changes wait until everything that one `poll` has handed out is sent. So
+    /// it should be less over a slow connection.
+    pub fn set_upload_limit(&mut self, bytes: u64) {
+        self.limits.upload_per_poll = bytes;
     }
 
     pub fn device(&self) -> u32 {
@@ -1540,6 +1546,9 @@ impl<D: ClientDisk> Client<D> {
 
     fn upload(&mut self, content: Content, budget: &mut u64, requests: &mut Vec<Request>) -> Result<()> {
         if let Some(Upload::Missing(offsets)) = self.uploads.get(&content) {
+            if *budget == 0 {
+                return Ok(()); // Its turn comes later. Asking again would tell nothing new.
+            }
             for offset in offsets {
                 if *budget == 0 {
                     break;

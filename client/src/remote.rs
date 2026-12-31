@@ -1,3 +1,4 @@
+use crate::line::Line;
 use crate::network::Network;
 use holdall_core::protocol::{
     Envelope, LONGEST_WAIT, PROTOCOL, PROTOCOL_HEADER, Part, ReadRequest, Reply, Seq, WaitRequest,
@@ -85,6 +86,8 @@ pub struct Remote {
     /// Only for the connections. Everything else runs in normal threads.
     runtime: Runtime,
     network: Network,
+    /// Files being read.
+    line: Line,
     /// Tells about every new network. Whoever waits for an answer gives up.
     networks: watch::Sender<()>,
     /// Without a connection: how long reading waits for one.
@@ -124,6 +127,7 @@ impl Remote {
             http: Mutex::new((0, new_client(address.scheme() == "https")?)),
             runtime: runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?,
             network: Network::new(),
+            line: Line::new(),
             networks: watch::Sender::new(()),
             // Nobody knows yet whether there is a connection at all.
             patient_until: Mutex::new(Some(Instant::now())),
@@ -136,6 +140,7 @@ impl Remote {
     pub(crate) fn watch_network(&self) -> io::Error {
         self.network.watch(|| {
             self.forget_connections(self.client().0);
+            self.line.measure_again();
             self.networks.send_replace(());
         })
     }
@@ -202,7 +207,7 @@ impl Remote {
         let request = request.header(PROTOCOL_HEADER, PROTOCOL).body(body);
         let answer = self.runtime.block_on(async {
             tokio::select! {
-                answer = self.answer(request, used, sending, timeout) => answer,
+                answer = self.answer(request, used, sending, timeout, path == "read") => answer,
                 _ = network.changed() => Err(Failure { text: "the network has changed".into(), temporary: true }),
             }
         });
@@ -216,6 +221,7 @@ impl Remote {
         used: u64,
         sending: Duration,
         timeout: Duration,
+        reading: bool,
     ) -> Result<Vec<u8>, Failure> {
         let failed = |e: reqwest::Error| {
             if !e.is_connect() {
@@ -227,8 +233,12 @@ impl Remote {
             self.forget_connections(used);
             Failure { text: if self.hears() { BUSY } else { "the server doesn't answer" }.into(), temporary: true }
         };
+        let sent = Instant::now();
         let response = tokio::time::timeout(sending + timeout, request.send()).await;
         let mut response = response.map_err(too_long)?.map_err(failed)?;
+        if reading {
+            self.line.answered(sent, sent.elapsed());
+        }
         if let Some(server) = response.remote_addr() {
             self.network.reached(server);
         }
@@ -268,10 +278,11 @@ impl Remote {
         postcard::from_bytes(&bytes).map_err(|e| e.to_string())
     }
 
-    /// Waits for a connection if it was lost just now. The part still has to be
-    /// checked.
-    pub fn read(&self, request: ReadRequest) -> Result<Part, String> {
+    /// Waits for a connection if it was lost just now, and for others unless a
+    /// program waits for this part. The part still has to be checked.
+    pub(crate) fn read(&self, request: ReadRequest, is_awaited: impl Fn() -> bool) -> Result<Part, String> {
         let body = postcard::to_stdvec(&request).map_err(|e| e.to_string())?;
+        let _place = self.line.enter(is_awaited);
         let mut retry = self.retry(FIRST_REST, LONGEST_REST);
         let answer = loop {
             match self.post("read", body.clone(), TIMEOUT) {
@@ -280,6 +291,11 @@ impl Remote {
             }
         };
         postcard::from_bytes(&answer).map_err(|e| e.to_string())
+    }
+
+    /// A program has begun to wait for a part that is already asked for.
+    pub(crate) fn hurry(&self) {
+        self.line.hurry();
     }
 
     /// Returns the number of the last change, usually once it isn't `known`.

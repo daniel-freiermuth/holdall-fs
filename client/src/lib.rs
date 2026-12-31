@@ -5,6 +5,7 @@ mod disk;
 mod download;
 mod files;
 mod folder;
+mod line;
 mod network;
 mod programs;
 mod recovery;

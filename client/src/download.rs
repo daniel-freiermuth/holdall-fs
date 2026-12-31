@@ -40,6 +40,8 @@ pub struct Download {
 struct Progress {
     parts: Parts,
     loading: BTreeSet<u64>,
+    /// Those of them that a program waits for by now.
+    awaited: BTreeSet<u64>,
     /// Missing parts whose space may be in use after a failed write. ext4 never
     /// makes such space readable, even if writing it again succeeds.
     spoiled: BTreeSet<u64>,
@@ -222,6 +224,7 @@ impl State {
         let progress = Progress {
             parts,
             loading: BTreeSet::new(),
+            awaited: BTreeSet::new(),
             spoiled: if resumed { missing.iter().copied().collect() } else { BTreeSet::new() },
             failed_syncs: 0,
             last: None,
@@ -249,10 +252,11 @@ impl State {
 }
 
 impl Shared {
-    fn fetch(&self, download: &Download, part: u64) -> io::Result<()> {
+    fn fetch(&self, download: &Download, part: u64, waits: bool) -> io::Result<()> {
         let request = ReadRequest { node: download.node, content: download.content, part };
+        let is_awaited = || waits || download.progress().awaited.contains(&part);
         let get = || {
-            let part = self.remote.read(request)?;
+            let part = self.remote.read(request, is_awaited)?;
             let correct = is_part(request.content, request.part, &part.bytes, &part.proof);
             if correct { Ok(part.bytes) } else { Err("the received content is damaged".into()) }
         };
@@ -270,20 +274,28 @@ impl Shared {
         Ok(())
     }
 
-    /// Returns when the part is here, whoever has fetched it.
-    pub fn need(&self, download: &Download, part: u64) -> io::Result<()> {
+    /// Returns when the part is here, whoever has fetched it. If a program
+    /// `waits` for it, it goes before everything that is only read ahead.
+    pub fn need(&self, download: &Download, part: u64, waits: bool) -> io::Result<()> {
         let mut progress = download.progress();
         while !progress.parts.has(part) {
             if !progress.loading.insert(part) {
-                progress = download.arrived.wait(progress).expect("never held while failing");
+                if waits && progress.awaited.insert(part) {
+                    drop(progress);
+                    self.remote.hurry();
+                    progress = download.progress();
+                } else {
+                    progress = download.arrived.wait(progress).expect("never held while failing");
+                }
                 continue;
             }
             let (spoiled, before) = (progress.spoiled.contains(&part), progress.failed_syncs);
             drop(progress);
             let freed = if spoiled { download.free_spoiled(part) } else { Ok(()) };
-            let fetched = freed.and_then(|()| self.fetch(download, part));
+            let fetched = freed.and_then(|()| self.fetch(download, part, waits));
             progress = download.progress();
             progress.loading.remove(&part);
+            progress.awaited.remove(&part);
             // A sync that failed meanwhile may have been about this part.
             if progress.failed_syncs != before {
                 progress.spoiled.insert(part);
@@ -309,14 +321,16 @@ impl Shared {
     /// Fetches everything that is missing.
     pub fn need_all(&self, download: &Download) -> io::Result<()> {
         let next = AtomicU64::new(0);
+        let end = count(download.content.size);
         let work = || -> io::Result<()> {
             loop {
                 let part = next.fetch_add(1, Ordering::Relaxed);
-                if part >= count(download.content.size) {
+                if part >= end {
                     return Ok(());
                 }
+                // Small files have only one part, and opening them comes first.
                 // After a failure the others needn't go on either.
-                self.need(download, part).inspect_err(|_| next.store(u64::MAX / 2, Ordering::Relaxed))?;
+                self.need(download, part, part == 0).inspect_err(|_| next.store(end, Ordering::Relaxed))?;
             }
         };
         download.progress().whole += 1;
@@ -355,14 +369,14 @@ impl Shared {
         }
         let (first, last) = (offset / PART, (end - 1) / PART);
         let next = download.progress().note_read(first, last);
-        let _reading = download.hold(first..=last, |part| self.need(download, part)).map_err(|e| {
+        let _reading = download.hold(first..=last, |part| self.need(download, part, true)).map_err(|e| {
             eprintln!("download failed: {e}");
             errno(e)
         })?;
         for part in next {
             let (shared, download) = (self.clone(), download.clone());
             // If this fails, reading the part tries again and reports it.
-            thread::spawn(move || shared.need(&download, part));
+            thread::spawn(move || shared.need(&download, part, false));
         }
         let mut bytes = vec![0; (end - offset) as usize];
         download.file.read_exact_at(&mut bytes, offset).map_err(errno)?;
@@ -386,7 +400,11 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Policy, Remote};
     use std::cell::Cell;
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::sync::mpsc::channel;
     use std::time::Duration;
 
     const COUNT: u64 = 40;
@@ -405,6 +423,7 @@ mod tests {
         let progress = Progress {
             parts,
             loading: BTreeSet::new(),
+            awaited: BTreeSet::new(),
             spoiled: BTreeSet::new(),
             failed_syncs: 0,
             last: Some(15),
@@ -462,7 +481,7 @@ mod tests {
 
     #[test]
     fn parts_dropped_just_before_reading_are_fetched_again() {
-        let download = download("vanished");
+        let download = download("dropped");
         let dropped = Cell::new(false);
         let need = |part| {
             if !download.has(part) {
@@ -479,6 +498,56 @@ mod tests {
         assert_eq!([1, 2, 3].map(|p| first_byte(&download, p)), [8, 8, 8]);
         drop(reading);
         fs::remove_file(&download.known).unwrap();
+    }
+
+    #[test]
+    fn a_part_that_is_queued_goes_at_once_when_a_program_waits_for_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let folder = std::env::temp_dir().join(format!("holdall-queued-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir(&folder).unwrap();
+        let remote = Remote::new(&format!("http://{}", listener.local_addr().unwrap()), "1:abc").unwrap();
+        let policy = Policy { max_size: u64::MAX, keep_free: 0 };
+        let shared = Shared::open(&folder, remote, policy, Duration::MAX).unwrap();
+        let download = download("waited-for");
+        download.progress().parts.remove(0);
+        let (asked, requests) = channel();
+        thread::spawn(move || listener.incoming().try_for_each(|client| asked.send(client.unwrap())));
+        thread::scope(|scope| {
+            let need = |part, waits| {
+                let (shared, download) = (&shared, &download);
+                scope.spawn(move || shared.need(download, part, waits).unwrap_err());
+            };
+            // Nobody gets an answer before the test has seen enough.
+            let mut waiting = Vec::new();
+            let mut next_is_asked = || {
+                let request = requests.recv_timeout(Duration::from_secs(10));
+                waiting.push(request.expect("it waits behind others"));
+            };
+            let nothing_is_asked = || requests.recv_timeout(Duration::from_millis(200)).is_err();
+            need(30, false);
+            next_is_asked();
+            need(31, false);
+            next_is_asked();
+            need(32, false);
+            assert!(nothing_is_asked(), "too much is read ahead");
+            need(32, true);
+            next_is_asked();
+            // Of a file that is needed completely, only the first part goes at
+            // once. Small files have no others.
+            scope.spawn(|| shared.need_all(&download).unwrap_err());
+            next_is_asked();
+            assert!(nothing_is_asked(), "a large file holds up others");
+            // They all fail now, each after one more attempt.
+            thread::spawn(move || {
+                for mut client in waiting.into_iter().chain(requests) {
+                    let _ = client.read(&mut [0; 4096]);
+                    let _ = client.write_all(b"HTTP/1.1 500 No\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+                }
+            });
+        });
+        assert!(download.progress().awaited.is_empty());
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

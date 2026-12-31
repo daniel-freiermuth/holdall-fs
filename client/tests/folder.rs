@@ -2978,6 +2978,141 @@ fn tc(words: &str) {
     run(Command::new("tc").args(words.split(' ')));
 }
 
+/// What else uses the connection while someone opens a small file.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Load {
+    Nothing,
+    Movie,
+    /// Needed completely, to change something in it.
+    Editing,
+    Upload,
+}
+
+/// Seconds until a file was opened, a change has arrived, and one has left, all
+/// while something with `large` bytes uses the connection. Needs `BadLine`
+/// and `degrade_line`.
+fn wait_beside(load: Load, line: &str, large: usize, times: u64, rest: Duration) -> [Vec<f64>; 3] {
+    change_line("delay 0ms rate 10gbit");
+    let mut world = World::new(&format!("busy-line-{load:?}"));
+    let home = world.start("home");
+    world.url = "http://127.0.0.1:7171".into();
+    let road = world.start("road");
+    fs::write(home.join("large"), noise(1, large)).unwrap();
+    for n in 0..times {
+        fs::write(home.join(format!("small {n}")), noise(100 + n, 10_000)).unwrap();
+    }
+    world.wait_until_safe("home");
+    let all = || road.join("large").exists() && (0..times).all(|n| road.join(format!("small {n}")).exists());
+    wait("the files", all);
+    change_line(line);
+    let stop = Arc::new(AtomicBool::new(false));
+    let ended = stop.clone();
+    let path = road.join("large");
+    // Not waited for at the end: at 10 KB/s that would take too long.
+    let transfer = match load {
+        Load::Nothing => None,
+        Load::Movie => Some(std::thread::spawn(move || {
+            let mut movie = File::open(path).unwrap();
+            while !ended.load(Ordering::Relaxed) && matches!(movie.read(&mut [0; 4096]), Ok(1..)) {}
+        })),
+        Load::Editing => Some(std::thread::spawn(move || {
+            // Fails when the folder disappears at the end.
+            let _ = File::options().append(true).open(path);
+        })),
+        Load::Upload => {
+            fs::write(road.join("new"), noise(2, large)).unwrap();
+            None
+        }
+    };
+    let mut waited = [Vec::new(), Vec::new(), Vec::new()];
+    for n in 0..times {
+        sleep(rest);
+        let start = Instant::now();
+        assert_eq!(fs::read(road.join(format!("small {n}"))).unwrap().len(), 10_000);
+        waited[0].push(start.elapsed().as_secs_f64());
+        for (kind, from, to) in [(1, &home, &road), (2, &road, &home)] {
+            let name = format!("change {kind} {n}");
+            let start = Instant::now();
+            fs::create_dir(from.join(&name)).unwrap();
+            while !to.join(&name).exists() {
+                assert!(start.elapsed() < Duration::from_mins(10), "{name}: {}", world.status("road"));
+                sleep(Duration::from_millis(5));
+            }
+            waited[kind].push(start.elapsed().as_secs_f64());
+        }
+    }
+    let ended = transfer.is_some_and(|t| t.is_finished()) || home.join("new").exists();
+    assert!(!ended, "the transfer has ended too early");
+    stop.store(true, Ordering::Relaxed);
+    waited
+}
+
+/// What is large must not hold up everything else.
+#[test]
+fn files_and_changes_go_before_large_transfers() {
+    if !isolated("files_and_changes_go_before_large_transfers") {
+        return;
+    }
+    let _bad = BadLine::new(u64::MAX);
+    degrade_line("delay 0ms");
+    for load in [Load::Movie, Load::Upload] {
+        let waited = wait_beside(load, "delay 25ms rate 4mbit", 20 * MB, 5, Duration::from_millis(700));
+        println!("{load:?}: {waited:.2?}");
+        for (what, times) in ["opening a file", "a change from elsewhere", "a change from here"].iter().zip(waited) {
+            assert!(times.iter().all(|t| *t < 3.0), "{load:?} delays {what}: {times:.2?}");
+        }
+    }
+}
+
+/// Measures how long others wait for the connection while large files use it.
+/// `LINE=80kbit` is 10 KB/s; `LINE=800mbit` measures only how fast they are.
+#[test]
+#[ignore = "takes minutes and only measures"]
+fn waiting_for_a_busy_line() {
+    if !isolated("waiting_for_a_busy_line") {
+        return;
+    }
+    let rate = std::env::var("LINE").unwrap_or("8mbit".into());
+    let (large, times, rest) = if rate == "8mbit" { (60 * MB, 8, 700) } else { (6 * MB, 4, 9000) };
+    let line = format!("delay 25ms rate {rate}");
+    let _bad = BadLine::new(u64::MAX);
+    degrade_line("delay 0ms");
+    println!("{rate:<12} {:>20} {:>20} {:>20}", "opening a file", "change arrives", "change leaves");
+    // With 100 MB/s, only the speed matters.
+    let loads = [Load::Nothing, Load::Movie, Load::Editing, Load::Upload];
+    for load in loads.into_iter().filter(|_| rate != "800mbit") {
+        let waited = wait_beside(load, &line, large, times, Duration::from_millis(rest));
+        let [opened, came, left] = waited.map(|mut times| {
+            times.sort_by(f64::total_cmp);
+            format!("{:.2} s, max {:.2} s", times[times.len() / 2], times[times.len() - 1])
+        });
+        println!("{:<12} {opened:>20} {came:>20} {left:>20}", format!("{load:?}"));
+    }
+    let size = match rate.as_str() {
+        "8mbit" => 20 * MB,
+        "800mbit" => 400 * MB,
+        _ => MB,
+    };
+    for up in [false, true] {
+        change_line("delay 0ms rate 10gbit");
+        let mut world = World::new("busy-line");
+        let home = world.start("home");
+        world.url = "http://127.0.0.1:7171".into();
+        let road = world.start("road");
+        change_line(&line);
+        let (from, to) = if up { (&road, &home) } else { (&home, &road) };
+        let start = Instant::now();
+        fs::write(from.join("file"), noise(3, size)).unwrap();
+        while !to.join("file").exists() {
+            assert!(start.elapsed() < Duration::from_mins(15), "{}", world.status("road"));
+            sleep(Duration::from_millis(5));
+        }
+        assert_eq!(fs::read(to.join("file")).unwrap().len(), size);
+        let speed = size as f64 / start.elapsed().as_secs_f64() / 1000.0;
+        println!("{} alone: {speed:.0} KB/s", if up { "uploading" } else { "downloading" });
+    }
+}
+
 /// What was sent at once is lost, so it must not be too much.
 #[test]
 fn large_files_arrive_although_connections_break_early() {
