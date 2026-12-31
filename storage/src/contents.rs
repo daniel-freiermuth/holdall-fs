@@ -20,8 +20,8 @@ pub struct Contents {
     /// that, syncing succeeds without writing anything.
     doubtful: Mutex<BTreeSet<Content>>,
     /// Held while syncing, so nobody else takes the report of a failure and
-    /// drops it.
-    syncing: Mutex<()>,
+    /// drops it. How often `store` has failed to sync everything.
+    syncing: Mutex<u64>,
 }
 
 impl Contents {
@@ -85,9 +85,45 @@ impl Contents {
 
     /// Like `adopt`, for content nobody relies on yet. A copy left behind by a
     /// failed attempt looks intact but may never have reached the disk.
-    pub fn replace(&self, file: &Path, content: Content) -> io::Result<()> {
+    fn replace(&self, file: &Path, content: Content) -> io::Result<()> {
         fs::rename(file, self.path(content))?;
         self.doubtful().remove(&content);
+        Ok(())
+    }
+
+    /// See `store`.
+    pub fn failures(&self) -> u64 {
+        *self.syncing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Moves files in, whose content the caller has checked and nobody changes
+    /// any more. They survive a power cut from now on. Others may already rely
+    /// on the same content, so it is only replaced by what is on the disk.
+    ///
+    /// `failures` is how many there were before these files were written. The
+    /// system reports a failure only once, maybe to somebody else.
+    pub fn store(&self, files: &[(PathBuf, Content)], failures: u64) -> io::Result<()> {
+        let all_at_once = files.len() > SYNC_ONE_BY_ONE;
+        if all_at_once {
+            self.sync_everything(failures)?;
+        } else {
+            files.iter().try_for_each(|(file, _)| File::open(file)?.sync_all())?;
+        }
+        let mut folders = BTreeSet::new();
+        for (file, content) in files {
+            let path = self.path(*content);
+            fs::rename(file, &path)?;
+            folders.extend(path.parent().map(Path::to_owned));
+        }
+        if all_at_once { self.sync_everything(failures) } else { folders.iter().try_for_each(|f| sync_folder(f)) }
+    }
+
+    fn sync_everything(&self, failures: u64) -> io::Result<()> {
+        let mut failed = self.syncing.lock().unwrap_or_else(PoisonError::into_inner);
+        rustix::fs::syncfs(&self.opened).inspect_err(|_| *failed += 1)?;
+        if *failed != failures {
+            return Err(io::Error::other("an earlier failure may concern these files"));
+        }
         Ok(())
     }
 
@@ -271,6 +307,7 @@ pub fn hash_tree(mut file: &File) -> io::Result<(Content, Vec<Hash>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::OpenOptionsExt;
 
     #[test]
     fn doubtful_content_gets_a_new_file() {
@@ -321,6 +358,43 @@ mod tests {
         fs::write(&path, b"zeros").unwrap();
         assert!(contents.sync(&[content]).is_err());
         assert_eq!(contents.list().unwrap(), [content]);
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn an_earlier_failure_concerns_everything_synced_together() {
+        let folder = std::env::temp_dir().join(format!("holdall-store-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        let mut contents = Contents::open(folder.join("contents")).unwrap();
+        let store = |contents: &Contents, from: u8, count: u8, failures| {
+            let new = |n: u8| {
+                let file = folder.join(format!("new {n}"));
+                fs::write(&file, [n]).unwrap();
+                (file, Content::of(&[n]))
+            };
+            let files: Vec<_> = (from..from + count).map(new).collect();
+            let stored = contents.store(&files, failures);
+            let there = files.iter().all(|(_, c)| contents.is_intact(*c).unwrap());
+            assert!(stored.is_err() || files.iter().all(|(file, _)| !file.exists()));
+            (stored.is_ok(), there)
+        };
+        assert_eq!(contents.failures(), 0);
+        assert_eq!(store(&contents, 0, 16, 0), (true, true));
+        assert_eq!(store(&contents, 100, 17, 0), (true, true));
+        // Again, now that they exist.
+        assert_eq!(store(&contents, 100, 17, 0), (true, true));
+        // The system can't sync this way.
+        let flags = rustix::fs::OFlags::PATH.bits().cast_signed();
+        let useless = File::options().read(true).custom_flags(flags).open(&folder).unwrap();
+        let useful = std::mem::replace(&mut contents.opened, useless);
+        assert_eq!(store(&contents, 0, 16, 0), (true, true), "these are synced one by one");
+        assert_eq!(store(&contents, 50, 17, 0), (false, false));
+        contents.opened = useful;
+        assert_eq!(contents.failures(), 1);
+        assert_eq!(store(&contents, 50, 17, 0), (false, false), "moved in what may not be on the disk");
+        assert_eq!(store(&contents, 50, 17, 1), (true, true));
+        // Each file reports its own failure.
+        assert_eq!(store(&contents, 0, 16, 0), (true, true));
         fs::remove_dir_all(&folder).unwrap();
     }
 }

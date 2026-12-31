@@ -1,0 +1,14 @@
+Test: simulator nothing_is_added
+
+Parts are accepted while others are copied into the same upload. The end of copying then hides that it was changed.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -427,7 +427,6 @@
+             || content.size > MAX_CONTENT
+             || !offset.is_multiple_of(part)
+             || bytes.len() as u64 != expected
+-            || !self.is_open(device, content)
+             || self.is_stored(content)
+         {
+             return Ok(());

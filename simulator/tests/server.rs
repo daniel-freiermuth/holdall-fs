@@ -1,10 +1,10 @@
 //! Exact rules of the server that random sequences rarely or never reach.
 
-use holdall_core::disk::{Database, ServerLists};
+use holdall_core::disk::{Database, Done, ServerLists, Stopped};
 use holdall_core::parts::leaf;
 use holdall_core::protocol::*;
-use holdall_core::server::Server;
-use holdall_simulator::{PART, SERVER_LIMITS, ServerTables, SimDisk};
+use holdall_core::server::{Server, Work};
+use holdall_simulator::{Job, PART, SERVER_LIMITS, ServerTables, SimDisk, handle, work};
 
 const SERVER: Id = [9; 16];
 const CLIENT: Id = [1; 16];
@@ -22,7 +22,7 @@ impl World {
     }
 
     fn handle(&mut self, request: Request) -> Option<Response> {
-        self.server.handle(true, 1, request).unwrap()
+        handle(&mut self.server, true, 1, request).unwrap()
     }
 
     fn missing(&mut self, content: Content) -> Vec<u64> {
@@ -159,7 +159,7 @@ fn only_changed_parts_are_missing() {
     world.compare(old.id, text, 0, 3);
     assert_eq!(world.progress(content), nothing, "more than allowed at once");
     let request = Request::Compare { content, node: old.id, first: 0, hashes: vec![leaf(0, b"aaaaa")] };
-    assert_eq!(world.server.handle(false, 1, request).unwrap(), None);
+    assert_eq!(handle(&mut world.server, false, 1, request).unwrap(), None);
     assert_eq!(world.progress(content), nothing, "compared without access");
 
     world.compare(old.id, text, 0, 2);
@@ -235,7 +235,7 @@ fn uploads_are_refused_without_access_or_above_the_limit() {
     assert_eq!(world.missing(largest).len(), 1_000);
     assert_eq!(world.handle(Request::Offer { content: too_large }), Some(Response::Denied { content: too_large }));
     let offer = |content| Request::Offer { content };
-    let denied = world.server.handle(false, 1, offer(largest)).unwrap();
+    let denied = handle(&mut world.server, false, 1, offer(largest)).unwrap();
     assert_eq!(denied, Some(Response::Denied { content: largest }));
     // The part would fit, only the content is too large.
     world.part(too_large, 0, b"01234");
@@ -401,7 +401,7 @@ fn a_device_cannot_spoil_the_upload_of_another() {
     let content = Content::of(b"0123456789");
     world.part(content, 0, b"01234");
     let wrong = Request::Part { content, offset: 0, bytes: b"wrong".into() };
-    assert_eq!(world.server.handle(true, 2, wrong).unwrap(), None);
+    assert_eq!(handle(&mut world.server, true, 2, wrong).unwrap(), None);
     world.part(content, 5, b"56789");
     let set = Action::Create {
         parent: ROOT,
@@ -463,4 +463,129 @@ fn a_file_that_stays_after_all_shares_its_name_with_nobody() {
     let names: Vec<&str> = nodes.values().filter(|n| n.id != ROOT).map(|n| n.name.as_str()).collect();
     assert_eq!(names.len(), 2, "both versions stay");
     assert_ne!(names[0], names[1]);
+}
+
+impl World {
+    fn begin(&mut self, device: u32, request: &Request) -> Vec<Work<Job>> {
+        self.server.begin(true, device, request).unwrap()
+    }
+
+    /// Without doing any work.
+    fn answer(&mut self, device: u32, request: &Request) -> Result<Option<Response>, Stopped> {
+        self.server.handle(true, device, request.clone())
+    }
+}
+
+fn create(device: u32, name: &str, content: Content) -> Request {
+    let (kind, content) = (Kind::File, Some(content));
+    let action = Action::Create { parent: ROOT, name: name.into(), kind, content, attributes: ATTRIBUTES };
+    let id = ChangeId { device, number: 1_000 };
+    Request::Commit { changes: vec![Change { id, node: NodeId { device, number: 1_000 }, action }] }
+}
+
+fn outcome(answer: Option<Response>) -> Outcome {
+    match answer {
+        Some(Response::Results(mut results)) => results.remove(0).1,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn others_go_on_while_content_is_checked() {
+    let mut world = World::new();
+    let text = "0123456789";
+    let content = world.upload(text);
+    let other = Content::of(b"other");
+    let commit = create(1, "a", content);
+    let offer = Request::Offer { content };
+    assert!(!world.server.is_working(1, &commit));
+    let mut begun = world.begin(1, &commit);
+    assert_eq!(begun.len(), 1);
+    assert!(world.server.is_working(1, &commit) && !world.server.is_working(1, &offer));
+    assert!(!world.server.is_working(2, &commit) && !world.server.is_working(1, &create(1, "b", other)));
+
+    // Nothing becomes valid before it is checked, and nobody checks it twice.
+    assert!(world.begin(1, &commit).is_empty());
+    assert_eq!(outcome(world.answer(1, &commit).unwrap()), Outcome::NeedContent);
+    assert_eq!(world.missing(content), [0u64; 0], "the client would send it again");
+    world.part(content, 0, b"01234");
+    assert!(world.begin(2, &commit).is_empty(), "used what another device has sent");
+
+    // Other devices send the same.
+    for (offset, bytes) in [(0, b"01234"), (5, b"56789")] {
+        world.answer(2, &Request::Part { content, offset, bytes: bytes.into() }).unwrap();
+        world.answer(3, &Request::Part { content, offset, bytes: bytes.into() }).unwrap();
+    }
+    let second = create(2, "b", content);
+    begun.extend(world.begin(2, &second));
+    assert_eq!(begun.len(), 2);
+    work(&mut world.server, begun.remove(0)).unwrap();
+    assert!(!world.server.is_working(1, &commit));
+    assert_eq!(world.missing(content), [0u64; 0], "the client would send it again");
+    assert!(world.begin(3, &create(3, "c", content)).is_empty(), "checked again without need");
+    assert!(matches!(outcome(world.answer(1, &commit).unwrap()), Outcome::Done(_)));
+    assert!(matches!(outcome(world.answer(2, &second).unwrap()), Outcome::Done(_)), "it is there already");
+    work(&mut world.server, begun.remove(0)).unwrap();
+    assert_eq!(world.server.disk.peek(content), Some(text.as_bytes()));
+    assert!(!world.server.disk.is_at_risk(content));
+    assert!(world.begin(1, &commit).is_empty(), "checked again without need");
+    assert_eq!(world.missing(content), [0u64; 0]);
+}
+
+#[test]
+fn nothing_is_added_while_parts_are_copied() {
+    let mut world = World::new();
+    let old = world.file(1, ROOT, "a", "aaaaabbbbb");
+    let text = "aaaaaBBBBB";
+    let content = Content::of(text.as_bytes());
+    let hashes = vec![leaf(0, b"aaaaa"), leaf(1, b"BBBBB")];
+    let compare = Request::Compare { content, node: old.id, first: 0, hashes };
+    assert!(world.server.begin(false, 1, &compare).unwrap().is_empty(), "worked for somebody without access");
+    let mut begun = world.begin(1, &compare);
+    assert!(world.server.is_working(1, &compare));
+    assert!(world.begin(1, &compare).is_empty());
+    world.part(content, 5, b"BBBBB");
+    assert_eq!(world.progress(content), (vec![0, 5], 0));
+    work(&mut world.server, begun.remove(0)).unwrap();
+    assert_eq!(world.progress(content), (vec![5], 2));
+}
+
+#[test]
+fn results_for_forgotten_uploads_change_nothing() {
+    let mut world = World::new();
+    let content = world.upload("0123456789");
+    let commit = create(1, "a", content);
+    let late = world.begin(1, &commit).remove(0);
+    world.server.restart().unwrap();
+    world.server.finish(late.id, Ok(Done::Checked(false)));
+    assert_eq!(world.missing(content), [0, 5]);
+    world.part(content, 0, b"01234");
+    world.server.finish(late.id, Err(Stopped));
+    assert_eq!(world.missing(content), [5]);
+
+    world.part(content, 5, b"56789");
+    let current = world.begin(1, &commit).remove(0);
+    for done in [Ok(Done::Checked(false)), Err(Stopped), Ok(Done::Copied(vec![0]))] {
+        world.server.finish(late.id, done);
+        assert!(world.server.is_working(1, &commit), "took the result of other work");
+    }
+    // What was checked is right, whoever asked for it.
+    work(&mut world.server, late).unwrap();
+    assert!(matches!(outcome(world.answer(1, &commit).unwrap()), Outcome::Done(_)));
+    work(&mut world.server, current).unwrap();
+}
+
+#[test]
+fn a_failure_while_checking_is_reported() {
+    let mut world = World::new();
+    let content = world.upload("0123456789");
+    let commit = create(1, "a", content);
+    let begun = world.begin(1, &commit).remove(0);
+    world.server.finish(begun.id, Err(Stopped));
+    assert!(!world.server.is_working(1, &commit));
+    assert_eq!(world.answer(2, &create(2, "b", content)).map(outcome), Ok(Outcome::NeedContent));
+    assert!(world.begin(1, &commit).is_empty());
+    assert_eq!(world.answer(1, &commit), Err(Stopped), "nobody hears of the failure");
+    world.server.restart().unwrap();
+    assert_eq!(world.missing(content), [0, 5]);
 }

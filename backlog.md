@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 87.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 88.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -30,6 +30,11 @@ Nothing in progress.
 
 ## Next
 
+### 87. Saving holds up everyone while the disk is busy
+
+- **Why:** the server waits for the disk while it holds its lock, whenever it stores changes or hears from a new device. On a fast disk, a save beside a large upload once took 0.2 s. With 20 servers flooding the same disk, it took over 1 s, and nobody could even open a file meanwhile. On a hard disk, one large upload may be enough.
+- **Done when:** measured on a slow disk: reading and listing don't wait for the changes of others. No device hears of a change that a power cut could still undo.
+
 ### 82. Lost packets slow uploads down
 
 - **Why:** with 2% of them lost, 50 ms and 1 MB/s, uploads only reached a quarter of the speed and downloads half. Uploads use one connection, and TCP takes every loss for a jam.
@@ -40,17 +45,16 @@ Nothing in progress.
 - **Why:** the server only keeps the old contents and their order. Nobody can add the rest later, so it has to be done before real files go in. Restoring the state before an attack needs it, and so does tracking who changed what.
 - **Done when:** the server records time and device for every version, also for renames, moves and deletions, and an existing database is upgraded without losing anything.
 
-### 86. Checking a large upload holds up everyone
+### 60. Full speed on a gigabit connection
 
-- **Why:** the server reads a finished upload completely while no other request can go on, not even reading a movie. That takes about 1 s per GB on a fast disk, and probably ten times as long on hard disks. Copying equal parts without shared blocks does the same.
-- **Done when:** measured with a file of several GB: opening files and other changes don't wait for it. Nothing becomes valid before it is checked.
+- **Why:** the requirements ask for at least 80 MB/s for large files. With 50 ms and 100 MB/s, both directions only reach about 11 MB/s, because too little is under way at once. So far only measured on one machine, without a real network.
+- **Done when:** at least 80 MB/s in both directions, measured at 1 ms and at 50 ms. Opening files and changes still don't wait for it (`waiting_for_a_busy_line`).
 
 ## Later
 
 ### Milestone 2: pending changes
 
 - **19. Instant moving and copying inside the folder.** Moving already is, except between shared folders later. Copies could reuse the content instead of reading and storing it again.
-- **60. Full speed on a gigabit connection:** at least 80 MB/s for large files in both directions, as in the requirements. So far only measured on one machine, without a real network. With 50 ms and 100 MB/s, both directions only reach about 11 MB/s: too little is under way at once.
 - **85. Download only changed parts of large files.** Uploads already do. After a small change elsewhere, a movie or disk image that is here completely is fetched again when it is read.
 - **83. Priorities between devices.** Each client only orders its own transfers. If one downloads something large, others still wait behind it on the server's 1 MB/s. The server would have to answer small requests first.
 - **84. Smaller pieces over very slow connections.** Everything waits for the part under way, 256 KB. At 10 KB/s that is 25 s, and opening a file beside a movie takes 27 s, even longer than before number 14 (18 s). Probably rare.
@@ -85,7 +89,6 @@ Nothing in progress.
 
 ### Any time
 
-- **57. Large uploads block everyone at the end.** The server checks the checksum of the complete file while nobody else is served. For 10 GB from a slow disk, that could be a minute.
 - **58. A full disk on the server** makes it forget which parts of all unfinished uploads it has, so they start again. Nothing is lost.
 - **59. Old answers are never removed.** The server keeps its answer to every change, to recognize repeated ones. Clients could say which they no longer need.
 - **61. Btrfs makes mistakes after a power cut**, both rarely. In about 1 of 300 test runs with many cuts each, it could not be mounted (`failed to recover log trees`, `Object already exists`). In others, it gave the name of one file to another. The client notices wrong names in its cache and fetches those files again. On GitHub, `SYSTEM=btrfs SEED=74 just power` showed the first one (Ubuntu 26.04). Find out whether these are known bugs, report them with a small example otherwise, and decide which file system to recommend for laptops.

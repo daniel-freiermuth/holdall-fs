@@ -4,12 +4,12 @@ A damaged old version on the server stops every new one that is similar.
 
 --- a/core/src/server.rs
 +++ b/core/src/server.rs
-@@ -351,7 +351,7 @@
-         }
-         let staged = self.staged.remove(&(device, content));
-         let right = self.disk.finish_upload(device, content)?;
--        if !right && staged.is_some_and(|s| s.copied) {
-+        if !right && staged.is_some_and(|s| s.copied && s.compared == 0) {
+@@ -279,7 +279,7 @@
+             }
              // The older version may be damaged. Comparing again could go on
              // forever, so now the client has to send everything.
-             self.staged.insert((device, content), Staged { compared: u64::MAX, ..Staged::default() });
+-            Ok(Done::Checked(false)) if staged.copied => {
++            Ok(Done::Checked(false)) if staged.copied && compared == 0 => {
+                 *staged = Staged { compared: u64::MAX, ..Staged::default() };
+             }
+             Ok(Done::Checked(_)) => {

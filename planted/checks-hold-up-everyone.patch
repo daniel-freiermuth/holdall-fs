@@ -1,0 +1,16 @@
+Test: server others_go_on
+
+Nobody can open or save anything while a large upload is checked.
+
+--- a/server/src/lib.rs
++++ b/server/src/lib.rs
+@@ -131,8 +131,8 @@
+     /// Takes long, so nobody waits for the lock meanwhile.
+     fn work(&self, work: Vec<Work<Job>>) {
+         for group in groups(work, |w| w.id.content.size) {
++            let mut server = self.core();
+             let results = self.files.run(group);
+-            let mut server = self.core();
+             results.into_iter().for_each(|(id, done)| server.finish(id, done));
+             drop(server);
+             self.finished.notify_all();

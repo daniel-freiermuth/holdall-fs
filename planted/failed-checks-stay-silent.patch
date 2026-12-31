@@ -1,0 +1,17 @@
+Test: simulator failure_while_checking
+
+If the disk fails while storing an upload, the client sends it again and again instead of telling the user.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -285,7 +285,9 @@
+             Ok(Done::Checked(_)) => {
+                 self.staged.remove(&key);
+             }
+-            Err(Stopped) => staged.stage = Stage::Failed,
++            Err(Stopped) => {
++                self.staged.remove(&key);
++            }
+         }
+     }
+ 

@@ -1,0 +1,15 @@
+Test: simulator forgotten_uploads
+
+After a failure, a late result is taken for that of a new upload.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -267,7 +267,7 @@
+         let key = (id.device, id.content);
+         let Some(staged) = self.staged.get_mut(&key) else { return };
+         let Stage::Working { number, compared } = staged.stage else { return };
+-        if number != id.number {
++        if number < id.number {
+             return;
+         }
+         staged.stage = Stage::Receiving;

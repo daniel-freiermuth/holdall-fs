@@ -8,7 +8,7 @@ use holdall_core::disk::{ClientLists, Database};
 use holdall_core::protocol::*;
 use holdall_core::server::Server;
 use holdall_simulator::{
-    ClientTables, Crash, Rng, SERVER_LIMITS, ServerTables, SimDisk, client_limits, compare_parts, for_each_seed,
+    ClientTables, Crash, Rng, SERVER_LIMITS, ServerTables, SimDisk, client_limits, compare_parts, for_each_seed, work,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -232,6 +232,11 @@ impl World {
         };
         if self.lossy && self.rng.percent(5) {
             return; // Lost on its way.
+        }
+        for request in &envelope.requests {
+            for begun in self.server.begin(true, i as u32 + 1, request).unwrap() {
+                work(&mut self.server, begun).unwrap();
+            }
         }
         let reply = self.server.exchange([0; 16], true, i as u32 + 1, envelope).unwrap();
         if self.lossy && self.rng.percent(10) {

@@ -7,9 +7,10 @@ use holdall_core::client::Client;
 use holdall_core::disk::{Database, ServerLists};
 use holdall_core::parts::leaf;
 use holdall_core::protocol::*;
-use holdall_core::server::Server;
+use holdall_core::server::{Server, Work};
 use holdall_simulator::{
-    ClientTables, PART, Rng, SERVER_LIMITS, ServerTables, SimDisk, client_limits, compare_parts, for_each_seed,
+    ClientTables, Job, PART, Rng, SERVER_LIMITS, ServerTables, SimDisk, client_limits, compare_parts, for_each_seed,
+    handle, work,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,6 +23,8 @@ type Disk = SimDisk<ServerTables>;
 struct World {
     rng: Rng,
     server: Server<Disk>,
+    /// Work for the hostile client that isn't finished.
+    working: Vec<Work<Job>>,
     honest: Client<SimDisk<ClientTables>>,
     before: ServerTables,
     changes: u64,
@@ -127,6 +130,13 @@ impl World {
         let requests: Vec<Request> = (0..=self.rng.below(4)).map(|_| self.request()).collect();
         for request in requests {
             let sent = request.clone();
+            self.working
+                .extend(self.server.begin(true, HOSTILE, &request).expect("a request must not stop the server"));
+            if self.rng.percent(70) {
+                for begun in self.working.drain(..) {
+                    work(&mut self.server, begun).expect("no crash armed");
+                }
+            }
             let _ = self.server.handle(true, HOSTILE, request).expect("a request must not stop the server");
             self.check(&sent);
         }
@@ -152,7 +162,7 @@ impl World {
         compare_parts(&mut self.honest, &mut self.rng);
         for request in self.honest.poll().expect("no crash armed") {
             let sent = request.clone();
-            if let Some(response) = self.server.handle(true, HONEST, request).expect("no crash armed") {
+            if let Some(response) = handle(&mut self.server, true, HONEST, request).expect("no crash armed") {
                 self.honest.handle(response).expect("no crash armed");
             }
             self.check(&sent);
@@ -207,6 +217,7 @@ fn run(seed: u64) {
     let server = Server::start(Disk::default(), SERVER_LIMITS, [1; 16]);
     let (honest, _) = Client::start(SimDisk::default(), HONEST, client_limits(seed)).expect("no crash armed");
     let mut world = World {
+        working: Vec::new(),
         rng: Rng::new(seed),
         server: server.expect("no crash armed"),
         honest,

@@ -1,12 +1,12 @@
 use crate::Rng;
-use crate::disk::{Crash, PART, SimDisk, compare_parts};
+use crate::disk::{Crash, Job, PART, SimDisk, compare_parts, work};
 use crate::tables::{ClientTables, ServerTables};
 use holdall_core::client::{self, Client, Error, Prepared, Recovered, Unknown, View};
 use holdall_core::disk::{ClientDisk, ClientLists, Database};
 use holdall_core::protocol::{
     Action, Attributes, ChangeId, Content, Kind, Node, NodeId, Outcome, ROOT, Refusal, Request, Response, Seq,
 };
-use holdall_core::server::{self, Server};
+use holdall_core::server::{self, Server, Work};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// So few that everything takes several messages.
@@ -142,6 +142,10 @@ struct World {
     machines: Vec<Machine>,
     server: Server<SimDisk<ServerTables>>,
     network: Vec<Message>,
+    /// What the server does while other requests go on.
+    working: Vec<Work<Job>>,
+    /// The server finishes all work before it answers.
+    patient: bool,
     last_device: u32,
     next_token: u64,
     /// Everything ever saved, computed from what the user wrote.
@@ -169,6 +173,8 @@ pub fn run(seed: u64, config: Config, log: bool) -> Stats {
         machines,
         server,
         network: Vec::new(),
+        working: Vec::new(),
+        patient: false,
         last_device: config.clients as u32,
         next_token: 0,
         written: BTreeSet::from([Content::of(COMMON)]),
@@ -293,6 +299,9 @@ impl World {
             50..86 => {
                 for _ in 0..self.network_speed {
                     self.deliver();
+                }
+                if !self.working.is_empty() && self.rng.percent(30) {
+                    self.work();
                 }
             }
             86 if self.config.clients > 1 && self.rng.percent(60) => self.replace_device(i),
@@ -680,6 +689,7 @@ impl World {
         let crash = if self.config.power_cuts && self.rng.percent(50) { Crash::Power } else { Crash::Process };
         self.log(|| format!("server: {}, starts again", crash.name()));
         self.server.disk.crash(crash, &mut self.rng);
+        self.working.clear();
         self.server.restart().expect("no crash armed");
     }
 
@@ -820,6 +830,15 @@ impl World {
                     }
                     _ => Vec::new(),
                 };
+                match self.server.begin(access, self.machines[i].device, &request) {
+                    Err(_) => return self.crash_server(),
+                    Ok(work) => self.working.extend(work),
+                }
+                if self.patient || self.rng.percent(70) {
+                    while !self.working.is_empty() {
+                        self.work();
+                    }
+                }
                 match self.server.handle(access, self.machines[i].device, request) {
                     Err(_) => self.crash_server(),
                     Ok(None) => {}
@@ -855,11 +874,21 @@ impl World {
         }
     }
 
+    /// The server finishes something that others didn't have to wait for.
+    fn work(&mut self) {
+        let next = self.working.swap_remove(self.rng.below(self.working.len()));
+        self.log(|| format!("server: has finished its work on {:?}", next.id.content));
+        if work(&mut self.server, next).is_err() {
+            self.crash_server();
+        }
+    }
+
     // ---- The end ----
 
     /// Everything works again; all changes must now reach everyone.
     fn settle(&mut self) {
         self.server.disk.disarm();
+        self.patient = true;
         for m in &mut self.machines {
             m.client.disk.disarm();
             m.client.set_held(BTreeSet::new());

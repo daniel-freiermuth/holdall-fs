@@ -100,23 +100,36 @@ pub trait ClientDisk: Database<State = ClientState, Write = ClientWrite, Lists: 
     fn note_missing(&mut self, files: &[(String, Content)]) -> Result<()>;
 }
 
+/// What a [`ServerDisk::Job`] has done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Done {
+    /// The numbers of the parts that were taken over.
+    Copied(Vec<u64>),
+    /// Whether the content is right. Then it survives a power cut from now on,
+    /// otherwise its parts are gone.
+    Checked(bool),
+}
+
 /// The server's storage for content.
 pub trait ServerDisk: Database<State = ServerState, Write = ServerWrite, Lists: ServerLists> {
+    /// Work on one upload that takes up to minutes. It is done while other
+    /// requests go on. Never harms intact content, not even in a power cut or
+    /// if nobody is interested in the result any more.
+    type Job;
+
     fn put_part(&mut self, device: u32, content: Content, offset: u64, bytes: &[u8]) -> Result<()>;
     /// Takes over parts of a stored content that have these hashes, from number
-    /// `first` on, as if this device had sent them. Returns which. Whatever goes
-    /// wrong, they just have to be sent.
+    /// `first` on, as if this device had sent them. Whatever goes wrong, they
+    /// just have to be sent.
     fn copy_parts(
         &mut self,
         device: u32,
         content: Content,
         old: Content,
         first: u64,
-        hashes: &[Hash],
-    ) -> Result<Vec<u64>>;
-    /// Puts the parts from this device together if they match the checksum.
-    /// Otherwise they are discarded. Only for content that isn't stored yet.
-    fn finish_upload(&mut self, device: u32, content: Content) -> Result<bool>;
-    /// All finished uploads survive a power cut from now on.
-    fn sync_uploads(&mut self) -> Result<()>;
+        hashes: Vec<Hash>,
+    ) -> Result<Self::Job>;
+    /// Stores the parts from this device if they match the checksum. Nothing can
+    /// change them any more: parts that arrive now belong to another upload.
+    fn check_upload(&mut self, device: u32, content: Content) -> Result<Self::Job>;
 }

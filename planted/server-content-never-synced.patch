@@ -2,13 +2,22 @@ Test: power
 
 The server confirms content that isn't on its disk.
 
---- a/server/src/disk.rs
-+++ b/server/src/disk.rs
-@@ -110,7 +110,6 @@
+--- a/storage/src/contents.rs
++++ b/storage/src/contents.rs
+@@ -107,7 +107,6 @@
+         if all_at_once {
+             self.sync_everything(failures)?;
+         } else {
+-            files.iter().try_for_each(|(file, _)| File::open(file)?.sync_all())?;
+         }
+         let mut folders = BTreeSet::new();
+         for (file, content) in files {
+@@ -115,7 +114,7 @@
+             fs::rename(file, &path)?;
+             folders.extend(path.parent().map(Path::to_owned));
+         }
+-        if all_at_once { self.sync_everything(failures) } else { folders.iter().try_for_each(|f| sync_folder(f)) }
++        if all_at_once { self.sync_everything(failures) } else { Ok(()) }
      }
  
-     fn sync_uploads(&mut self) -> Result<()> {
--        self.contents.sync(&self.finished).map_err(stop)?;
-         self.finished.clear();
-         Ok(())
-     }
+     fn sync_everything(&self, failures: u64) -> io::Result<()> {

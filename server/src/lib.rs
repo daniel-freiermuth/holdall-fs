@@ -29,16 +29,17 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use disk::Disk;
-use holdall_core::disk::{Database, ServerLists};
+use disk::{Disk, Files, Job};
+use holdall_core::disk::{Database, Result as Stored, ServerLists};
 use holdall_core::parts;
 use holdall_core::protocol::{
     self as protocol, Envelope, Id, LONGEST_WAIT, PROTOCOL, PROTOCOL_HEADER, ReadRequest, Reply, Seq, WaitRequest,
 };
-use holdall_core::server::{Limits, Server};
+use holdall_core::server::{Limits, Server, Work};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
@@ -47,11 +48,19 @@ const COMPRESSION: i32 = 3;
 /// Answers with lists are large. Clients need at most three at once.
 const MAX_LISTS: usize = 8;
 const MAX_REQUEST: usize = 32 * 1024 * 1024;
+/// How long an exchange waits until large content is checked. Then the client
+/// hears that this isn't finished, and other changes of this device can go on.
+const PATIENCE: Duration = Duration::from_millis(500);
+/// Bytes that are checked together, unless a single file is larger.
+const GROUP: u64 = 64_000_000;
 
 struct App {
     folder: PathBuf,
     id: Id,
     core: Mutex<Server<Disk>>,
+    files: Arc<Files>,
+    /// Some work is finished.
+    finished: Condvar,
     /// The number of the last change. Whoever waits for it needs neither the
     /// lock nor the database.
     last_change: watch::Sender<Seq>,
@@ -69,7 +78,32 @@ fn is_list(request: &protocol::Request) -> bool {
     matches!(request, Feed { .. } | Folder { .. } | Name { .. })
 }
 
+/// Small ones come first and together, so they don't wait for large ones.
+fn groups<T>(mut all: Vec<T>, size: impl Fn(&T) -> u64) -> Vec<Vec<T>> {
+    all.sort_by_key(&size);
+    let mut groups: Vec<Vec<T>> = Vec::new();
+    let mut bytes = 0;
+    for one in all {
+        bytes += size(&one);
+        match groups.last_mut() {
+            Some(group) if bytes <= GROUP => group.push(one),
+            _ => {
+                bytes = size(&one);
+                groups.push(vec![one]);
+            }
+        }
+    }
+    groups
+}
+
 impl App {
+    fn new(folder: &Path, id: Id, server: Server<Disk>) -> Self {
+        let last_change = watch::Sender::new(server.position().seq);
+        let files = server.disk.files.clone();
+        let (core, finished) = (Mutex::new(server), Condvar::new());
+        Self { folder: folder.to_owned(), id, core, files, finished, last_change }
+    }
+
     /// A crashed request must not take the others down. It may have left the
     /// memory half changed, but never the disk, so everything is read again.
     fn core(&self) -> MutexGuard<'_, Server<Disk>> {
@@ -84,27 +118,50 @@ impl App {
         })
     }
 
+    /// Memory and disk may differ after a failure; only the disk counts.
+    fn with_core<T>(&self, work: impl FnOnce(&mut Server<Disk>) -> Stored<T>) -> Answer<T> {
+        let mut server = self.core();
+        let result = work(&mut server);
+        if result.is_err() && server.restart().is_err() {
+            // Untested: ends the process.
+            std::process::exit(1);
+        }
+        let seq = server.position().seq;
+        self.last_change.send_if_modified(|last| std::mem::replace(last, seq) != seq);
+        result.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    }
+
+    /// Takes long, so nobody waits for the lock meanwhile.
+    fn work(&self, work: Vec<Work<Job>>) {
+        for group in groups(work, |w| w.id.content.size) {
+            let results = self.files.run(group);
+            let mut server = self.core();
+            results.into_iter().for_each(|(id, done)| server.finish(id, done));
+            drop(server);
+            self.finished.notify_all();
+        }
+    }
+
     fn device(&self, headers: &HeaderMap) -> Answer<u32> {
         let token = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "));
         devices::find(&self.folder, token.unwrap_or_default()).map_err(broken)?.ok_or(StatusCode::UNAUTHORIZED)
     }
 
-    fn exchange(&self, device: u32, body: &[u8]) -> Answer<Vec<u8>> {
+    fn exchange(self: &Arc<Self>, device: u32, body: &[u8]) -> Answer<Vec<u8>> {
         let envelope: Envelope = postcard::from_bytes(body).map_err(|_| StatusCode::BAD_REQUEST)?;
         if envelope.requests.iter().filter(|r| is_list(r)).count() > MAX_LISTS {
             return Err(StatusCode::BAD_REQUEST);
         }
-        let reply: Reply = {
-            let mut server = self.core();
-            let reply = server.exchange(self.id, true, device, envelope);
-            // Memory and disk may differ after a failure; only the disk counts.
-            if reply.is_err() && server.restart().is_err() {
-                std::process::exit(1);
+        for request in &envelope.requests {
+            let work = self.with_core(|server| server.begin(true, device, request))?;
+            if !work.is_empty() {
+                let app = self.clone();
+                tokio::task::spawn_blocking(move || app.work(work));
             }
-            let seq = server.position().seq;
-            self.last_change.send_if_modified(|last| std::mem::replace(last, seq) != seq);
-            reply.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        };
+        }
+        let working = |server: &mut Server<Disk>| envelope.requests.iter().any(|r| server.is_working(device, r));
+        drop(self.finished.wait_timeout_while(self.core(), PATIENCE, working));
+        let reply: Reply = self.with_core(|server| server.exchange(self.id, true, device, envelope))?;
         let bytes = postcard::to_stdvec(&reply).map_err(|e| broken(io::Error::other(e)))?;
         zstd::bulk::compress(&bytes, COMPRESSION).map_err(broken)
     }
@@ -114,14 +171,10 @@ impl App {
         if request.part >= parts::count(request.content.size) {
             return Err(StatusCode::NOT_FOUND);
         }
-        let (path, trees) = {
-            let server = self.core();
-            if !server.disk.lists().has_version(request.node, request.content) {
-                return Err(StatusCode::NOT_FOUND);
-            }
-            (server.disk.path(request.content), server.disk.trees.clone())
-        };
-        let part = trees.read_part(&path, request.content, request.part).map_err(broken)?;
+        if !self.core().disk.lists().has_version(request.node, request.content) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let part = self.files.read_part(request.content, request.part).map_err(broken)?;
         postcard::to_stdvec(&part).map_err(|e| broken(io::Error::other(e)))
     }
 }
@@ -170,8 +223,7 @@ pub async fn serve(folder: &Path, listener: tokio::net::TcpListener) -> io::Resu
     getrandom::fill(&mut run_id).map_err(io::Error::other)?;
     let server = Server::start(disk, Limits::default(), run_id);
     let server = server.map_err(|_| io::Error::other("the database can't be read"))?;
-    let last_change = watch::Sender::new(server.position().seq);
-    let app = Arc::new(App { folder: folder.to_owned(), id, core: Mutex::new(server), last_change });
+    let app = Arc::new(App::new(folder, id, server));
     let router = Router::new()
         .route("/exchange", post(exchange))
         .route("/read", post(read))
@@ -185,7 +237,13 @@ pub async fn serve(folder: &Path, listener: tokio::net::TcpListener) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use holdall_core::disk::Stopped;
+    use holdall_core::protocol::{
+        Action, Attributes, Change, ChangeId, Content, Kind, NodeId, Outcome, ROOT, Response,
+    };
+    use holdall_core::server::ServerWrite;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::time::Instant;
 
     #[test]
     fn a_crashed_request_does_not_stop_the_others() {
@@ -193,8 +251,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         let mut disk = Disk::open(&folder).unwrap();
         let id = disk.identity().unwrap();
-        let core = Mutex::new(Server::start(disk, Limits::default(), [1; 16]).unwrap());
-        let app = App { folder: folder.clone(), id, core, last_change: watch::Sender::new(0) };
+        let app = App::new(&folder, id, Server::start(disk, Limits::default(), [1; 16]).unwrap());
         let crash = catch_unwind(AssertUnwindSafe(|| {
             let _server = app.core();
             panic!("on purpose");
@@ -203,5 +260,115 @@ mod tests {
         assert_eq!(app.core().state().seq, 0);
         assert!(!app.core.is_poisoned());
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The change may have reached the database before something failed.
+    #[test]
+    fn others_hear_of_changes_from_failed_requests() {
+        let folder = std::env::temp_dir().join(format!("holdall-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let mut disk = Disk::open(&folder).unwrap();
+        let id = disk.identity().unwrap();
+        let app = App::new(&folder, id, Server::start(disk, Limits::default(), [1; 16]).unwrap());
+        let mut news = app.last_change.subscribe();
+        let failed: Answer<()> = app.with_core(|server| {
+            server.disk.commit(&[ServerWrite::Counters { seq: 7, next_node: 1 }])?;
+            Err(Stopped)
+        });
+        assert_eq!(failed, Err(StatusCode::INTERNAL_SERVER_ERROR));
+        assert_eq!(app.core().state().seq, 7);
+        assert!(news.has_changed().unwrap(), "clients wait although there is news");
+        assert_eq!(*news.borrow_and_update(), 7);
+        app.with_core(|_| Ok(())).unwrap();
+        assert!(!news.has_changed().unwrap(), "woke everyone up for nothing");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn small_ones_do_not_wait_for_large_ones() {
+        let grouped = |sizes: &[u64]| groups(sizes.to_vec(), |size| *size);
+        assert_eq!(grouped(&[]), [[0u64; 0]; 0]);
+        assert_eq!(grouped(&[GROUP * 9, 2, GROUP * 5, 1]), [vec![1, 2], vec![GROUP * 5], vec![GROUP * 9]]);
+        assert_eq!(grouped(&[GROUP / 2; 3]), [vec![GROUP / 2; 2], vec![GROUP / 2]]);
+        assert_eq!(grouped(&[GROUP - 1, 1, 0]), [[0, 1, GROUP - 1]]);
+    }
+
+    const CONTENT: &[u8] = b"content";
+
+    fn start(name: &str) -> Arc<App> {
+        let folder = std::env::temp_dir().join(format!("holdall-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let mut disk = Disk::open(&folder).unwrap();
+        let id = disk.identity().unwrap();
+        Arc::new(App::new(&folder, id, Server::start(disk, Limits::default(), [1; 16]).unwrap()))
+    }
+
+    fn exchange(app: &Arc<App>, device: u32, request: protocol::Request) -> Answer<Option<Response>> {
+        let (installation, requests) = ([device as u8; 16], vec![request]);
+        let envelope = Envelope { installation, server: None, reached: None, next_change: 9, requests };
+        let reply = app.exchange(device, &postcard::to_stdvec(&envelope).unwrap())?;
+        let reply = postcard::from_bytes(&zstd::decode_all(reply.as_slice()).unwrap()).unwrap();
+        let Reply::Ok { mut responses, .. } = reply else { panic!("stopped") };
+        Ok(responses.pop())
+    }
+
+    /// Sends content and returns the request that uses it for a file.
+    fn upload(app: &Arc<App>) -> protocol::Request {
+        let content = Content::of(CONTENT);
+        exchange(app, 1, protocol::Request::Part { content, offset: 0, bytes: CONTENT.into() }).unwrap();
+        let (kind, attributes) = (Kind::File, Attributes::default());
+        let action = Action::Create { parent: ROOT, name: "a".into(), kind, content: Some(content), attributes };
+        let (id, node) = (ChangeId { device: 1, number: 1 }, NodeId { device: 1, number: 1 });
+        protocol::Request::Commit { changes: vec![Change { id, node, action }] }
+    }
+
+    #[test]
+    fn nobody_waits_long_for_a_check() {
+        let app = start("patience");
+        let commit = upload(&app);
+        let timed = |device, request| {
+            let start = Instant::now();
+            (exchange(&app, device, request).unwrap(), start.elapsed())
+        };
+
+        // As if this took very long.
+        let work = app.core().begin(true, 1, &commit).unwrap();
+        let (_, waited) = timed(2, protocol::Request::Feed { since: 0 });
+        assert!(waited < PATIENCE, "waited for the check of another device");
+        let (answer, waited) = timed(1, commit.clone());
+        assert!(matches!(answer, Some(Response::Results(r)) if r[0].1 == Outcome::NeedContent));
+        assert!(waited >= PATIENCE, "the client would ask all the time");
+
+        // Whoever waits goes on at once.
+        let (answer, waited) = std::thread::scope(|s| {
+            let answer = s.spawn(|| timed(1, commit));
+            std::thread::sleep(PATIENCE / 5);
+            app.work(work);
+            answer.join().unwrap()
+        });
+        assert!(matches!(answer, Some(Response::Results(r)) if matches!(r[0].1, Outcome::Done(_))));
+        assert!(waited < PATIENCE, "waited longer than the check");
+        std::fs::remove_dir_all(&app.folder).unwrap();
+    }
+
+    #[test]
+    fn a_failed_check_is_an_error() {
+        let app = start("unreadable");
+        let commit = upload(&app);
+        let work = app.core().begin(true, 1, &commit).unwrap();
+        let uploads = || std::fs::read_dir(app.folder.join("uploads")).unwrap().map(|e| e.unwrap().path());
+        // It can be opened but not read.
+        for file in uploads() {
+            std::fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink("/", file).unwrap();
+        }
+        app.work(work);
+        assert_eq!(uploads().count(), 0, "something useless takes up space");
+        assert_eq!(exchange(&app, 1, commit.clone()), Err(StatusCode::INTERNAL_SERVER_ERROR));
+        assert!(matches!(exchange(&app, 1, commit), Ok(Some(Response::Results(r))) if r[0].1 == Outcome::NeedContent));
+        let content = Content::of(CONTENT);
+        let missing = exchange(&app, 1, protocol::Request::Offer { content });
+        assert_eq!(missing, Ok(Some(Response::Missing { content, offsets: vec![0], compared: 0 })));
+        std::fs::remove_dir_all(&app.folder).unwrap();
     }
 }

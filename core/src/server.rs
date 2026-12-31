@@ -2,8 +2,11 @@
 //!
 //! Content is made durable first; one database transaction then makes the
 //! change valid. Nothing is answered before that transaction is durable.
+//!
+//! Checking and copying content takes long. The caller does that between
+//! [`Server::begin`] and [`Server::finish`], while other requests go on.
 
-use crate::disk::{Result, ServerDisk, ServerLists};
+use crate::disk::{Done, Result, ServerDisk, ServerLists, Stopped};
 use crate::parts::Hash;
 use crate::places::Places;
 use crate::protocol::{
@@ -108,6 +111,21 @@ impl ServerState {
     }
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum Stage {
+    #[default]
+    Receiving,
+    /// Nothing may be added meanwhile.
+    Working {
+        /// Results of other work are too late.
+        number: u64,
+        /// What `compared` is afterwards.
+        compared: u64,
+    },
+    /// The disk has failed. The next request that needs this content is told.
+    Failed,
+}
+
 #[derive(Default)]
 struct Staged {
     /// Offsets.
@@ -116,6 +134,20 @@ struct Staged {
     compared: u64,
     /// Some parts come from an older version.
     copied: bool,
+    stage: Stage,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WorkId {
+    device: u32,
+    pub content: Content,
+    number: u64,
+}
+
+/// Has to be done, and its result passed to [`Server::finish`].
+pub struct Work<J> {
+    pub id: WorkId,
+    pub job: J,
 }
 
 pub struct Server<D> {
@@ -126,12 +158,18 @@ pub struct Server<D> {
     /// Received parts of uploads in progress. Losing them only costs time.
     /// Each device has its own, so none can spoil the upload of another.
     staged: BTreeMap<(u32, Content), Staged>,
+    /// Checked and durable, but no change has used it yet.
+    stored: BTreeSet<Content>,
+    /// How much work was begun, also before `restart`.
+    begun: u64,
 }
 
 impl<D: ServerDisk> Server<D> {
     /// `run_id` must be new and random.
     pub fn start(disk: D, limits: Limits, run_id: Id) -> Result<Self> {
-        let mut server = Self { disk, state: ServerState::default(), limits, run_id, staged: BTreeMap::new() };
+        let state = ServerState::default();
+        let (staged, stored) = (BTreeMap::new(), BTreeSet::new());
+        let mut server = Self { disk, state, limits, run_id, staged, stored, begun: 0 };
         server.restart()?;
         Ok(server)
     }
@@ -140,6 +178,7 @@ impl<D: ServerDisk> Server<D> {
     pub fn restart(&mut self) -> Result<()> {
         self.state = self.disk.load()?;
         self.staged.clear();
+        self.stored.clear();
         let last = self.state.runs.last_key_value();
         if last.is_none_or(|(_, (id, _))| *id != self.run_id) {
             let run = last.map_or(1, |(run, _)| run + 1);
@@ -170,6 +209,84 @@ impl<D: ServerDisk> Server<D> {
 
     pub fn state(&self) -> &ServerState {
         &self.state
+    }
+
+    /// The work that has to be done before `handle` or `exchange` can do what
+    /// this request asks for. If the request is handled earlier, the client is
+    /// told that something is still missing, and asks again.
+    pub fn begin(&mut self, may_write: bool, device: u32, request: &Request) -> Result<Vec<Work<D::Job>>> {
+        if !may_write {
+            return Ok(Vec::new());
+        }
+        match request {
+            Request::Compare { content, node, first, hashes } => {
+                Ok(self.compare(device, *content, *node, *first, hashes)?.into_iter().collect())
+            }
+            Request::Commit { changes } => {
+                let contents: BTreeSet<Content> = changes.iter().filter_map(|c| c.action.content()).collect();
+                let complete = |c: &Content| {
+                    self.is_open(device, *c) && !self.is_stored(*c) && self.missing(device, *c, 1).is_empty()
+                };
+                let complete: Vec<Content> = contents.into_iter().filter(complete).collect();
+                let check = |content| {
+                    let job = self.disk.check_upload(device, content)?;
+                    Ok(self.work(device, content, None, job))
+                };
+                complete.into_iter().map(check).collect()
+            }
+            Request::Feed { .. }
+            | Request::Folder { .. }
+            | Request::Name { .. }
+            | Request::Offer { .. }
+            | Request::Part { .. } => Ok(Vec::new()),
+        }
+    }
+
+    /// Whether `begin` has begun work for this request that isn't finished.
+    pub fn is_working(&self, device: u32, request: &Request) -> bool {
+        let working = |content| {
+            let staged = self.staged.get(&(device, content));
+            staged.is_some_and(|s| matches!(s.stage, Stage::Working { .. }))
+        };
+        match request {
+            Request::Compare { content, .. } => working(*content),
+            Request::Commit { changes } => changes.iter().filter_map(|c| c.action.content()).any(working),
+            Request::Feed { .. }
+            | Request::Folder { .. }
+            | Request::Name { .. }
+            | Request::Offer { .. }
+            | Request::Part { .. } => false,
+        }
+    }
+
+    /// After `restart`, results may still arrive for uploads that it forgot.
+    pub fn finish(&mut self, id: WorkId, done: Result<Done>) {
+        if done == Ok(Done::Checked(true)) {
+            self.stored.insert(id.content);
+        }
+        let key = (id.device, id.content);
+        let Some(staged) = self.staged.get_mut(&key) else { return };
+        let Stage::Working { number, compared } = staged.stage else { return };
+        if number != id.number {
+            return;
+        }
+        staged.stage = Stage::Receiving;
+        match done {
+            Ok(Done::Copied(parts)) => {
+                staged.compared = compared;
+                staged.copied |= !parts.is_empty();
+                staged.parts.extend(parts.into_iter().map(|part| part * self.limits.part_size));
+            }
+            // The older version may be damaged. Comparing again could go on
+            // forever, so now the client has to send everything.
+            Ok(Done::Checked(false)) if staged.copied => {
+                *staged = Staged { compared: u64::MAX, ..Staged::default() };
+            }
+            Ok(Done::Checked(_)) => {
+                self.staged.remove(&key);
+            }
+            Err(Stopped) => staged.stage = Stage::Failed,
+        }
     }
 
     /// Handles everything one authenticated device sent at once.
@@ -242,12 +359,8 @@ impl<D: ServerDisk> Server<D> {
                 }
                 None
             }
-            Request::Compare { content, node, first, hashes } => {
-                if may_write {
-                    self.compare(device, content, node, first, &hashes)?;
-                }
-                None
-            }
+            // Everything is done in `begin` and `finish`.
+            Request::Compare { .. } => None,
             Request::Commit { changes } => Some(Response::Results(self.commit(may_write, device, changes)?)),
         })
     }
@@ -289,8 +402,17 @@ impl<D: ServerDisk> Server<D> {
         (0..size.max(1)).step_by(self.limits.part_size as usize)
     }
 
+    fn is_stored(&self, content: Content) -> bool {
+        self.stored.contains(&content) || self.disk.lists().has_content(content)
+    }
+
+    /// Whether something may be added to this upload.
+    fn is_open(&self, device: u32, content: Content) -> bool {
+        self.staged.get(&(device, content)).is_none_or(|s| s.stage == Stage::Receiving)
+    }
+
     fn missing(&self, device: u32, content: Content, limit: usize) -> Vec<u64> {
-        if self.disk.lists().has_content(content) {
+        if self.is_stored(content) {
             return Vec::new();
         }
         let staged = self.staged.get(&(device, content));
@@ -305,7 +427,8 @@ impl<D: ServerDisk> Server<D> {
             || content.size > MAX_CONTENT
             || !offset.is_multiple_of(part)
             || bytes.len() as u64 != expected
-            || self.disk.lists().has_content(content)
+            || !self.is_open(device, content)
+            || self.is_stored(content)
         {
             return Ok(());
         }
@@ -316,7 +439,14 @@ impl<D: ServerDisk> Server<D> {
 
     /// Only for the next parts. What arrives twice or in another order is
     /// ignored, and the client asks how far it got.
-    fn compare(&mut self, device: u32, content: Content, node: NodeId, first: u64, hashes: &[Hash]) -> Result<()> {
+    fn compare(
+        &mut self,
+        device: u32,
+        content: Content,
+        node: NodeId,
+        first: u64,
+        hashes: &[Hash],
+    ) -> Result<Option<Work<D::Job>>> {
         let parts = content.size.div_ceil(self.limits.part_size);
         let end = first.saturating_add(hashes.len() as u64);
         let next = self.staged.get(&(device, content)).map_or(0, |s| s.compared);
@@ -324,19 +454,25 @@ impl<D: ServerDisk> Server<D> {
             || first != next
             || end > parts
             || hashes.len() as u64 > self.limits.compare_parts
-            || self.disk.lists().has_content(content)
+            || !self.is_open(device, content)
+            || self.is_stored(content)
         {
-            return Ok(());
+            return Ok(None);
         }
-        let copied = match self.disk.lists().node(node).and_then(|n| n.content) {
-            Some(old) => self.disk.copy_parts(device, content, old, first, hashes)?,
-            None => Vec::new(),
+        let Some(old) = self.disk.lists().node(node).and_then(|n| n.content) else {
+            self.staged.entry((device, content)).or_default().compared = end;
+            return Ok(None);
         };
+        let job = self.disk.copy_parts(device, content, old, first, hashes.to_vec())?;
+        Ok(Some(self.work(device, content, Some(end), job)))
+    }
+
+    /// `compared` is how far comparing got once this is done, if it changes.
+    fn work(&mut self, device: u32, content: Content, compared: Option<u64>, job: D::Job) -> Work<D::Job> {
+        self.begun += 1;
         let staged = self.staged.entry((device, content)).or_default();
-        staged.compared = end;
-        staged.copied |= !copied.is_empty();
-        staged.parts.extend(copied.into_iter().map(|part| part * self.limits.part_size));
-        Ok(())
+        staged.stage = Stage::Working { number: self.begun, compared: compared.unwrap_or(staged.compared) };
+        Work { id: WorkId { device, content, number: self.begun }, job }
     }
 
     /// Whether parts of an unfinished upload are kept.
@@ -344,25 +480,10 @@ impl<D: ServerDisk> Server<D> {
         self.staged.get(&(device, content)).is_some_and(|s| !s.parts.is_empty())
     }
 
-    /// Checks a complete upload.
-    fn finish(&mut self, device: u32, content: Content) -> Result<bool> {
-        if !self.missing(device, content, 1).is_empty() {
-            return Ok(false);
-        }
-        let staged = self.staged.remove(&(device, content));
-        let right = self.disk.finish_upload(device, content)?;
-        if !right && staged.is_some_and(|s| s.copied) {
-            // The older version may be damaged. Comparing again could go on
-            // forever, so now the client has to send everything.
-            self.staged.insert((device, content), Staged { compared: u64::MAX, ..Staged::default() });
-        }
-        Ok(right)
-    }
-
     fn commit(&mut self, may_write: bool, device: u32, changes: Vec<Change>) -> Result<Vec<(ChangeId, Outcome)>> {
         let mut results = Vec::with_capacity(changes.len());
         let mut runnable = Vec::new();
-        let mut stored = BTreeSet::new();
+        let mut used = BTreeSet::new();
         let mut handled = BTreeSet::new();
         for change in changes {
             // The answer to a repeated change is not in the lists yet.
@@ -383,27 +504,25 @@ impl<D: ServerDisk> Server<D> {
                 continue;
             }
             if let Some(content) = change.action.content()
-                && !stored.contains(&content)
                 && !self.disk.lists().has_content(content)
             {
-                if !self.finish(device, content)? {
+                if !self.stored.contains(&content) {
+                    if self.staged.get(&(device, content)).is_some_and(|s| s.stage == Stage::Failed) {
+                        return Err(Stopped);
+                    }
                     results.push((change.id, Outcome::NeedContent));
                     continue;
                 }
-                stored.insert(content);
+                used.insert(content);
             }
             runnable.push(change);
         }
         if runnable.is_empty() {
             return Ok(results);
         }
-        if !stored.is_empty() {
-            self.disk.sync_uploads()?;
-        }
-
         let mut tx = Tx::new(self.disk.lists(), &self.state, device);
         let done = tx.run(runnable);
-        let mut writes: Vec<ServerWrite> = stored.into_iter().map(ServerWrite::Content).collect();
+        let mut writes: Vec<ServerWrite> = used.iter().copied().map(ServerWrite::Content).collect();
         writes.extend(tx.finish());
         for (id, outcome) in done {
             if !matches!(outcome, Outcome::Refused(_)) {
@@ -415,6 +534,9 @@ impl<D: ServerDisk> Server<D> {
         self.disk.sync_db()?;
         for write in &writes {
             self.state.apply(write);
+        }
+        for content in &used {
+            self.stored.remove(content);
         }
         Ok(results)
     }

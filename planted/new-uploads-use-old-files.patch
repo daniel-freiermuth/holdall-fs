@@ -1,0 +1,14 @@
+Test: server late_work
+
+After a failure, a new upload uses the file that older work may still write to. Checked content can change then.
+
+--- a/server/src/disk.rs
++++ b/server/src/disk.rs
+@@ -183,7 +183,6 @@
+         // Parts that arrived before are forgotten, and with them every failure.
+         // Files that can't be removed now are removed by `open`.
+         self.failures = self.files.contents.failures();
+-        std::mem::take(&mut self.names).values().for_each(|file| drop(fs::remove_file(file)));
+         self.db.load().map_err(stop)
+     }
+ 

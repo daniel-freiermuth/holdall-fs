@@ -1,0 +1,15 @@
+Test: storage earlier_failure
+
+The disk reports a failure only once. If that was to somebody else, content counts as safe that was never written.
+
+--- a/storage/src/contents.rs
++++ b/storage/src/contents.rs
+@@ -121,7 +121,7 @@
+     fn sync_everything(&self, failures: u64) -> io::Result<()> {
+         let mut failed = self.syncing.lock().unwrap_or_else(PoisonError::into_inner);
+         rustix::fs::syncfs(&self.opened).inspect_err(|_| *failed += 1)?;
+-        if *failed != failures {
++        if *failed < failures {
+             return Err(io::Error::other("an earlier failure may concern these files"));
+         }
+         Ok(())

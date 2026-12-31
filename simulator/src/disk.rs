@@ -1,9 +1,10 @@
 use crate::Rng;
 use crate::tables::{ClientTables, ServerTables, Tables};
 use holdall_core::client::Client;
-use holdall_core::disk::{ClientDisk, Database, Result, ServerDisk, Stopped};
+use holdall_core::disk::{ClientDisk, Database, Done, Result, ServerDisk, Stopped};
 use holdall_core::parts::{Hash, leaf};
-use holdall_core::protocol::Content;
+use holdall_core::protocol::{Content, Request, Response};
+use holdall_core::server::{Server, Work};
 use std::collections::BTreeMap;
 
 /// Tiny, so that short contents have several.
@@ -83,6 +84,8 @@ impl<T: Tables> SimDisk<T> {
 
     pub fn crash(&mut self, crash: Crash, rng: &mut Rng) {
         self.fuse = None;
+        // Unfinished uploads are worthless after a restart.
+        self.parts.clear();
         if crash == Crash::Process {
             return;
         }
@@ -92,7 +95,6 @@ impl<T: Tables> SimDisk<T> {
         }
         self.synced += kept;
         self.current = self.durable.clone();
-        self.parts.clear();
         self.contents.retain(|_, c| {
             if !c.synced {
                 match rng.below(4) {
@@ -239,7 +241,15 @@ impl ClientDisk for SimDisk<ClientTables> {
     }
 }
 
+/// What the server does while other requests go on.
+pub enum Job {
+    Copy { device: u32, content: Content, old: Content, first: u64, hashes: Vec<Hash> },
+    Check { content: Content, bytes: Vec<u8> },
+}
+
 impl ServerDisk for SimDisk<ServerTables> {
+    type Job = Job;
+
     fn put_part(&mut self, device: u32, content: Content, offset: u64, bytes: &[u8]) -> Result<()> {
         self.step()?;
         self.parts.entry((device, content)).or_default().insert(offset, bytes.to_vec());
@@ -252,43 +262,72 @@ impl ServerDisk for SimDisk<ServerTables> {
         content: Content,
         old: Content,
         first: u64,
-        hashes: &[Hash],
-    ) -> Result<Vec<u64>> {
+        hashes: Vec<Hash>,
+    ) -> Result<Job> {
         self.step()?;
-        // The hashes were calculated when it was stored, so they don't tell
-        // whether it was damaged since.
-        let known = self.known.get(&old).cloned().unwrap_or_default();
-        let now = self.peek(old).unwrap_or_default().to_vec();
-        let mut copied = Vec::new();
-        for (part, hash) in (first..).zip(hashes) {
-            if known.get(part as usize) == Some(hash)
-                && let Some(bytes) = now.chunks(PART as usize).nth(part as usize)
-            {
-                self.parts.entry((device, content)).or_default().insert(part * PART, bytes.to_vec());
-                copied.push(part);
+        Ok(Job::Copy { device, content, old, first, hashes })
+    }
+
+    fn check_upload(&mut self, device: u32, content: Content) -> Result<Job> {
+        self.step()?;
+        let parts = self.parts.remove(&(device, content)).unwrap_or_default();
+        Ok(Job::Check { content, bytes: parts.into_values().flatten().collect() })
+    }
+}
+
+impl SimDisk<ServerTables> {
+    fn run(&mut self, job: Job) -> Result<Done> {
+        self.step()?;
+        match job {
+            Job::Copy { device, content, old, first, hashes } => {
+                // The hashes were calculated when it was stored, so they don't
+                // tell whether it was damaged since.
+                let known = self.known.get(&old).cloned().unwrap_or_default();
+                let now = self.peek(old).unwrap_or_default().to_vec();
+                let mut copied = Vec::new();
+                for (part, hash) in (first..).zip(&hashes) {
+                    if known.get(part as usize) == Some(hash)
+                        && let Some(bytes) = now.chunks(PART as usize).nth(part as usize)
+                    {
+                        self.parts.entry((device, content)).or_default().insert(part * PART, bytes.to_vec());
+                        copied.push(part);
+                    }
+                }
+                self.copied_parts += copied.len();
+                Ok(Done::Copied(copied))
+            }
+            Job::Check { content, bytes } => {
+                let matches = Content::of(&bytes) == content;
+                if matches {
+                    self.known.insert(content, leaves(&bytes));
+                    self.store(bytes);
+                    self.step()?;
+                    self.contents.get_mut(&content).expect("just stored").synced = true;
+                }
+                Ok(Done::Checked(matches))
             }
         }
-        self.copied_parts += copied.len();
-        Ok(copied)
     }
+}
 
-    fn finish_upload(&mut self, device: u32, content: Content) -> Result<bool> {
-        self.step()?;
-        let bytes: Vec<u8> =
-            self.parts.remove(&(device, content)).unwrap_or_default().into_values().flatten().collect();
-        let matches = Content::of(&bytes) == content;
-        if matches {
-            self.known.insert(content, leaves(&bytes));
-            self.store(bytes);
-        }
-        Ok(matches)
-    }
+/// Does work that a request has begun.
+pub fn work(server: &mut Server<SimDisk<ServerTables>>, work: Work<Job>) -> Result<()> {
+    let done = server.disk.run(work.job)?;
+    server.finish(work.id, Ok(done));
+    Ok(())
+}
 
-    fn sync_uploads(&mut self) -> Result<()> {
-        self.step()?;
-        self.contents.values_mut().for_each(|c| c.synced = true);
-        Ok(())
+/// Handles a request after doing all of its work, as if nobody else was there.
+pub fn handle(
+    server: &mut Server<SimDisk<ServerTables>>,
+    may_write: bool,
+    device: u32,
+    request: Request,
+) -> Result<Option<Response>> {
+    for begun in server.begin(may_write, device, &request)? {
+        work(server, begun)?;
     }
+    server.handle(may_write, device, request)
 }
 
 fn leaves(bytes: &[u8]) -> Vec<Hash> {

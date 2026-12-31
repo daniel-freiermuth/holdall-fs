@@ -4,12 +4,12 @@ Parts of the old version replace those that have changed. The upload always fail
 
 --- a/server/src/disk.rs
 +++ b/server/src/disk.rs
-@@ -73,7 +73,7 @@
-         let mut from = File::open(self.contents.path(old))?;
-         let known = self.trees.leaves(&from, old, first..first + hashes.len() as u64)?;
+@@ -92,7 +92,7 @@
+         let mut from = File::open(self.path(content))?;
+         let known = self.trees.leaves(&from, content, first..first + hashes.len() as u64)?;
          let pairs = (first..).zip(hashes.iter().zip(&known));
 -        let same: Vec<u64> = pairs.filter(|(_, (new, old))| new == old).map(|(part, _)| part).collect();
 +        let same: Vec<u64> = pairs.filter(|(_, (new, old))| new.len() == old.len()).map(|(part, _)| part).collect();
-         if same.is_empty() {
-             return Ok(());
-         }
+         for together in same.chunk_by(|a, b| a + 1 == *b) {
+             let start = together.first().expect("no group is empty") * PART;
+             let len = (together.len() as u64 * PART).min(content.size - start);

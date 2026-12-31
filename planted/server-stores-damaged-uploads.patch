@@ -1,15 +1,15 @@
 Test: server only_intact
 
-An upload is stored although its checksum is wrong.
+An upload counts as stored although its checksum is wrong.
 
 --- a/server/src/disk.rs
 +++ b/server/src/disk.rs
-@@ -59,7 +59,7 @@
-         let upload = self.upload(device, content);
-         let file = File::open(&upload)?;
-         let (found, tree) = hash_tree(&file)?;
--        if found != content {
-+        if false {
-             fs::remove_file(&upload)?;
-             return Ok(false);
-         }
+@@ -113,7 +113,7 @@
+         for check in checks {
+             let file = File::open(&check.file)?;
+             let (found, tree) = hash_tree(&file)?;
+-            right.push(found == check.content);
++            right.push(found.size == check.content.size);
+             if found == check.content {
+                 file.set_permissions(Permissions::from_mode(0o444))?;
+                 self.trees.write(found, &tree);

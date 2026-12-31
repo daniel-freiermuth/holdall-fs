@@ -7,7 +7,7 @@ mod run;
 mod seeds;
 mod tables;
 
-pub use disk::{Crash, PART, SimDisk, compare_parts};
+pub use disk::{Crash, Job, PART, SimDisk, compare_parts, handle, work};
 pub use rng::Rng;
 pub use run::{Config, SERVER_LIMITS, Stats, client_limits, run};
 pub use seeds::for_each_seed;

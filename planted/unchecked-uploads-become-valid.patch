@@ -1,0 +1,15 @@
+Test: simulator --test server
+
+Content counts as stored although its check has failed.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -261,7 +261,7 @@
+ 
+     /// After `restart`, results may still arrive for uploads that it forgot.
+     pub fn finish(&mut self, id: WorkId, done: Result<Done>) {
+-        if done == Ok(Done::Checked(true)) {
++        if matches!(done, Ok(Done::Checked(_))) {
+             self.stored.insert(id.content);
+         }
+         let key = (id.device, id.content);

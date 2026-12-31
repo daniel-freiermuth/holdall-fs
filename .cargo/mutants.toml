@@ -48,7 +48,7 @@ exclude_re = [
     # that count down, connections replaced twice, and a moment that is never
     # met exactly.
     'replace \| with \^ in (<impl PartsDisk for Download>::free|State::inode)',
-    'replace \+ with \* in (<impl PartsDisk for Download>::free|Disk::copy)',
+    'replace \+ with \* in (<impl PartsDisk for Download>::free|Files::copy_parts)',
     'replace > with >= in (Disk::still_missing|State::own_copy)',
     'replace && with \|\| in State::own_copy',
     'replace \+= with -= in State::free_inode',

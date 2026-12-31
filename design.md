@@ -536,6 +536,26 @@ About 1 s of the 3 s is the client reading the file when it is closed. Sending a
 
 Downloads still fetch every part that is read (number 85).
 
+### Checking uploads while others go on
+
+Checking a complete upload means reading all of it, and copying equal parts takes long without shared blocks. Everything else the server does holds one lock, so that would hold up everyone. Therefore the core only begins such work (`Server::begin`) and hears of its result (`Server::finish`). In between, nobody waits for the lock.
+
+- **Nothing becomes valid before it is checked and on the disk.** A change that needs the content is answered with `NeedContent` until then, and an `Offer` with nothing missing. The client therefore sends the change again and not the content.
+- **The device that uploads doesn't have to wait either.** Its exchange is answered after 0.5 s at the latest, so its other changes go on and no timeout is needed for very large files.
+- **Small files are checked first and together**, up to 64 MB at once. They don't wait for a large one.
+- **An upload belongs to its check alone.** Its file has a name of its own, and parts that arrive meanwhile are ignored. After a failure the server forgets all uploads, and new ones use new files. So work that still goes on can't change anything that was checked.
+- **Content is synced before it gets its final name.** Two devices may send the same at the same time, and the second must not replace what is safe by what isn't.
+- **A failed sync concerns everyone.** For many files, the whole file system is synced, and that reports a failure only once. `Contents::failures` counts them, so other uploads from before a failure don't count as safe.
+
+Measured with 2 GB on an NVMe disk with Btrfs (`others_during_a_large_check`), typical and longest:
+
+| While it is checked | Before | Now |
+|---|---|---|
+| Another device asks for changes | 1.0 s, 1.0 s | 0.2 ms, 6 ms |
+| Another device saves a small file | 1.6 s, 1.6 s | 4 ms, 0.2 s |
+
+The check itself takes about as long as before, 1.2 s. Hard disks aren't measured yet. Storing the changes themselves still waits for the disk while it holds the lock (number 87).
+
 **Old and new versions share the equal parts on the server's disk** if the file system supports it. Seen with `filefrag` on Btrfs. ZFS calls it block cloning, which still needs testing; without it only the disk use is higher.
 
 ### Cleaning up
