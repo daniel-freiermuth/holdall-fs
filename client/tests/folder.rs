@@ -2656,6 +2656,8 @@ fn only_changed_parts_are_uploaded() {
     fs::write(&file, &bytes).unwrap();
     world.wait_until_safe("one");
     assert!(traffic() > SIZE as u64, "{}", traffic());
+    // The other device hears of it a moment later.
+    wait("the new file", || other.exists());
     assert!(fs::read(&other).unwrap() == bytes);
 
     // Two parts are sent at most, and 2.5 KB of hashes. The rest are lists, and
