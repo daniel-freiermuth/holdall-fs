@@ -118,6 +118,10 @@ def in_changes(base):
 
 def mutants(where, shard=None):
     folder, output = copy(), TARGET / "mutants"
+    # The last run may have left a build with a mistake in it.
+    for package in TRIED:
+        for file in (folder / package).rglob("*.rs"):
+            file.touch()
     chosen = [*where, *(f"--package=holdall-{package}" for package in TRIED)]
     chosen += ["--shard", shard] if shard else []
     listed = subprocess.run(["cargo", "mutants", "--list", *chosen], cwd=folder, check=True, capture_output=True, text=True)
