@@ -102,7 +102,6 @@ Nothing in progress.
 - **73. A restored server that lacks very much.** What it lacks is compared in memory and written in one transaction. With hundreds of thousands of such files, the client may need several GB and stand still for a while. Measure first.
 - **71. Deleted files stay in the lists forever,** on client and server. Reading a folder also reads everything that was ever deleted in it. Measure first; the client may only need deleted folders.
 - **38. A folder with 250,000 entries takes 0.65 s to list.** Probably rare.
-- **79. The test behind Caddy fails now and then.** On 2026-12-30, Caddy didn't answer within 30 s in one of the eight parts of a gate on GitHub. 40 runs under heavy load on Daniel's laptop passed. If it happens again, the failure now shows what Caddy has printed.
 
 ### Polishing
 
