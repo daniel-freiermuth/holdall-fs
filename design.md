@@ -329,7 +329,7 @@ It is available as a command, later also as a desktop icon, with details for eac
 ## 4. Reading and cache
 
 - **Listing:** from the local file list. The server sends changes as they happen.
-- **Reading:** in parts of 256 KiB, with up to 8 parts read ahead while a program doesn't skip. Each part is checked on arrival. At 1 MB/s a part takes about 0.3 s; with 1 MiB it would take over a second.
+- **Reading:** in parts of 256 KiB, with up to 8 parts read ahead while a program doesn't skip, fewer over a slow connection (section 5). Each part is checked on arrival. At 1 MB/s a part takes about 0.3 s; with 1 MiB it would take over a second.
 - **Opening** a file needs its first part, so a missing connection shows at once. Later parts can still fail with a read error, but never show wrong data.
 - **Partly downloaded files survive a restart.** Which parts are there is noted only after they are safely on disk, so a power cut can't leave a damaged part that counts as good.
 - **Changed while reading:** an open file continues with the version it started with.
@@ -389,8 +389,7 @@ The server doesn't need a separate change log. Every file and folder, including 
 - **There is one address, at home and elsewhere.** At home the router sends the requests straight back, so nothing has to be switched, and login and permissions are the same.
 - **A new network is noticed at once.** Linux tells about every change of addresses and routes. Many don't matter, e.g. those of containers, so the client then asks which of its own addresses leads to the server. If it is another one, or there was none in between, the client gives up everything under way and starts again on new connections. A movie goes on after about 0.1 s, and changes from others arrive as fast. Not noticed is another network with the same address and no gap in between; then the time limits below help.
 - **Reading waits for a lost connection**, for up to 30 seconds since the loss. So a tunnel or a restart of the server only pauses a movie. Afterwards it fails at once: opening a folder with 100 photos while offline must not take 100 times as long. The same applies if the client has started without a connection.
-- **Priority:** opened files, then file list and small changes, then large uploads, then prefetching and public links.
-- Lower priorities may use unused bandwidth, but not block higher ones.
+- **Priority:** what a program waits for, then lists and small changes, then large uploads and what is read ahead. Lower ones use what is left, see below. Later, public links come last.
 
 ### Protocol
 
@@ -416,9 +415,26 @@ HTTP/2 sends everything over one connection, where a lost packet stops all reque
 
 Connections can also break without a sign, e.g. if the router restarts. If one breaks, the client replaces all of them. One in use is replaced if nothing sent arrives for 6 seconds. An unused one is tested after 10 seconds and replaced a few seconds later. The status can say "Connected" that long although the server is gone; "All safe" stays true.
 
+**Large transfers don't hold up the rest.** Whatever is sent at once waits in the slowest router on the way, and everything after it waits behind. So the client keeps that queue short:
+
+- **Reading:** a part that a program waits for is asked for at once, also if it was already queued to be read ahead. The others, and files downloaded completely to change them, may only fill a short queue. How long it is shows in the time until an answer begins, compared with the fastest one: above 0.3 s fewer parts are read at once, below 0.15 s more, from 1 to 8. One always goes on.
+- **Uploading:** changes wait for the round that is under way. A round has as much content as the connection takes in up to 0.75 s, between 256 KB and 8 MB. Lists and changes go ahead in a message of their own.
+
+At 1 MB/s and 50 ms, in seconds (typical, longest). `waiting_for_a_busy_line` in `client/tests/folder.rs` measures it:
+
+| Meanwhile | Opening a small file | A change arrives | A change leaves |
+|---|---|---|---|
+| Nothing | 0.1 | 0.1 | 0.04 |
+| A movie is read, before | 1.0, 2.3 | 0.8, 1.4 | 0.04 |
+| A movie is read, now | 0.6, 0.9 | 0.6, 0.9 | 0.04 |
+| A large upload, before | 0.1, 0.4 | 8.4, 10.1 | 3.9, 9.4 |
+| A large upload, now | 0.4, 0.6 | 0.5, 0.7 | 0.7, 0.7 |
+
+The transfers themselves are at most 4% slower. The smallest unit is one part (256 KB). At 10 KB/s that takes 25 s, so there everything waits that long. For changes during an upload that is still much better than before (more than 5 minutes), but opening a file beside a movie takes 27 s instead of 18. This only works within one device: several of them share the server's connection equally.
+
 **Very bad connections still get everything done:**
 
-- **What is sent at once follows the connection.** All of it is lost if the connection breaks, so after a failure it is one part of a file (256 KiB), and more again while it goes fast, up to 1 MB. Before, a connection that always broke after 600 KB never got a large file through.
+- **What is sent at once follows the connection.** All of it is lost if the connection breaks, so after a failure it is one part of a file (256 KiB), and more again while it goes fast, up to 1 MB in one message. Before, a connection that always broke after 600 KB never got a large file through.
 - **Only silence is given up,** after a minute. As long as something arrives, an answer may take as long as it needs. While sending, nobody tells how much has arrived, so a request gets one more second per 1000 bytes.
 - **A slow connection isn't called a lost one.** If one request makes a queue in front of the router, others can fail although the connection works. The status says "Connected, but very slowly" then.
 

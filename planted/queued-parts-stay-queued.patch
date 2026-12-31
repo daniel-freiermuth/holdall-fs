@@ -1,0 +1,15 @@
+Test: folder download::
+
+A program waits for a part that was read ahead, and that waits behind others.
+
+--- a/client/src/download.rs
++++ b/client/src/download.rs
+@@ -280,7 +280,7 @@
+         let mut progress = download.progress();
+         while !progress.parts.has(part) {
+             if !progress.loading.insert(part) {
+-                if waits && progress.awaited.insert(part) {
++                if waits && part == u64::MAX && progress.awaited.insert(part) {
+                     drop(progress);
+                     self.remote.hurry();
+                     progress = download.progress();

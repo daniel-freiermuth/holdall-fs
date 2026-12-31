@@ -4,12 +4,12 @@ The client asks every second although it is waiting for news.
 
 --- a/client/src/sync.rs
 +++ b/client/src/sync.rs
-@@ -92,7 +92,7 @@
-         // the disk would be busy only with syncing.
-         let pause = if durable { Duration::ZERO } else { (start.elapsed() * REST).min(LONGEST_REST) };
-         if let [Request::Feed { since }] = requests[..]
--            && self.lock().announced == Some(since)
-+            && self.lock().announced == Some(since + u64::MAX / 2)
+@@ -163,7 +163,7 @@
+         let busy = requests.len() > 1;
+         // Without news there is nothing to ask for.
+         if let Some(Request::Feed { since }) = requests.first()
+-            && self.lock().announced == Some(*since)
++            && self.lock().announced == Some(*since + u64::MAX / 2)
          {
-             return Ok(None);
+             requests.remove(0);
          }

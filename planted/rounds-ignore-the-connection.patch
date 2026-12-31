@@ -1,0 +1,15 @@
+Test: folder go_before_large
+
+Changes wait until 8 MB are uploaded, however slow the connection is.
+
+--- a/client/src/files.rs
++++ b/client/src/files.rs
+@@ -843,7 +843,7 @@
+             if send {
+                 let held = state.being_written().into_iter().collect();
+                 state.client.set_held(held);
+-                state.client.set_upload_limit(self.round_limit.load(Ordering::Relaxed) as u64);
++                state.client.set_upload_limit(self.round_limit.load(Ordering::Relaxed).max(8 << 20) as u64);
+                 prepared = Some(state.client.prepare().map_err(|_| state.stopped())?);
+             }
+             if state.client.is_durable() {

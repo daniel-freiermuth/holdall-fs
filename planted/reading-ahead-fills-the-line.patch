@@ -1,0 +1,15 @@
+Test: folder line::
+
+Whoever opens a file waits behind everything that is read ahead.
+
+--- a/client/src/line.rs
++++ b/client/src/line.rs
+@@ -89,7 +89,7 @@
+             if is_awaited() {
+                 break false;
+             }
+-            let has_space = queue.ahead == 0 || queue.running < queue.size;
++            let has_space = queue.ahead < MOST;
+             if has_space && queue.waiting.first() == Some(&number) {
+                 break true;
+             }

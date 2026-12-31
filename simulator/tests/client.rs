@@ -473,6 +473,38 @@ fn many_changes_go_in_several_messages() {
     }
 }
 
+/// Other changes wait until everything from one `poll` is sent. Whatever has to
+/// wait for the next one isn't asked for again, which would only take time.
+#[test]
+fn only_a_limited_amount_is_uploaded_at_once() {
+    let (mut client, _) = Client::start(SimDisk::default(), 1, Limits::default()).unwrap();
+    client.handle(feed(0, 0, Vec::new())).unwrap();
+    for name in ["a", "b", "c"] {
+        client.create_file(ROOT, name, name.repeat(100).into(), Attributes::default()).unwrap();
+    }
+    client.set_upload_limit(150);
+    let mut uploads = || {
+        let requests = client.poll().unwrap();
+        let mut found = Vec::new();
+        for request in requests {
+            match request {
+                Request::Offer { content } => {
+                    found.push("asks");
+                    client.handle(Response::Missing { content, offsets: vec![0] }).unwrap();
+                }
+                Request::Part { bytes, .. } => {
+                    assert_eq!(bytes.len(), 100);
+                    found.push("sends");
+                }
+                _ => {}
+            }
+        }
+        found
+    };
+    assert_eq!(uploads(), ["asks"; 3]);
+    assert_eq!(uploads(), ["sends", "asks", "sends", "asks"]);
+}
+
 /// After a failure the client starts again while the answer is still coming.
 #[test]
 fn late_answers_do_not_complete_a_folder() {
