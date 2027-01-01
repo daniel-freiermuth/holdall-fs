@@ -1,0 +1,15 @@
+Test: folder --lib download
+
+The kernel asks in any order. Everything queued was forgotten each time.
+
+--- a/client/src/download.rs
++++ b/client/src/download.rs
+@@ -75,7 +75,7 @@
+     /// one: the others, and what it may need next, which is at most `most`.
+     fn note_read(&mut self, first: u64, last: u64, most: u64) -> Vec<u64> {
+         // The kernel may ask for neighbouring parts in any order, 1 MB at once.
+-        let before = self.last.filter(|l| first + FEW_AHEAD >= *l && first <= l + 1);
++        let before = self.last.filter(|l| first + 1 >= *l && first <= l + 1);
+         match before {
+             Some(l) if last > l => self.ahead = (self.ahead * 2).clamp(1, most),
+             Some(_) => {}

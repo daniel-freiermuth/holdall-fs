@@ -7,9 +7,8 @@ use crate::sync::next_message;
 use holdall_core::parts::PART;
 use holdall_core::protocol::{Content, Request};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -100,30 +99,11 @@ impl Uploads {
     }
 }
 
-pub(crate) struct Outbox {
-    sender: Sender<Vec<Request>>,
-    receiver: Mutex<Receiver<Vec<Request>>>,
-}
-
-impl Outbox {
-    pub(crate) fn new() -> Self {
-        let (sender, receiver) = mpsc::channel();
-        Self { sender, receiver: Mutex::new(receiver) }
-    }
-
-    fn next(&self) -> Vec<Request> {
-        let receiver = self.receiver.lock().unwrap_or_else(PoisonError::into_inner);
-        receiver.recv().expect("the sender exists as long")
-    }
-}
-
 impl Shared {
     /// Takes the parts of files out of `requests` and sends them in the background.
     pub(crate) fn send_beside(&self, requests: &mut Vec<Request>) {
         let messages = self.lock().uploads.take(requests);
-        for message in messages {
-            self.outbox.sender.send(message).expect("the receiver exists as long");
-        }
+        messages.into_iter().for_each(|message| self.outbox.add(message));
     }
 
     fn send_content(&self) {

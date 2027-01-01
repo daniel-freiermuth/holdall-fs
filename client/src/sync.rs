@@ -254,6 +254,7 @@ impl Shared {
             eprintln!("can't tell the status: {e}");
         }
         self.send_contents_in_background();
+        self.read_ahead_in_background();
         let shared = self.clone();
         thread::spawn(move || shared.wait_for_news());
         let shared = self.clone();

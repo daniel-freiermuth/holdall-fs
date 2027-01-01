@@ -6,9 +6,10 @@
 use crate::cache::{Cache, LEFT_BY_PROGRAMS, Policy};
 use crate::disk::{Disk, INSTANT_COPY, Saved, Store, touch};
 use crate::download::Download;
+use crate::jobs::Jobs;
 use crate::programs::{FileId, is_still_written, process_of};
 use crate::remote::Remote;
-use crate::upload::{Outbox, Uploads};
+use crate::upload::Uploads;
 use fuser::{Errno, Notifier};
 use holdall_core::client::{Client, Error, Handle, Limits, Unknown, View};
 use holdall_core::disk::{ClientLists, Database};
@@ -168,7 +169,9 @@ pub struct Shared {
     /// How long files may stay open before they are uploaded anyway.
     pause: Duration,
     /// Content to send beside everything else.
-    pub(crate) outbox: Outbox,
+    pub(crate) outbox: Jobs<Vec<Request>>,
+    /// Parts to read ahead.
+    pub(crate) ahead: Jobs<(Arc<Download>, u64)>,
     pub ended: AtomicBool,
 }
 
@@ -762,7 +765,8 @@ impl Shared {
             store,
             cache,
             pause,
-            outbox: Outbox::new(),
+            outbox: Jobs::new(),
+            ahead: Jobs::new(),
             ended: AtomicBool::new(false),
         })
     }

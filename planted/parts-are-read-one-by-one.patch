@@ -5,12 +5,12 @@ is slow if packets get lost.
 
 --- a/client/src/download.rs
 +++ b/client/src/download.rs
-@@ -79,7 +79,7 @@
-         let newest = before.map_or(last, |l| l.max(last));
-         self.last = Some(newest);
-         let next = newest + 1..(newest + 1 + self.ahead).min(self.parts.count());
--        (first + 1..=last).chain(next).filter(|p| !self.parts.has(*p) && !self.loading.contains(p)).collect()
-+        (first + 1..=first).chain(next).filter(|p| !self.parts.has(*p) && !self.loading.contains(p)).collect()
-     }
- }
- 
+@@ -383,7 +383,7 @@
+         let most = (self.remote.reads() as u64 * AHEAD).max(FEW_AHEAD);
+         // The kernel asks for up to 1 MB. One part after the other would take long.
+         let next = download.progress().note_read(first, last, most);
+-        next.into_iter().for_each(|part| self.ahead.add((download.clone(), part)));
++        next.into_iter().filter(|part| *part > last).for_each(|part| self.ahead.add((download.clone(), part)));
+         let _reading = download.hold(first..=last, |part| self.need(download, part, true)).map_err(|e| {
+             eprintln!("download failed: {e}");
+             errno(e)

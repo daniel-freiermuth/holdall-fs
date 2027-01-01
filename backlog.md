@@ -30,20 +30,20 @@ Nothing in progress.
 
 ## Next
 
-### 60. Full speed on a gigabit connection
-
-- **Why:** the requirements ask for at least 80 MB/s for large files. With 50 ms and 100 MB/s, downloads only reach about 17 MB/s and uploads 20, because too little is under way at once. So far only measured on one machine, without a real network.
-- **Done when:** at least 80 MB/s in both directions, measured at 1 ms and at 50 ms (`LINE=800mbit`, `speed_of_a_large_file`). Opening files and changes still don't wait for it (`waiting_for_a_busy_line`).
-
 ### 85. Download only changed parts of large files
 
 - **Why:** uploads already do. After a small change elsewhere, a movie or disk image that is here completely is fetched again when it is read: at 1 MB/s, 17 minutes for 1 GB.
 - **Done when:** parts that an older version on this device already has aren't fetched, every part is still checked, and a damaged old version does no harm.
 
-### 25. List and restore old versions and deleted files
+### 88. Storing changes can still hold up everyone, rarely
 
-- **Why:** the server remembers every state with its device and time, but nobody can get at them without reading its database by hand. Cleaning up (26) needs it first. A comfortable way for users can wait.
-- **Done when:** a command for the admin lists the versions of a file and the deleted files of a folder, with device and time, and brings one back as a normal new change that reaches all devices. Nothing is overwritten by it.
+- **Why:** the server writes to its database with the lock, and ext4 sometimes makes a write wait for a sync: once 0.6 s in thousands of openings on a simulated hard disk. Emptying the database's journal, once it has 32 MB, also happens with the lock. By my estimate that is every thousand saves or so, and could take a second or more.
+- **Done when:** it is measured how often and how long others wait, also while the journal is emptied. If it is more than 0.2 s, reading no longer waits for writing, e.g. with a second connection only for reading.
+
+### 84. Smaller pieces over very slow connections
+
+- **Why:** everything waits for the part under way, 256 KB. At 10 KB/s that is 25 s, and opening a file beside a movie takes 27 s, even longer than before number 14 (18 s).
+- **Done when:** at 10 KB/s, opening a small file beside a transfer takes at most a few seconds (`LINE=80kbit`, `waiting_for_a_busy_line`), and nothing gets slower elsewhere.
 
 ## Later
 
@@ -51,7 +51,6 @@ Nothing in progress.
 
 - **19. Instant moving and copying inside the folder.** Moving already is, except between shared folders later. Copies could reuse the content instead of reading and storing it again.
 - **83. Priorities between devices.** Each client only orders its own transfers. If one downloads something large, others still wait behind it on the server's 1 MB/s. The server would have to answer small requests first.
-- **84. Smaller pieces over very slow connections.** Everything waits for the part under way, 256 KB. At 10 KB/s that is 25 s, and opening a file beside a movie takes 27 s, even longer than before number 14 (18 s). Probably rare.
 - **76. Deleted files are still uploaded** if their upload has begun while they were open. Nothing is wrong afterwards, but for a large file it wastes time and space.
 - **78. Fast `fsync` without instant copies.** On ext4, the first write after an `fsync` still copies the whole file (see `design.md`, section 3.3). With 1 GB, that takes about as long as writing it.
 - **21. Config file and proper command line**, e.g. with `clap`.
@@ -62,6 +61,7 @@ Nothing in progress.
 - **23. Users and permissions.** Currently every device sees and may change everything. Knowing a checksum must neither reveal that some content exists nor give access to it, also not through `Offer`, `Create` and `SetContent`.
 - **24. Share folders** with chosen users, without an admin.
 - **66. Trash.** Deleting in GNOME Files moves files into a folder `.Trash-1000` at the top, which is uploaded like any other. Others must not see it, and moving something there out of a shared folder must delete it for everyone.
+- **25. List and restore old versions, only for the admin.** Needed before 26: what can't be listed can't be checked before it is deleted. Daniel has decided that users don't need access to old versions for now.
 - **26. Clean up unused content on the server.** Dangerous, see `design.md`, section 6. Until then, nothing is deleted. Needs number 25 first: what can't be listed can't be checked before it is deleted.
 - **27. Storage limits per user.** Also for unfinished uploads: a client can fill the server's disk today.
 - **28. Readable folder tree** for recovery without our software.
@@ -83,7 +83,6 @@ Nothing in progress.
 
 ### Any time
 
-- **88. Storing changes can still hold up everyone, rarely.** The server writes to its database with the lock, and ext4 sometimes makes a write wait for a sync: once 0.6 s in thousands of openings on a simulated hard disk. Emptying the database's journal, once it has 32 MB, also happens with the lock. By my estimate that is every thousand saves or so, and could take a second or more. Measure first. A second connection only for reading might solve both.
 - **58. A full disk on the server** makes it forget which parts of all unfinished uploads it has, so they start again. Nothing is lost.
 - **59. Old answers are never removed.** The server keeps its answer to every change, to recognize repeated ones. Clients could say which they no longer need.
 - **61. Btrfs makes mistakes after a power cut**, both rarely. In about 1 of 300 test runs with many cuts each, it could not be mounted (`failed to recover log trees`, `Object already exists`). In others, it gave the name of one file to another. The client notices wrong names in its cache and fetches those files again. On GitHub, `SYSTEM=btrfs SEED=74 just power` showed the first one (Ubuntu 26.04). Find out whether these are known bugs, report them with a small example otherwise, and decide which file system to recommend for laptops.

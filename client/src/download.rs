@@ -2,6 +2,7 @@
 
 use crate::cache::LEFT_BY_DOWNLOADS;
 use crate::files::{Shared, State, errno};
+use crate::line::MOST;
 use fuser::Errno;
 use holdall_core::parts::{PART, Parts, PartsDisk, count, is_part, save, save_and_free};
 use holdall_core::protocol::{Content, NodeId, ReadRequest};
@@ -17,10 +18,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::thread;
 
-/// Parts fetched ahead when a program reads without skipping.
-const MAX_AHEAD: u64 = 8;
-/// Parts fetched at once when the whole content is needed.
-const AT_ONCE: usize = 4;
+/// Parts fetched ahead when a program reads without skipping: a few times as many
+/// as the connection takes at once. Programs read in order, so a single late one
+/// stops them, and meanwhile there must be enough to do.
+const AHEAD: u64 = 4;
+/// At least on slow connections. A jump makes them useless.
+const FEW_AHEAD: u64 = 8;
 
 pub struct Download {
     pub content: Content,
@@ -42,6 +45,8 @@ struct Progress {
     loading: BTreeSet<u64>,
     /// Those of them that a program waits for by now.
     awaited: BTreeSet<u64>,
+    /// To be fetched ahead, but nobody has begun yet.
+    queued: BTreeSet<u64>,
     /// Missing parts whose space may be in use after a failed write. ext4 never
     /// makes such space readable, even if writing it again succeeds.
     spoiled: BTreeSet<u64>,
@@ -61,25 +66,29 @@ impl Progress {
     fn unwanted(&self, count: usize) -> Vec<u64> {
         let at = self.last.unwrap_or(0);
         let behind = 1..at.saturating_sub(1);
-        let ahead = (at + MAX_AHEAD + 1..self.parts.count()).rev();
+        let ahead = (at + self.ahead.max(FEW_AHEAD) + 1..self.parts.count()).rev();
         // Opening needs the first part.
         behind.chain(ahead).filter(|p| self.parts.has(*p)).take(count).collect()
     }
 
     /// A program reads these parts now. Returns what to fetch besides the first
-    /// one: the others, and what it may need next.
-    fn note_read(&mut self, first: u64, last: u64) -> Vec<u64> {
-        // The kernel may ask for neighbouring parts in any order.
-        let before = self.last.filter(|l| first + 1 >= *l && first <= l + 1);
+    /// one: the others, and what it may need next, which is at most `most`.
+    fn note_read(&mut self, first: u64, last: u64, most: u64) -> Vec<u64> {
+        // The kernel may ask for neighbouring parts in any order, 1 MB at once.
+        let before = self.last.filter(|l| first + FEW_AHEAD >= *l && first <= l + 1);
         match before {
-            Some(l) if last > l => self.ahead = (self.ahead * 2).clamp(1, MAX_AHEAD),
+            Some(l) if last > l => self.ahead = (self.ahead * 2).clamp(1, most),
             Some(_) => {}
-            None => self.ahead = 0,
+            None => {
+                self.ahead = 0;
+                self.queued.clear();
+            }
         }
         let newest = before.map_or(last, |l| l.max(last));
         self.last = Some(newest);
         let next = newest + 1..(newest + 1 + self.ahead).min(self.parts.count());
-        (first + 1..=last).chain(next).filter(|p| !self.parts.has(*p) && !self.loading.contains(p)).collect()
+        let wanted = (first + 1..=last).chain(next).filter(|p| !self.parts.has(*p) && !self.loading.contains(p));
+        wanted.filter(|p| self.queued.insert(*p)).collect()
     }
 }
 
@@ -226,6 +235,7 @@ impl State {
             parts,
             loading: BTreeSet::new(),
             awaited: BTreeSet::new(),
+            queued: BTreeSet::new(),
             spoiled: if resumed { missing.iter().copied().collect() } else { BTreeSet::new() },
             failed_syncs: 0,
             last: None,
@@ -335,8 +345,9 @@ impl Shared {
             }
         };
         download.progress().whole += 1;
+        let at_once = end.min(MOST as u64);
         let fetched = thread::scope(|scope| {
-            let workers: Vec<_> = (0..AT_ONCE).map(|_| scope.spawn(work)).collect();
+            let workers: Vec<_> = (0..at_once).map(|_| scope.spawn(work)).collect();
             workers.into_iter().try_for_each(|w| w.join().expect("fetching has crashed"))
         });
         download.progress().whole -= 1;
@@ -363,19 +374,16 @@ impl Shared {
         Ok(())
     }
 
-    pub fn read(self: &Arc<Self>, download: &Arc<Download>, offset: u64, size: usize) -> Result<Vec<u8>, Errno> {
+    pub fn read(&self, download: &Arc<Download>, offset: u64, size: usize) -> Result<Vec<u8>, Errno> {
         let end = (offset + size as u64).min(download.content.size);
         if offset >= end {
             return Ok(Vec::new());
         }
         let (first, last) = (offset / PART, (end - 1) / PART);
-        let next = download.progress().note_read(first, last);
+        let most = (self.remote.reads() as u64 * AHEAD).max(FEW_AHEAD);
         // The kernel asks for up to 1 MB. One part after the other would take long.
-        for part in next {
-            let (shared, download) = (self.clone(), download.clone());
-            // If this fails, reading the part tries again and reports it.
-            thread::spawn(move || shared.need(&download, part, false));
-        }
+        let next = download.progress().note_read(first, last, most);
+        next.into_iter().for_each(|part| self.ahead.add((download.clone(), part)));
         let _reading = download.hold(first..=last, |part| self.need(download, part, true)).map_err(|e| {
             eprintln!("download failed: {e}");
             errno(e)
@@ -383,6 +391,23 @@ impl Shared {
         let mut bytes = vec![0; (end - offset) as usize];
         download.file.read_exact_at(&mut bytes, offset).map_err(errno)?;
         Ok(bytes)
+    }
+
+    pub(crate) fn read_ahead_in_background(self: &Arc<Self>) {
+        for _ in 0..MOST {
+            let shared = self.clone();
+            thread::spawn(move || {
+                while !shared.ended.load(Ordering::Relaxed) {
+                    let (download, part) = shared.ahead.next();
+                    // After a jump, it isn't needed any more.
+                    let is_needed = download.progress().queued.remove(&part);
+                    if is_needed && let Err(e) = shared.need(&download, part, false) {
+                        // Reading the part tries again and reports it.
+                        drop(e);
+                    }
+                }
+            });
+        }
     }
 
     /// Remembers which parts have arrived, so a restart can go on from there.
@@ -407,7 +432,7 @@ mod tests {
     use std::io::Read;
     use std::net::{TcpListener, TcpStream};
     use std::sync::mpsc::{Receiver, channel};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     const COUNT: u64 = 40;
 
@@ -426,6 +451,7 @@ mod tests {
             parts,
             loading: BTreeSet::new(),
             awaited: BTreeSet::new(),
+            queued: BTreeSet::new(),
             spoiled: BTreeSet::new(),
             failed_syncs: 0,
             last: Some(15),
@@ -532,13 +558,27 @@ mod tests {
         let mut progress = download.progress();
         // After a jump, nobody knows what comes next. The first one is fetched by
         // whoever reads it.
-        assert_eq!(progress.note_read(20, 23), [21, 22, 23]);
-        assert_eq!(progress.note_read(24, 27), [25, 26, 27, 28]);
+        assert_eq!(progress.note_read(20, 23, 8), [21, 22, 23]);
+        assert_eq!(progress.note_read(24, 27, 8), [25, 26, 27, 28]);
+        assert_eq!(progress.note_read(24, 27, 8), [0; 0], "these are queued");
+        assert_eq!(progress.note_read(20, 23, 8), [0; 0], "only late");
+        assert_eq!(progress.queued.len(), 7);
         progress.loading.extend([29, 31]);
         progress.parts.add(30);
-        assert_eq!(progress.note_read(28, 31), [32, 33]);
-        assert_eq!(progress.note_read(36, 39), [37, 38, 39], "a jump");
-        assert_eq!(progress.note_read(2, 3), [0; 0], "these are here");
+        assert_eq!(progress.note_read(28, 31, 8), [32, 33]);
+        assert_eq!(progress.note_read(36, 39, 8), [37, 38, 39], "a jump");
+        assert_eq!(progress.queued, [37, 38, 39].into(), "the others aren't needed any more");
+        assert_eq!(progress.note_read(10, 11, 8), [0; 0], "a jump back");
+        assert!(progress.queued.is_empty());
+        assert_eq!(progress.note_read(2, 3, 8), [0; 0], "these are here");
+
+        // As far ahead as the connection can use.
+        (0..COUNT).for_each(|p| progress.parts.remove(p));
+        progress.loading.clear();
+        assert_eq!(progress.note_read(10, 10, 4), [0; 0]);
+        let mut read = |part| progress.note_read(part, part, 4);
+        assert_eq!([11, 12, 13, 14].map(|p| read(p).len()), [1, 2, 3, 1]);
+        assert_eq!(progress.ahead, 4);
     }
 
     /// The kernel asks for up to 1 MB. Over a bad connection, one part after the
@@ -546,6 +586,7 @@ mod tests {
     #[test]
     fn a_program_does_not_wait_for_one_part_after_the_other() {
         let (folder, shared, requests) = silent_server("together");
+        shared.read_ahead_in_background();
         let download = Arc::new(download("read-together"));
         let mut waiting = Vec::new();
         thread::scope(|scope| {
@@ -553,12 +594,36 @@ mod tests {
             for _ in 0..2 {
                 waiting.push(requests.recv_timeout(Duration::from_secs(10)).expect("waits for the first one"));
             }
+            // The one the program waits for goes even if two others were faster.
+            waiting.extend(requests.recv_timeout(Duration::from_millis(200)));
             // The others wait in the queue, so that they don't hold up other files.
             assert!(requests.recv_timeout(Duration::from_millis(200)).is_err());
             assert!(!reading.is_finished());
             refuse_all(waiting, requests);
             assert!(reading.join().unwrap().is_err());
         });
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// One late part stops a program, and then the connection would be idle.
+    #[test]
+    fn faster_connections_are_read_further_ahead() {
+        let (folder, shared, _requests) = silent_server("far");
+        let ahead = || {
+            let download = Arc::new(download("read-far"));
+            (0..COUNT).for_each(|p| download.progress().parts.add(p));
+            (0..20).for_each(|p| drop(shared.read(&download, p * PART, 1).unwrap()));
+            download.progress().ahead
+        };
+        assert_eq!(ahead(), FEW_AHEAD);
+        // Everything arrives quickly.
+        let places: Vec<_> = (0..5).map(|_| shared.remote.line.enter(|| true)).collect();
+        for _ in 0..3 {
+            shared.remote.line.measured(Instant::now(), Duration::from_millis(1));
+            shared.remote.line.succeeded();
+        }
+        drop(places);
+        assert_eq!((shared.remote.reads(), ahead()), (5, 5 * AHEAD));
         fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -596,6 +661,21 @@ mod tests {
         });
         assert!(download.progress().awaited.is_empty());
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Otherwise they would be fetched twice.
+    #[test]
+    fn what_is_read_next_is_dropped_last() {
+        let download = download("unwanted");
+        let mut progress = download.progress();
+        (0..COUNT).for_each(|p| progress.parts.add(p));
+        progress.last = Some(10);
+        let far = |from: u64| (1..9).chain((from..COUNT).rev()).collect::<Vec<_>>();
+        for (ahead, from) in [(0, 10 + FEW_AHEAD + 1), (20, 31)] {
+            progress.ahead = ahead;
+            assert_eq!(progress.unwanted(COUNT as usize), far(from));
+        }
+        assert_eq!(progress.unwanted(2), [1, 2]);
     }
 
     #[test]

@@ -87,7 +87,7 @@ pub struct Remote {
     runtime: Runtime,
     network: Network,
     /// Files being read.
-    line: Line,
+    pub(crate) line: Line,
     /// Files being sent.
     pub(crate) uploads: Line,
     /// Parts of files on their way, in both directions.
@@ -298,6 +298,11 @@ impl Remote {
         };
         self.line.succeeded();
         postcard::from_bytes(&answer).map_err(|e| e.to_string())
+    }
+
+    /// How many parts the connection takes at once.
+    pub(crate) fn reads(&self) -> usize {
+        self.line.size()
     }
 
     /// A program has begun to wait for a part that is already asked for.

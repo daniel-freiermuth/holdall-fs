@@ -3052,7 +3052,9 @@ fn a_new_network_behind_a_reverse_proxy_is_used_at_once() {
     }
     let mut world = World::new("networks");
     let writer = world.start("writer");
-    let movie = noise(1, 60_000_000);
+    // More than what is read ahead has to come over each new network.
+    const MORE: usize = 35_000_000;
+    let movie = noise(1, 220_000_000);
     fs::write(writer.join("movie"), &movie).unwrap();
     world.wait_until_safe("writer");
     world.network = Some(Elsewhere::new());
@@ -3087,7 +3089,7 @@ fn a_new_network_behind_a_reverse_proxy_is_used_at_once() {
     };
     for n in 0..3 {
         change();
-        slowest[0] = slowest[0].max(play(10_000_000));
+        slowest[0] = slowest[0].max(play(MORE));
         change();
         let start = Instant::now();
         fs::write(writer.join(format!("news {n}")), "new").unwrap();
@@ -3101,7 +3103,7 @@ fn a_new_network_behind_a_reverse_proxy_is_used_at_once() {
     // A tunnel: longer than any attempt to connect takes, but not for ever.
     network.leave();
     std::thread::scope(|scope| {
-        let playing = scope.spawn(|| play(10_000_000));
+        let playing = scope.spawn(|| play(MORE));
         sleep(Duration::from_secs(15));
         assert!(!playing.is_finished(), "nobody waits for the connection");
         let back = Instant::now();
@@ -3114,15 +3116,15 @@ fn a_new_network_behind_a_reverse_proxy_is_used_at_once() {
     network.leave();
     let start = Instant::now();
     let far = File::open(reader.join("movie")).unwrap();
-    assert!(far.read_exact_at(&mut [0], 59_000_000).is_err(), "there is no connection");
+    assert!(far.read_exact_at(&mut [0], 219_000_000).is_err(), "there is no connection");
     let waited = start.elapsed().as_secs_f64();
     assert!((20.0..45.0).contains(&waited), "failed after {waited} s");
     // Now everybody knows, so a folder with many files doesn't take for ever.
     let start = Instant::now();
-    assert!(far.read_exact_at(&mut [0], 55_000_000).is_err());
+    assert!(far.read_exact_at(&mut [0], 210_000_000).is_err());
     assert!(start.elapsed() < Duration::from_secs(10), "waits again although it has been offline for long");
     network.join(9);
-    wait("the connection", || far.read_exact_at(&mut [0], 55_000_000).is_ok());
+    wait("the connection", || far.read_exact_at(&mut [0], 210_000_000).is_ok());
 }
 
 /// An internet connection to the server, for clients that use port 7171.
@@ -3141,6 +3143,10 @@ impl BadLine {
                 let client = client.unwrap();
                 let Ok(server) = TcpStream::connect("127.0.0.1:7070") else { continue };
                 all.lock().unwrap().push(client.try_clone().unwrap());
+                // Like a router, it holds nothing back. Otherwise each part would take
+                // another round trip that no real connection has.
+                client.set_nodelay(true).unwrap();
+                server.set_nodelay(true).unwrap();
                 for (from, to) in [(&client, &server), (&server, &client)] {
                     let (from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
                     std::thread::spawn(move || {
@@ -3293,11 +3299,15 @@ fn lost_packets_do_not_slow_uploads_down() {
 }
 
 /// A connection for measurements. `LINE=80kbit` is 10 KB/s, `LOSS=2` loses 2%
-/// of the packets.
+/// of the packets, and `DELAY=0.5` takes 1 ms there and back instead of 50.
 fn line_to_measure() -> (String, String) {
     let rate = std::env::var("LINE").unwrap_or("8mbit".into());
     let loss = std::env::var("LOSS").unwrap_or("0".into());
-    let line = format!("delay 25ms loss {loss}% rate {rate}");
+    let delay = std::env::var("DELAY").unwrap_or("25".into());
+    // Usually 1000 packets fit in, including those on their way. At 100 MB/s, more
+    // than that are on their way, and a real line wouldn't lose them.
+    let limit = if rate == "800mbit" { 5000 } else { 1000 };
+    let line = format!("delay {delay}ms loss {loss}% rate {rate} limit {limit}");
     (rate, line)
 }
 
@@ -3309,7 +3319,11 @@ fn waiting_for_a_busy_line() {
         return;
     }
     let (rate, line) = line_to_measure();
-    let (large, times, rest) = if rate == "8mbit" { (60 * MB, 8, 700) } else { (6 * MB, 4, 9000) };
+    let (large, times, rest) = match rate.as_str() {
+        "8mbit" => (60 * MB, 8, 700),
+        "800mbit" => (1000 * MB, 8, 700),
+        _ => (6 * MB, 4, 9000),
+    };
     let _bad = BadLine::new(u64::MAX);
     degrade_line("delay 0ms");
     println!("{rate:<12} {:>20} {:>20} {:>20}", "opening a file", "change arrives", "change leaves");
@@ -3338,6 +3352,8 @@ fn speed_of_a_large_file() {
         "800mbit" => 400 * MB,
         _ => MB,
     };
+    // A larger one shows the lasting speed, without the start and the checks.
+    let size = std::env::var("SIZE").map_or(size, |megabytes| megabytes.parse::<usize>().unwrap() * MB);
     for up in [false, true] {
         change_line("delay 0ms rate 10gbit");
         let mut world = World::new("busy-line");
@@ -3348,13 +3364,24 @@ fn speed_of_a_large_file() {
         let (from, to) = if up { (&road, &home) } else { (&home, &road) };
         let start = Instant::now();
         fs::write(from.join("file"), noise(3, size)).unwrap();
+        let written = start.elapsed();
         while !to.join("file").exists() {
             assert!(start.elapsed() < Duration::from_mins(15), "{}", world.status("road"));
             sleep(Duration::from_millis(5));
         }
+        let arrived = start.elapsed();
         assert_eq!(fs::read(to.join("file")).unwrap().len(), size);
-        let speed = size as f64 / start.elapsed().as_secs_f64() / 1000.0;
-        println!("{}: {speed:.0} KB/s", if up { "uploading" } else { "downloading" });
+        let all = start.elapsed();
+        // Only one of these steps uses the slow connection.
+        let sending = if up { arrived.saturating_sub(written) } else { all.saturating_sub(arrived) };
+        let speed = |time: Duration| size as f64 / time.as_secs_f64() / 1000.0;
+        let name = if up { "uploading" } else { "downloading" };
+        println!(
+            "{name}: {:.0} KB/s, with everything {:.0} KB/s (written after {written:.1?}, there after {arrived:.1?}, \
+             read after {all:.1?})",
+            speed(sending),
+            speed(all)
+        );
     }
 }
 

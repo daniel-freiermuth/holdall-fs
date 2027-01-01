@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 /// Parts of files under way at once, unless programs wait for more. TCP takes
 /// every lost packet for a jam, and the connection slows down; the others go on.
-pub(crate) const MOST: usize = 8;
+/// Enough for 100 MB/s with 50 ms there and back.
+pub(crate) const MOST: usize = 24;
 const FIRST_READS: usize = 2;
 /// At 10 KB/s, even a single part takes 25 s.
 const FIRST_UPLOADS: usize = 1;
@@ -274,11 +275,12 @@ mod tests {
         assert_eq!(answered(3, 199), 4);
         assert_eq!(answered(4, 200), 4, "long enough");
         assert_eq!(answered(4, 350), 4, "not too long yet");
-        for _ in 0..10 {
-            answered(8, 50);
+        for _ in 0..MOST {
+            answered(MOST, 50);
         }
-        assert_eq!(answered(8, 50), MOST);
-        assert_eq!([0; 6].map(|_| answered(8, 351)), [6, 4, 3, 2, 1, 1]);
+        assert_eq!(answered(MOST, 50), MOST);
+        let shorter = [0; 11].map(|_| answered(MOST, 351));
+        assert_eq!(shorter, [18, 13, 9, 6, 4, 3, 2, 1, 1, 1, 1]);
 
         // Requests from before have met the longer queue.
         let sent = Instant::now();
