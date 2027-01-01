@@ -993,7 +993,11 @@ impl<D: ClientDisk> Client<D> {
         // What a restored server lacks may be the work of others.
         let recovered = handle.history != self.histories;
         if unseen && (absorbed || recovered) {
+            // The record may still contain a place that isn't meant any more.
+            let (view, _) = self.view(id, self.synced(id)).expect("`record` has found it");
             let ours = Record {
+                parent: view.parent,
+                name: view.name,
                 content: Some(hash),
                 attributes,
                 unsynced: true,

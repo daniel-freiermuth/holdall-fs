@@ -30,11 +30,6 @@ Nothing in progress.
 
 ## Next
 
-### 90. After a restore, a file can be refused because its folder is missing
-
-- **Why:** with several devices and a server restored again and again, a device sends a new file into a folder the server doesn't know. The server refuses it ("the server doesn't know this file"). Nothing is lost, but it is only on this device until the user does something. Found by the nightly run of 2027-01-01, once in more than a million runs: `SEED=18216564 cargo test --release -p holdall-simulator --test restore several`.
-- **Done when:** the cause is found, an exact test fails without the fix, and millions of runs pass.
-
 ### 91. A movie sometimes stands still for a minute after the network has changed
 
 - **Why:** `works_behind_a_reverse_proxy` cuts all connections without a sign. Playing usually goes on after 7 s. On GitHub it took 67 s in 1 of 96 runs before number 82, and 67 and 127 s in 2 of 96 after it. That is the time limit of a request (`TIMEOUT`, 60 s), once or twice, so something isn't noticed by TCP. Never seen in 160 runs here, also not with few processors. The workflow Repeat with the filter `works_behind_a_reverse` shows it.

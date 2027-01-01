@@ -1,0 +1,19 @@
+Test: simulator --test client
+
+A file was moved, deleted and saved again by two programs. The separate version of the
+second one goes where the first move was meant to, perhaps into a folder that is gone.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -994,10 +994,8 @@
+         let recovered = handle.history != self.histories;
+         if unseen && (absorbed || recovered) {
+             // The record may still contain a place that isn't meant any more.
+-            let (view, _) = self.view(id, self.synced(id)).expect("`record` has found it");
++            
+             let ours = Record {
+-                parent: view.parent,
+-                name: view.name,
+                 content: Some(hash),
+                 attributes,
+                 unsynced: true,

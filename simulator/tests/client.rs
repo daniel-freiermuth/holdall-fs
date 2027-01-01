@@ -383,6 +383,30 @@ fn other_conflict_copies_do_not_count_as_ours() {
     }
 }
 
+/// Deleting a file also takes back where the user had moved it. The folder may be
+/// gone as well, and then the server refused the new file.
+#[test]
+fn a_separate_version_is_where_the_file_was() {
+    let (mut client, _) = Client::start(SimDisk::default(), 1, Limits::default()).unwrap();
+    client.handle(feed(0, 1, vec![file_1()])).unwrap();
+    let programs = [client.open(id(1)).unwrap(), client.open(id(1)).unwrap()];
+    client.server_restored(&[]).unwrap();
+    client.handle(feed(0, 1, vec![file_1()])).unwrap();
+    client.finish_recovery(&BTreeMap::new()).unwrap();
+
+    let folder = client.create_folder(ROOT, "folder", Attributes::default()).unwrap();
+    client.rename(id(1), folder, "moved").unwrap();
+    client.remove(id(1)).unwrap();
+    client.remove(folder).unwrap();
+    let [first, second] = programs;
+    assert_eq!(client.close(first, b"first".into(), CHANGED), Ok(id(1)));
+    let other = client.close(second, b"second".into(), CHANGED).unwrap();
+    let place = |id| client.get(id).map(|v| (v.parent, v.name));
+    assert_ne!(other, id(1), "replaced a version that it hasn't seen");
+    assert_eq!(place(id(1)), Some((ROOT, "File 1".into())));
+    assert_eq!(place(other), place(id(1)));
+}
+
 /// The only change in the next messages.
 fn sent(client: &mut Client<SimDisk<ClientTables>>) -> Option<Change> {
     client.poll().unwrap().into_iter().find_map(|request| match request {
