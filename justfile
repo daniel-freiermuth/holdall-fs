@@ -7,6 +7,7 @@ check: format lint dependencies planted-fit test
 
 format:
     cargo fmt --check
+    cargo fmt --check --manifest-path fuzz/Cargo.toml
 
 lint:
     cargo clippy --workspace --all-targets --quiet -- -D warnings
@@ -27,6 +28,24 @@ simulate seeds="100000" real="50":
 # processors. After a failure in the simulator, e.g. `just shortest several`.
 shortest test seeds="100000":
     SEARCH=1 SEEDS={{ seeds }} cargo test --release -p holdall-simulator --no-fail-fast {{ test }} -- --nocapture
+
+# Only the fuzzer needs it, not our programs.
+nightly := "nightly-2026-11-30"
+
+# Tries bytes that reach new code, on all processors: `message_to_server`,
+# `answer_to_client`, `hostile_client` or `hostile_server`. Needs `cargo-fuzz`. What
+# it finds is in `fuzz/artifacts`; copy it to `fuzz/found/<target>`, then
+# `what_the_fuzzer_has_found_stays_fixed` repeats it.
+fuzz target seconds="60":
+    mkdir -p fuzz/corpus/{{ target }} fuzz/found/{{ target }}
+    # Long inputs from the start: guidance alone takes very long to get beyond the
+    # first few steps. Mistakes that it then found in seconds took minutes or longer.
+    [ -n "$(ls fuzz/corpus/{{ target }})" ] || for i in $(seq 300); do \
+        head --bytes=1500 /dev/urandom > fuzz/corpus/{{ target }}/$i; done
+    # The target has to be named: otherwise it is the one `cargo-fuzz` was built for.
+    cargo +{{ nightly }} fuzz run --sanitizer none --target {{ arch() }}-unknown-linux-gnu --target-dir target/fuzz {{ target }} \
+        fuzz/corpus/{{ target }} fuzz/found/{{ target }} -- \
+        -max_total_time={{ seconds }} -max_len=4096 -len_control=0 -timeout=10 -rss_limit_mb=2048 -fork={{ num_cpus() }}
 
 # Finds tests that only fail sometimes, and shows whether one is reliable now,
 # e.g. `just repeat 50 cache`. On GitHub: the workflow "Repeat".

@@ -104,6 +104,7 @@ cargo install --locked cargo-nextest cargo-deny cargo-mutants cargo-llvm-cov
 | `just check` | Everything needed before a commit: format, lints, dependencies, all tests |
 | `just simulate` | Many random sequences with crashes and lost messages, after changes to `core` |
 | `just shortest <test>` | Looks for the shortest failing run of a simulation, which is the easiest to understand |
+| `just fuzz <target> <seconds>` | Looks for bytes that crash client or server, guided by the code they reach. Needs nightly Rust and `cargo-fuzz` |
 | `just repeat <times> <filter>` | Repeats tests to find those that only fail sometimes |
 | `just busy <test>` | The same with many copies at once, so that all processors are busy |
 | `just proxy` | The client with a real Caddy, wrong certificates and broken connections, after changes to the connection. Needs Caddy |

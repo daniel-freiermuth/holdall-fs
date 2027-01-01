@@ -1,0 +1,43 @@
+# Outside of the workspace: only the fuzzer needs nightly Rust and libFuzzer.
+[package]
+name = "holdall-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+holdall-simulator = { path = "../simulator" }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "message_to_server"
+path = "fuzz_targets/message_to_server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "answer_to_client"
+path = "fuzz_targets/answer_to_client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hostile_client"
+path = "fuzz_targets/hostile_client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hostile_server"
+path = "fuzz_targets/hostile_server.rs"
+test = false
+doc = false
+bench = false

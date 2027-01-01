@@ -30,11 +30,6 @@ Nothing in progress.
 
 ## Next
 
-### 54. Fuzzing guided by coverage
-
-- **Why:** our random tests don't know which inputs reach new code, so they can miss rare combinations. Worth it before milestone 3: then devices of other people talk to the server, and later strangers. Everything that reads foreign bytes counts.
-- **Done when:** `cargo-fuzz` runs every night on GitHub for bytes sent to the server, answers to the client (compressed lists are the most complicated format), and whole sequences of requests to the server's core, with the rules of `simulator/tests/hostile.rs`. What it finds becomes a normal test.
-
 ### 60. Full speed on a gigabit connection
 
 - **Why:** the requirements ask for at least 80 MB/s for large files. With 50 ms and 100 MB/s, downloads only reach about 17 MB/s and uploads 20, because too little is under way at once. So far only measured on one machine, without a real network.
@@ -44,6 +39,11 @@ Nothing in progress.
 
 - **Why:** uploads already do. After a small change elsewhere, a movie or disk image that is here completely is fetched again when it is read: at 1 MB/s, 17 minutes for 1 GB.
 - **Done when:** parts that an older version on this device already has aren't fetched, every part is still checked, and a damaged old version does no harm.
+
+### 25. List and restore old versions and deleted files
+
+- **Why:** the server remembers every state with its device and time, but nobody can get at them without reading its database by hand. Cleaning up (26) needs it first. A comfortable way for users can wait.
+- **Done when:** a command for the admin lists the versions of a file and the deleted files of a folder, with device and time, and brings one back as a normal new change that reaches all devices. Nothing is overwritten by it.
 
 ## Later
 
@@ -115,7 +115,6 @@ Nothing in progress.
 - **92. HTTP/3** instead of several connections with HTTP/1.1. It runs in the program instead of the system, so uploads could use BBR without root, and a connection can survive a change of network. By itself it doesn't help against lost packets: all streams share one speed limit, and with Cubic every loss lowers it. Costs: a younger library, and HTTP/1.1 is still needed where UDP is blocked. Uploads are already close to the full speed, so it needs another reason, e.g. a phone app. Measure through Caddy first, as for HTTP/2 (`design.md`, section 5).
 - **48. Other storage than a local disk**, e.g. S3. The core already reaches storage only through an interface; the server's content files don't yet. Needs a reason first.
 - **80. A folder for Windows or macOS.** `core` and most of the client don't depend on Linux; the folder itself does (FUSE), and so do instant copies and noticing new networks. First find out what each system offers for files that are downloaded when opened.
-- **25. List and restore old versions and deleted files.** The server remembers every state with its device and time, but nobody can get at them without reading its database by hand. A command for the admin would be a small first step; the comfortable way for users can wait.
 - **41. Per-folder cache rules**, e.g. "remove movies after one day".
 
 ## Questions for Daniel

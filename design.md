@@ -766,10 +766,23 @@ The last command repeats one run of the test whose name contains `three`, and pr
 Three more simulations work the same way:
 
 - **A server that is restored from a backup** (`restore.rs`), again and again at any moment, with lost messages, crashes, power cuts, open files and caches that lose content. With one device, everything must be exactly as the user left it. With several, nothing may be lost that nobody has replaced. The rarest mistake here showed once in two million runs, so for changes in this area, run many.
-- **A hostile client.**
+- **A hostile client** sends anything it likes. All rules of the server still hold, and an honest client beside it can go on.
+- **A hostile server** answers anything it likes, e.g. because somebody has taken it over. It can show wrong lists, but not crash or hang the client, and not make it delete the only copy of what was saved here. Whoever confirms an upload and then loses it can't be helped: after that, the client doesn't keep the content.
 - **Partly downloaded files.**
 
 `server.rs`, `client.rs` and the end of `restore.rs` add exact examples for what random runs rarely reach.
+
+**A fuzzer looks for what chance misses** (`just fuzz`, `fuzz/`). It changes bytes and keeps what reaches new code. Our tests only roll dice and don't know which runs were special. There are four targets:
+
+| Target | The bytes are |
+|---|---|
+| `message_to_server` | A message, which a server with some files then handles |
+| `answer_to_client` | An answer, for a client with a new folder and file that are on their way. Includes the compressed lists |
+| `hostile_client`, `hostile_server` | The dice for the two simulations above: each byte decides one thing |
+
+Not included: decompressing (zstd's own job, and limited to 256 MB), the small headers of a request, and everything outside of `core`.
+
+What it finds goes to `fuzz/found`, and a normal test repeats it every time. The fuzzer needs nightly Rust, so its crate is outside of our workspace. Our programs don't contain any of it.
 
 **What it can't show:** mistakes outside of `core`, such as in SQLite, the file system or the Linux folder. Real processes and the virtual machine are there for that. It also only finds what it checks and what its users do.
 
@@ -785,7 +798,8 @@ Three more simulations work the same way:
 
 **The border between the levels is the protocol.** Level 3 is only possible because of these rules:
 
-- **The server trusts no client.** Whatever arrives, all its rules still hold, nobody else is affected and it keeps running. Two tests send it arbitrary nonsense, one directly and one over the network.
+- **The server trusts no client.** Whatever arrives, all its rules still hold, nobody else is affected and it keeps running. Two tests send it arbitrary nonsense, one directly and one over the network, and a fuzzer looks for more.
+- **The client doesn't trust the server with what it can't have back.** An entry that can't exist is refused when it is read: a folder with content, a file without, a name like `..` or `a/b`. The same goes for answers that don't fit the question, files that become folders, and numbers that this device hasn't used yet. Before, a hostile server could make the client delete the only copy of a file, or hang.
 - **Clients can only add.** Nothing a client sends removes an old version. Deleting for good is a job of the server alone. Whatever an experimental client messes up can be undone.
 - **Every device has its own access**, which can be limited and withdrawn on its own.
 - **Parts of a lower level never run inside a higher one.** An experimental client is a separate program and shares only the message types.
@@ -814,7 +828,7 @@ Still missing for this: permissions per user or device, storage limits (both mil
 | Before every milestone | `just planted` with all known bugs. It also shows which test notices each one, so luck doesn't count |
 | Every push, on GitHub | `just check` and `just proxy` |
 | Every pull request, on GitHub | `just changes` as well: tests reach every changed line, and notice small mistakes in them. There is no percentage to reach: an exception needs a reason, for a line as a comment `// Untested: …` directly before it, for a mistake in `.cargo/mutants.toml` |
-| Every night, on GitHub | Millions of random runs with new numbers, the real programs, bad connections, power cuts, and newly known security problems of dependencies |
+| Every night, on GitHub | Millions of random runs with new numbers, 50 minutes of fuzzing for each target, the real programs, bad connections, power cuts, and newly known security problems of dependencies |
 | Every Saturday, on GitHub | `just planted` with all known bugs |
 | When a test fails sometimes, and after fixing it | `just repeat <times> <filter>`, or the workflow Repeat on 8 machines of GitHub. Its slower disks showed mistakes that never appeared here. `just busy <test>` runs many copies at once: with all processors busy, one mistake appeared in 31 of 48 runs, and in none of 10 without |
 | Now and then | `just coverage`: lines no test reaches. The workflow Mutants on GitHub: small mistakes in whole files, also in old lines |
