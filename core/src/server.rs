@@ -369,10 +369,25 @@ impl<D: ServerDisk> Server<D> {
         } else if envelope.reached.is_some_and(|p| !self.has_passed(p)) {
             let start = |(run, (run_id, seq)): (&u32, &(Id, Seq))| Position { run: *run, run_id: *run_id, seq: *seq };
             Some(Halt::ServerIsOlder(self.state.runs.iter().map(start).collect()))
-        } else if self.disk.lists().last_answer(device).is_some_and(|number| number >= envelope.next_change) {
+        } else if envelope.requests.iter().any(Self::is_in_order)
+            && self.disk.lists().last_answer(device).is_some_and(|number| number >= envelope.next_change)
+        {
             Some(Halt::ClientIsOlder)
         } else {
             None
+        }
+    }
+
+    /// Clients send these one after the other. Everything else goes beside them, so
+    /// changes may have overtaken it, and its `next_change` tells nothing.
+    fn is_in_order(request: &Request) -> bool {
+        match request {
+            Request::Feed { .. } | Request::Commit { .. } => true,
+            Request::Folder { .. }
+            | Request::Name { .. }
+            | Request::Offer { .. }
+            | Request::Part { .. }
+            | Request::Compare { .. } => false,
         }
     }
 

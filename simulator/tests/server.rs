@@ -257,9 +257,10 @@ fn sides_that_do_not_fit_together_stop() {
     let mut world = World::new();
     world.file(1, ROOT, "a", "a");
     let seq = world.server.state().seq;
-    let mut ask = |server, installation, seq, next_change| {
+    let feed = || Request::Feed { since: 0 };
+    let mut ask = |server, installation, seq, next_change, request: Request| {
         let reached = Some(Position { run: 1, run_id: RUN, seq });
-        let envelope = Envelope { installation, server, reached, next_change, requests: Vec::new() };
+        let envelope = Envelope { installation, server, reached, next_change, requests: vec![request] };
         match world.server.exchange(SERVER, true, 1, envelope).unwrap().content {
             Reply::Ok { server, .. } => {
                 assert_eq!(server, SERVER);
@@ -270,17 +271,32 @@ fn sides_that_do_not_fit_together_stop() {
     };
     let next = 2;
     // The first contact binds the device to this data folder.
-    assert_eq!(ask(None, CLIENT, seq, next), None);
-    assert_eq!(ask(None, [2; 16], seq, next), Some(Halt::OtherInstallation));
-    assert_eq!(ask(Some(SERVER), CLIENT, seq, next), None);
-    assert_eq!(ask(Some([8; 16]), CLIENT, seq, next), Some(Halt::OtherServer));
-    assert_eq!(ask(Some(SERVER), CLIENT, seq - 1, next), None);
+    assert_eq!(ask(None, CLIENT, seq, next, feed()), None);
+    assert_eq!(ask(None, [2; 16], seq, next, feed()), Some(Halt::OtherInstallation));
+    assert_eq!(ask(Some(SERVER), CLIENT, seq, next, feed()), None);
+    assert_eq!(ask(Some([8; 16]), CLIENT, seq, next, feed()), Some(Halt::OtherServer));
+    assert_eq!(ask(Some(SERVER), CLIENT, seq - 1, next, feed()), None);
     assert_eq!(
-        ask(Some(SERVER), CLIENT, seq + 1, next),
+        ask(Some(SERVER), CLIENT, seq + 1, next, feed()),
         Some(Halt::ServerIsOlder(vec![Position { run: 1, run_id: RUN, seq: 0 }]))
     );
-    assert_eq!(ask(Some(SERVER), CLIENT, seq, next - 1), Some(Halt::ClientIsOlder));
-    assert_eq!(ask(Some(SERVER), CLIENT, seq, next + 1), None);
+    assert_eq!(ask(Some(SERVER), CLIENT, seq, next - 1, feed()), Some(Halt::ClientIsOlder));
+    let commit = Request::Commit { changes: Vec::new() };
+    assert_eq!(ask(Some(SERVER), CLIENT, seq, next - 1, commit), Some(Halt::ClientIsOlder));
+
+    // Sent beside the changes, so the last one may have overtaken these.
+    let content = Content::of(b"text");
+    for request in [
+        Request::Folder { folder: ROOT, after: String::new() },
+        Request::Name { folder: ROOT, name: "a".into() },
+        Request::Offer { content },
+        Request::Part { content, offset: 0, bytes: b"text".into() },
+        Request::Compare { content, node: ROOT, first: 0, hashes: Vec::new() },
+    ] {
+        assert_eq!(ask(Some(SERVER), CLIENT, seq, next - 1, request.clone()), None, "{request:?}");
+        assert_eq!(ask(Some([8; 16]), CLIENT, seq, next - 1, request), Some(Halt::OtherServer));
+    }
+    assert_eq!(ask(Some(SERVER), CLIENT, seq, next + 1, feed()), None);
 }
 
 #[test]
