@@ -1,0 +1,16 @@
+Test: folder download::
+
+The kernel asks for up to 1 MB at once. The client fetches one part after the other, which
+is slow if packets get lost.
+
+--- a/client/src/download.rs
++++ b/client/src/download.rs
+@@ -79,7 +79,7 @@
+         let newest = before.map_or(last, |l| l.max(last));
+         self.last = Some(newest);
+         let next = newest + 1..(newest + 1 + self.ahead).min(self.parts.count());
+-        (first + 1..=last).chain(next).filter(|p| !self.parts.has(*p) && !self.loading.contains(p)).collect()
++        (first + 1..=first).chain(next).filter(|p| !self.parts.has(*p) && !self.loading.contains(p)).collect()
+     }
+ }
+ 

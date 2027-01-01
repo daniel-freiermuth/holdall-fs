@@ -8,7 +8,7 @@ use reqwest::{Client, RequestBuilder, StatusCode, Url};
 use std::error::Error;
 use std::io::{self, Read};
 use std::net::IpAddr;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::runtime::{self, Runtime};
 use tokio::sync::watch;
@@ -90,6 +90,10 @@ pub struct Remote {
     line: Line,
     /// Files being sent.
     pub(crate) uploads: Line,
+    /// Parts of files on their way, in both directions.
+    transfers: Mutex<usize>,
+    /// The first of them has begun.
+    busy: Condvar,
     /// Tells about every new network. Whoever waits for an answer gives up.
     networks: watch::Sender<()>,
     /// Without a connection: how long reading waits for one.
@@ -131,6 +135,8 @@ impl Remote {
             network: Network::new(),
             line: Line::for_reads(),
             uploads: Line::for_uploads(),
+            transfers: Mutex::new(0),
+            busy: Condvar::new(),
             networks: watch::Sender::new(()),
             // Nobody knows yet whether there is a connection at all.
             patient_until: Mutex::new(Some(Instant::now())),
@@ -211,7 +217,7 @@ impl Remote {
         let request = request.header(PROTOCOL_HEADER, PROTOCOL).body(body);
         let answer = self.runtime.block_on(async {
             tokio::select! {
-                answer = self.answer(request, used, sending, timeout, path == "read") => answer,
+                answer = self.answer(request, used, sending, timeout) => answer,
                 _ = network.changed() => Err(Failure { text: "the network has changed".into(), temporary: true }),
             }
         });
@@ -225,7 +231,6 @@ impl Remote {
         used: u64,
         sending: Duration,
         timeout: Duration,
-        reading: bool,
     ) -> Result<Vec<u8>, Failure> {
         let failed = |e: reqwest::Error| {
             if !e.is_connect() {
@@ -237,12 +242,8 @@ impl Remote {
             self.forget_connections(used);
             Failure { text: if self.hears() { BUSY } else { "the server doesn't answer" }.into(), temporary: true }
         };
-        let sent = Instant::now();
         let response = tokio::time::timeout(sending + timeout, request.send()).await;
         let mut response = response.map_err(too_long)?.map_err(failed)?;
-        if reading {
-            self.line.answered(sent, sent.elapsed());
-        }
         if let Some(server) = response.remote_addr() {
             self.network.reached(server);
         }
@@ -287,6 +288,7 @@ impl Remote {
     pub(crate) fn read(&self, request: ReadRequest, is_awaited: impl Fn() -> bool) -> Result<Part, String> {
         let body = postcard::to_stdvec(&request).map_err(|e| e.to_string())?;
         let _place = self.line.enter(is_awaited);
+        let _transfer = self.transfer();
         let mut retry = self.retry(FIRST_REST, LONGEST_REST);
         let answer = loop {
             match self.post("read", body.clone(), TIMEOUT) {
@@ -294,6 +296,7 @@ impl Remote {
                 answer => break answer.map_err(|e| e.text)?,
             }
         };
+        self.line.succeeded();
         postcard::from_bytes(&answer).map_err(|e| e.to_string())
     }
 
@@ -302,12 +305,23 @@ impl Remote {
         self.line.hurry();
     }
 
-    /// Finds out how long the queue in front of the connection is. While something
-    /// is sent, nobody tells how much of it has arrived.
-    pub(crate) fn measure_uploads(&self) {
+    /// Must be kept while parts of files are sent or received.
+    pub(crate) fn transfer(&self) -> Transfer<'_> {
+        *self.transfers.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.busy.notify_one();
+        Transfer(self)
+    }
+
+    /// Waits for the next transfer, and then finds out how long the queue in front of
+    /// the connection is. The transfers themselves don't tell: nobody knows how
+    /// much of a part has arrived, and a single lost packet delays it as well.
+    pub(crate) fn measure_queue(&self) {
+        let transfers = self.transfers.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(self.busy.wait_while(transfers, |count| *count == 0).unwrap_or_else(PoisonError::into_inner));
         let sent = Instant::now();
         // The server answers at once, because it has another number.
         if self.wait(Seq::MAX).is_ok() {
+            self.line.measured(sent, sent.elapsed());
             self.uploads.measured(sent, sent.elapsed());
         }
     }
@@ -317,6 +331,14 @@ impl Remote {
         let body = postcard::to_stdvec(&WaitRequest { known }).map_err(|e| e.to_string())?;
         let answer = self.post("wait", body, LONGEST_WAIT + NO_ANSWER).map_err(|e| e.text)?;
         postcard::from_bytes(&answer).map_err(|e| e.to_string())
+    }
+}
+
+pub(crate) struct Transfer<'a>(&'a Remote);
+
+impl Drop for Transfer<'_> {
+    fn drop(&mut self) {
+        *self.0.transfers.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
     }
 }
 
@@ -369,6 +391,41 @@ mod tests {
             thread::sleep(Duration::from_secs(5));
         });
         remote
+    }
+
+    /// What was on its way in one direction delays the other one, too.
+    #[test]
+    fn the_queue_is_measured_during_every_transfer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote = Remote::new(&format!("http://{}", listener.local_addr().unwrap()), "1:abc").unwrap();
+        thread::spawn(move || {
+            for client in listener.incoming() {
+                let mut client = client.unwrap();
+                let _ = client.read(&mut [0; 4096]);
+                let head = format!("HTTP/1.1 200 OK\r\n{PROTOCOL_HEADER}: {PROTOCOL}\r\nconnection: close\r\n");
+                let _ = client.write_all(format!("{head}content-length: 1\r\n\r\n\u{1}").as_bytes());
+            }
+        });
+        thread::scope(|scope| {
+            let measuring = scope.spawn(|| remote.measure_queue());
+            thread::sleep(Duration::from_millis(200));
+            assert!(!measuring.is_finished(), "nothing is sent, so this wastes the battery");
+            let transfer = remote.transfer();
+            measuring.join().unwrap();
+            drop(transfer);
+            let measuring = scope.spawn(|| remote.measure_queue());
+            thread::sleep(Duration::from_millis(200));
+            assert!(!measuring.is_finished(), "the transfer has ended");
+            drop(remote.transfer());
+            let _transfer = remote.transfer();
+            measuring.join().unwrap();
+        });
+        for line in [&remote.line, &remote.uploads] {
+            let before = line.size();
+            let _places: Vec<_> = (0..before).map(|_| line.enter(|| false)).collect();
+            line.succeeded();
+            assert_eq!(line.size(), before + 1, "it may have more now");
+        }
     }
 
     const LIMIT: Duration = Duration::from_millis(600);

@@ -71,7 +71,7 @@ files.example.com {
 
 Then use `--server https://files.example.com`. The client refuses `http://` except on the same machine, because others could read its token on the way.
 
-**Recommended on the server: BBR.** On connections that lose packets, e.g. mobile ones, downloads become about a third faster. It is a setting of Linux for the whole machine, and needs root:
+**Optional on the server: BBR.** It only helps on very bad connections: if 5% of the packets get lost, downloads become about 45% faster, with 2% only 6%. It is a setting of Linux for the whole machine, and needs root:
 
 ```sh
 echo tcp_bbr | sudo tee /etc/modules-load.d/bbr.conf

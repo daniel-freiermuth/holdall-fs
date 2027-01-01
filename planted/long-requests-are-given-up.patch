@@ -4,12 +4,12 @@ On a very slow connection, there is no time to send a part of a file.
 
 --- a/client/src/remote.rs
 +++ b/client/src/remote.rs
-@@ -234,7 +234,7 @@
+@@ -242,7 +242,7 @@
+             self.forget_connections(used);
              Failure { text: if self.hears() { BUSY } else { "the server doesn't answer" }.into(), temporary: true }
          };
-         let sent = Instant::now();
 -        let response = tokio::time::timeout(sending + timeout, request.send()).await;
 +        let response = tokio::time::timeout(sending.min(timeout), request.send()).await;
          let mut response = response.map_err(too_long)?.map_err(failed)?;
-         if reading {
-             self.line.answered(sent, sent.elapsed());
+         if let Some(server) = response.remote_addr() {
+             self.network.reached(server);

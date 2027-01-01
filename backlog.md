@@ -30,15 +30,15 @@ Nothing in progress.
 
 ## Next
 
+### 54. Fuzzing guided by coverage
+
+- **Why:** our random tests don't know which inputs reach new code, so they can miss rare combinations. Worth it before milestone 3: then devices of other people talk to the server, and later strangers. Everything that reads foreign bytes counts.
+- **Done when:** `cargo-fuzz` runs every night on GitHub for bytes sent to the server, answers to the client (compressed lists are the most complicated format), and whole sequences of requests to the server's core, with the rules of `simulator/tests/hostile.rs`. What it finds becomes a normal test.
+
 ### 60. Full speed on a gigabit connection
 
-- **Why:** the requirements ask for at least 80 MB/s for large files. With 50 ms and 100 MB/s, downloads only reach about 11 MB/s and uploads 20, because too little is under way at once. So far only measured on one machine, without a real network.
+- **Why:** the requirements ask for at least 80 MB/s for large files. With 50 ms and 100 MB/s, downloads only reach about 17 MB/s and uploads 20, because too little is under way at once. So far only measured on one machine, without a real network.
 - **Done when:** at least 80 MB/s in both directions, measured at 1 ms and at 50 ms (`LINE=800mbit`, `speed_of_a_large_file`). Opening files and changes still don't wait for it (`waiting_for_a_busy_line`).
-
-### 89. Lost packets slow downloads down
-
-- **Why:** with 2% of them lost, 50 ms and 1 MB/s, downloads reach 650 KB/s and uploads 870. A lost packet delays the beginning of an answer, which looks like a long queue, so fewer parts are read at once. Uploads measure the queue with separate tiny requests.
-- **Done when:** downloads are as fast as uploads without BBR (`LOSS=2`, `speed_of_a_large_file`), and opening files doesn't take longer.
 
 ### 85. Download only changed parts of large files
 
@@ -90,7 +90,6 @@ Nothing in progress.
 - **74. Report to Ubuntu** that the AppArmor profile of `fusermount3` in 26.04 lacks `mount options=(rw, rprivate) -> /`, unless somebody has. Without it, no FUSE folder disappears after a crash. Our client removes its own when it starts.
 - **62. Two power cuts in a row**, the second one while client or server still recover from the first. `just power` always lets them finish.
 - **35. Mutation testing for all older code** of `storage`, `server`, `client` and `core/src/client.rs`. Pull requests only look at changed lines. In `core/src/server.rs` it found 42 changes that no test noticed. On 2026-12-28, 35 of about 100 were not noticed in `storage` and `server`, though without the tests of the client. The recent part of the client is done (177 of its 828). Everything takes hours, so use the workflow Mutants on GitHub.
-- **54. Fuzzing guided by coverage** (`cargo-fuzz`) for everything that reads foreign bytes. Our random tests don't know which inputs reach new code.
 - **56. Check stored content regularly** against its checksums, so silent damage is noticed while there still is a backup. Belongs to 42.
 - **36. Profiling and multithreading.** Measure first where time is spent, e.g. for 18.
 - **69. Limit connections per device.** Each client keeps one open to wait for news. A compromised device could open thousands, and nothing stops it yet. Limits per address would need the header `X-Forwarded-For`, believed only from the reverse proxy.

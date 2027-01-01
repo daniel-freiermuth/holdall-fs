@@ -13,13 +13,13 @@ behind them in front of the router.
 +        (at_once + 30).saturating_sub(self.messages) as u64 * PART
      }
  
-     pub(crate) fn is_empty(&self) -> bool {
+     /// Takes the parts of files out of `requests` and returns messages with them.
 @@ -129,7 +129,7 @@
      fn send_content(&self) {
          let message = self.outbox.next();
          let contents = contents(&message);
 -        let place = self.remote.uploads.enter(|| false);
 +        let place = self.remote.uploads.enter(|| true);
+         let transfer = self.remote.transfer();
          let start = Instant::now();
          let problem = self.send(message).err();
-         if problem.is_some() {

@@ -48,10 +48,6 @@ impl Uploads {
         (at_once + 1).saturating_sub(self.messages) as u64 * PART
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.messages == 0
-    }
-
     /// Takes the parts of files out of `requests` and returns messages with them.
     fn take(&mut self, requests: &mut Vec<Request>) -> Vec<Vec<Request>> {
         if !requests.iter().any(|r| matches!(r, Request::Offer { .. } | Request::Part { .. })) {
@@ -134,8 +130,10 @@ impl Shared {
         let message = self.outbox.next();
         let contents = contents(&message);
         let place = self.remote.uploads.enter(|| false);
+        let transfer = self.remote.transfer();
         let start = Instant::now();
         let problem = self.send(message).err();
+        drop(transfer);
         if problem.is_some() {
             let rest = self.remote.uploads.failed(start);
             drop(place);
@@ -162,14 +160,8 @@ impl Shared {
         let shared = self.clone();
         thread::spawn(move || {
             while !shared.ended.load(Ordering::Relaxed) {
-                let state = shared.lock();
-                if state.uploads.is_empty() {
-                    drop(shared.changed.wait(state));
-                } else {
-                    drop(state);
-                    shared.remote.measure_uploads();
-                    thread::sleep(MEASURE);
-                }
+                shared.remote.measure_queue();
+                thread::sleep(MEASURE);
             }
         });
     }
@@ -201,7 +193,7 @@ mod tests {
         let sent = uploads.take(&mut requests);
         assert_eq!(sent, [[part(LARGE, 0, PART)], [part(LARGE, PART, PART)]]);
         assert_eq!(requests, [feed, other], "sent here and there");
-        assert!(!uploads.is_empty() && !uploads.changed);
+        assert!(uploads.messages > 0 && !uploads.changed);
 
         // `Client` asks again every time until it has an answer.
         for message in sent {
@@ -211,7 +203,7 @@ mod tests {
             uploads.remove(contents(&message));
             assert!(uploads.changed, "nobody goes on");
         }
-        assert!(uploads.is_empty());
+        assert_eq!(uploads.messages, 0);
         let mut requests = vec![offer()];
         uploads.take(&mut requests);
         assert_eq!(requests, [offer()]);
@@ -226,7 +218,7 @@ mod tests {
         assert_eq!(sent, [all]);
         assert_eq!(requests.len(), 0);
         uploads.remove(contents(&sent[0]));
-        assert!(uploads.is_empty() && uploads.contents.is_empty());
+        assert!(uploads.messages == 0 && uploads.contents.is_empty());
 
         // The rest of a large file doesn't ask for the part before.
         let mut requests = vec![part(LARGE, 0, PART), part(LARGE, PART, 10), Request::Offer { content: LARGE }];

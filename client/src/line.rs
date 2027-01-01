@@ -90,11 +90,6 @@ impl Queue {
             self.size = (self.size + 1).min(MOST);
         }
     }
-
-    fn answered(&mut self, sent: Instant, took: Duration) {
-        self.measured(sent, took);
-        self.grow();
-    }
 }
 
 /// One request under way, until it is dropped.
@@ -153,24 +148,18 @@ impl Line {
         self.changed.notify_all();
     }
 
-    /// The answer to a request began after `took`.
-    pub(crate) fn answered(&self, sent: Instant, took: Duration) {
-        self.queue().answered(sent, took);
-        self.changed.notify_all();
-    }
-
     /// How many requests should be under way.
     pub(crate) fn size(&self) -> usize {
         self.queue().size
     }
 
-    /// Something else was answered after `took`. That doesn't tell yet whether
+    /// A tiny request was answered after `took`. That doesn't tell yet whether
     /// the queue has its full length.
     pub(crate) fn measured(&self, sent: Instant, took: Duration) {
         self.queue().measured(sent, took);
     }
 
-    /// Something was sent completely.
+    /// Something has arrived completely.
     pub(crate) fn succeeded(&self) {
         let mut queue = self.queue();
         queue.rest = Duration::ZERO;
@@ -275,7 +264,8 @@ mod tests {
         let mut queue = Queue::new(FIRST_READS);
         let mut answered = |running, took| {
             queue.running = running;
-            queue.answered(Instant::now(), ms(took));
+            queue.measured(Instant::now(), ms(took));
+            queue.grow();
             queue.size
         };
         // Nothing is known about the first one, however long it took.
@@ -294,7 +284,7 @@ mod tests {
         let sent = Instant::now();
         queue.size = 8;
         queue.shortened = Instant::now();
-        queue.answered(sent.checked_sub(ms(1)).unwrap(), ms(5000));
+        queue.measured(sent.checked_sub(ms(1)).unwrap(), ms(5000));
         assert_eq!(queue.size, 8);
     }
 
@@ -345,15 +335,15 @@ mod tests {
     fn a_new_network_is_measured_again() {
         let line = Line::for_reads();
         line.queue().running = 3;
-        line.answered(Instant::now(), Duration::from_millis(1));
-        line.answered(Instant::now(), Duration::from_millis(1));
+        line.measured(Instant::now(), Duration::from_millis(1));
+        line.succeeded();
         assert!(line.queue().size > FIRST_READS);
         line.failed(Instant::now());
         line.measure_again();
         assert_eq!(line.failed(Instant::now()), FIRST_REST);
         line.measure_again();
         assert_eq!(line.queue().size, FIRST_READS);
-        line.answered(Instant::now(), Duration::from_secs(2));
+        line.measured(Instant::now(), Duration::from_secs(2));
         assert!(line.queue().size >= FIRST_READS, "a satellite isn't a queue");
     }
 }

@@ -1,0 +1,15 @@
+Test: folder remote::
+
+While files are read, nobody measures how long the queue is. So only two parts are read at
+once, however fast the connection is.
+
+--- a/client/src/remote.rs
++++ b/client/src/remote.rs
+@@ -321,7 +321,6 @@
+         let sent = Instant::now();
+         // The server answers at once, because it has another number.
+         if self.wait(Seq::MAX).is_ok() {
+-            self.line.measured(sent, sent.elapsed());
+             self.uploads.measured(sent, sent.elapsed());
+         }
+     }

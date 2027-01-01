@@ -415,10 +415,10 @@ HTTP/2 sends everything over one connection, where a lost packet stops all reque
 
 Connections can also break without a sign, e.g. if the router restarts. If one breaks, the client replaces all of them. One in use is replaced if nothing sent arrives for 6 seconds. An unused one is tested after 10 seconds and replaced a few seconds later. The status can say "Connected" that long although the server is gone; "All safe" stays true.
 
-**Large transfers don't hold up the rest.** Whatever is sent at once waits in the slowest router on the way, and everything after it waits behind. So the client keeps that queue short:
+**Large transfers don't hold up the rest.** Whatever is sent at once waits in the slowest router on the way, and everything after it waits behind. So the client keeps that queue short. While parts of files are on their way in any direction, it sends a tiny request every 0.1 s and measures how long the answer takes, compared with the fastest one: above 0.3 s fewer parts go at once, below 0.15 s more, from 1 to 8. The transfers themselves don't tell, because nobody knows how much of a part has arrived, and a lost packet delays it as well.
 
-- **Reading:** a part that a program waits for is asked for at once, also if it was already queued to be read ahead. The others, and files downloaded completely to change them, may only fill a short queue. How long it is shows in the time until an answer begins, compared with the fastest one: above 0.3 s fewer parts are read at once, below 0.15 s more, from 1 to 8. One always goes on.
-- **Uploading:** parts of files are sent beside lists and changes, up to 8 at once, each on its own connection. While something is sent, nobody tells how much has arrived. So the client sends a tiny request every 0.1 s and measures how long the answer takes, with the same limits as above. It starts with one part, and sends more only after one has arrived: at 10 KB/s the queue isn't long yet when the first measurement comes back.
+- **Reading:** a part that a program waits for is asked for at once, also if it was already queued to be read ahead. The others, and files downloaded completely to change them, have to fit into the short queue. One always goes on. The kernel asks for up to 1 MB at once: the first part goes at once, the others and what comes next are queued right away.
+- **Uploading:** parts of files are sent beside lists and changes, each on its own connection. It starts with one part, and sends more only after one has arrived: at 10 KB/s the queue isn't long yet when the first measurement comes back.
 
 At 1 MB/s and 50 ms, in seconds (typical, longest). `waiting_for_a_busy_line` in `client/tests/folder.rs` measures it:
 
@@ -426,26 +426,28 @@ At 1 MB/s and 50 ms, in seconds (typical, longest). `waiting_for_a_busy_line` in
 |---|---|---|---|
 | Nothing | 0.1 | 0.1 | 0.04 |
 | A movie is read, before | 1.0, 2.3 | 0.8, 1.4 | 0.04 |
-| A movie is read, now | 0.6, 0.9 | 0.6, 0.9 | 0.04 |
+| A movie is read, now | 0.35, 0.7 | 0.4, 0.7 | 0.04 |
 | A large upload, in rounds | 0.5, 0.6 | 0.4, 0.7 | 0.7, 0.7 |
 | A large upload, beside | 0.4, 0.6 | 0.2, 0.6 | 0.3, 0.8 |
 
 The transfers themselves are at most 4% slower. The smallest unit is one part (256 KB). At 10 KB/s that takes 25 s, so there everything waits that long. Only changes get out beside an upload after 5 s, because they don't wait for the part itself, only for what of it is already in the router; with rounds it was 28 s. This only works within one device: several of them share the server's connection equally.
 
-**Lost packets hardly slow uploads down.** TCP takes every loss for a jam, and the connection gets slower. Several connections together go on. `LOSS=2` in front of `speed_of_a_large_file` measures it, here in KB/s at 1 MB/s and 50 ms:
+**Lost packets hardly slow transfers down.** TCP takes every loss for a jam, and the connection gets slower. Several connections together go on. `LOSS=2` in front of `speed_of_a_large_file` measures it, here in KB/s at 1 MB/s and 50 ms:
 
-| Lost packets | Upload, one connection | Upload, now | Upload, one with BBR | Download | Download with BBR |
-|---|---|---|---|---|---|
-| None | 855 | 870 | | 920 | |
-| 0.5% | 410 | 910 | | 840 | |
-| 2% | 180 | 870 | 785 | 650 | 870 |
+| Lost packets | Upload, one connection | Upload, now | Now, with BBR | Download, before | Download, now | Now, with BBR |
+|---|---|---|---|---|---|---|
+| None | 855 | 870 | | 920 | 920 | |
+| 0.5% | 410 | 910 | | 830 | 910 | |
+| 2% | 180 | 890 | 910 | 615 | 850 | 900 |
+| 5% | | 700 | 890 | | 605 | 870 |
 
-- **BBR** is another way for the system to react to losses. It works just as well, but only root can switch it on, for the whole machine. So the client doesn't rely on it. On the server it is worth it, because it helps all downloads; see the README. It was measured with the same test in a virtual machine like the one of `just power`, because it needs a kernel module.
-- **Several connections alone changed nothing.** At first, content was still sent in rounds, and changes waited for the end of each. So that they don't wait long, a round was only one to three parts, too few for several connections.
+- **BBR** is another way for the system to react to losses. A single connection with it already reached 785 KB/s at 2%, but only root can switch it on, for the whole machine. So the client doesn't rely on it. On the server it helps downloads over very bad connections; see the README. It was measured with the same test in a virtual machine like the one of `just power`, because it needs a kernel module.
+- **Several connections alone changed nothing for uploads.** At first, content was still sent in rounds, and changes waited for the end of each. So that they don't wait long, a round was only one to three parts, too few for several connections.
+- **Downloads had several connections, but rarely used them.** The kernel asks for 1 MB at once, and the client fetched these four parts one after the other, and read ahead only afterwards. Neither a better measurement of the queue nor reading further ahead helped until that was changed.
 - **Without the trailing question:** the server tells which parts are missing, and the client asks again only after it has sent all of them. That saves a round trip for every few parts. Lost parts show in the last answer.
 - **Messages can overtake each other now.** Only `Feed` and `Commit` are sent strictly one after the other. So only for these the server checks that the client isn't older than its own answers (section 3.9). Otherwise a delayed part would look like a client restored from a backup, and the device would be refused.
 
-At 100 MB/s and 50 ms, uploads went from 11 to 20 MB/s.
+At 100 MB/s and 50 ms, uploads went from 11 to 20 MB/s, and downloads from 11 to 17.
 
 **Very bad connections still get everything done:**
 
