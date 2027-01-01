@@ -1,0 +1,16 @@
+Test: folder lost_packets_do_not
+
+Parts are sent one after the other. TCP takes every lost packet for a jam, so
+uploads get slow on a bad connection.
+
+--- a/client/src/upload.rs
++++ b/client/src/upload.rs
+@@ -146,7 +146,7 @@
+     }
+ 
+     pub(crate) fn send_contents_in_background(self: &Arc<Self>) {
+-        for _ in 0..MOST {
++        for _ in 0..1 {
+             let shared = self.clone();
+             thread::spawn(move || {
+                 while !shared.ended.load(Ordering::Relaxed) {

@@ -112,7 +112,7 @@ fn status(state: &mut State) -> Status {
     let unclear = refused + recovered.len() + missing.len();
 
     let mut out = String::new();
-    out.push_str(&connection(state.problem.as_deref()));
+    out.push_str(&connection(state.problem.as_ref().or(state.uploads.problem.as_ref()).map(String::as_str)));
     if !client.state().listed {
         out.push_str("Still loading the file list; opened folders come first\n");
     }

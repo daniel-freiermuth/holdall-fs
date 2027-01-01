@@ -3241,23 +3241,50 @@ fn files_and_changes_go_before_large_transfers() {
     }
 }
 
+/// TCP takes every lost packet for a jam. One connection would only reach a
+/// fifth of the speed here.
+#[test]
+fn lost_packets_do_not_slow_uploads_down() {
+    if !isolated("lost_packets_do_not_slow_uploads_down") {
+        return;
+    }
+    let _bad = BadLine::new(u64::MAX);
+    degrade_line("delay 0ms");
+    let mut world = World::new("lost-packets");
+    let home = world.start("home");
+    world.url = "http://127.0.0.1:7171".into();
+    let road = world.start("road");
+    change_line("delay 25ms loss 2% rate 8mbit");
+    let start = Instant::now();
+    fs::write(road.join("large"), noise(1, 8 * MB)).unwrap();
+    wait("the file", || home.join("large").exists());
+    let speed = 8.0 * 1000.0 / start.elapsed().as_secs_f64();
+    println!("{speed:.0} KB/s");
+    assert!(speed > 400.0, "only {speed:.0} KB/s");
+}
+
+/// A connection for measurements. `LINE=80kbit` is 10 KB/s, `LOSS=2` loses 2%
+/// of the packets.
+fn line_to_measure() -> (String, String) {
+    let rate = std::env::var("LINE").unwrap_or("8mbit".into());
+    let loss = std::env::var("LOSS").unwrap_or("0".into());
+    let line = format!("delay 25ms loss {loss}% rate {rate}");
+    (rate, line)
+}
+
 /// Measures how long others wait for the connection while large files use it.
-/// `LINE=80kbit` is 10 KB/s; `LINE=800mbit` measures only how fast they are.
 #[test]
 #[ignore = "takes minutes and only measures"]
 fn waiting_for_a_busy_line() {
     if !isolated("waiting_for_a_busy_line") {
         return;
     }
-    let rate = std::env::var("LINE").unwrap_or("8mbit".into());
+    let (rate, line) = line_to_measure();
     let (large, times, rest) = if rate == "8mbit" { (60 * MB, 8, 700) } else { (6 * MB, 4, 9000) };
-    let line = format!("delay 25ms rate {rate}");
     let _bad = BadLine::new(u64::MAX);
     degrade_line("delay 0ms");
     println!("{rate:<12} {:>20} {:>20} {:>20}", "opening a file", "change arrives", "change leaves");
-    // With 100 MB/s, only the speed matters.
-    let loads = [Load::Nothing, Load::Movie, Load::Editing, Load::Upload];
-    for load in loads.into_iter().filter(|_| rate != "800mbit") {
+    for load in [Load::Nothing, Load::Movie, Load::Editing, Load::Upload] {
         let waited = wait_beside(load, &line, large, times, Duration::from_millis(rest));
         let [opened, came, left] = waited.map(|mut times| {
             times.sort_by(f64::total_cmp);
@@ -3265,6 +3292,18 @@ fn waiting_for_a_busy_line() {
         });
         println!("{:<12} {opened:>20} {came:>20} {left:>20}", format!("{load:?}"));
     }
+}
+
+/// Measures how fast a large file is sent and received.
+#[test]
+#[ignore = "takes minutes and only measures"]
+fn speed_of_a_large_file() {
+    if !isolated("speed_of_a_large_file") {
+        return;
+    }
+    let (rate, line) = line_to_measure();
+    let _bad = BadLine::new(u64::MAX);
+    degrade_line("delay 0ms");
     let size = match rate.as_str() {
         "8mbit" => 20 * MB,
         "800mbit" => 400 * MB,
@@ -3286,7 +3325,7 @@ fn waiting_for_a_busy_line() {
         }
         assert_eq!(fs::read(to.join("file")).unwrap().len(), size);
         let speed = size as f64 / start.elapsed().as_secs_f64() / 1000.0;
-        println!("{} alone: {speed:.0} KB/s", if up { "uploading" } else { "downloading" });
+        println!("{}: {speed:.0} KB/s", if up { "uploading" } else { "downloading" });
     }
 }
 

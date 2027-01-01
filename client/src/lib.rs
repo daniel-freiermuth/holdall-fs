@@ -12,6 +12,7 @@ mod recovery;
 mod remote;
 mod status;
 mod sync;
+mod upload;
 
 pub use cache::{Policy, parse_size};
 pub use files::Shared;

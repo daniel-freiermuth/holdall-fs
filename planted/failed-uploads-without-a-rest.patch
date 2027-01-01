@@ -1,0 +1,15 @@
+Test: folder line::
+
+A server that refuses content is asked again without a break.
+
+--- a/client/src/line.rs
++++ b/client/src/line.rs
+@@ -69,7 +69,7 @@
+         if sent >= self.shortened {
+             self.size = 1;
+             self.shortened = Instant::now();
+-            self.rest = (self.rest * 2).clamp(FIRST_REST, LONGEST_REST);
++            self.rest = FIRST_REST;
+         }
+         self.rest.max(FIRST_REST)
+     }

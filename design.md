@@ -418,7 +418,7 @@ Connections can also break without a sign, e.g. if the router restarts. If one b
 **Large transfers don't hold up the rest.** Whatever is sent at once waits in the slowest router on the way, and everything after it waits behind. So the client keeps that queue short:
 
 - **Reading:** a part that a program waits for is asked for at once, also if it was already queued to be read ahead. The others, and files downloaded completely to change them, may only fill a short queue. How long it is shows in the time until an answer begins, compared with the fastest one: above 0.3 s fewer parts are read at once, below 0.15 s more, from 1 to 8. One always goes on.
-- **Uploading:** changes wait for the round that is under way. A round has as much content as the connection takes in up to 0.75 s, between 256 KB and 8 MB. Lists and changes go ahead in a message of their own.
+- **Uploading:** parts of files are sent beside lists and changes, up to 8 at once, each on its own connection. While something is sent, nobody tells how much has arrived. So the client sends a tiny request every 0.1 s and measures how long the answer takes, with the same limits as above. It starts with one part, and sends more only after one has arrived: at 10 KB/s the queue isn't long yet when the first measurement comes back.
 
 At 1 MB/s and 50 ms, in seconds (typical, longest). `waiting_for_a_busy_line` in `client/tests/folder.rs` measures it:
 
@@ -427,14 +427,29 @@ At 1 MB/s and 50 ms, in seconds (typical, longest). `waiting_for_a_busy_line` in
 | Nothing | 0.1 | 0.1 | 0.04 |
 | A movie is read, before | 1.0, 2.3 | 0.8, 1.4 | 0.04 |
 | A movie is read, now | 0.6, 0.9 | 0.6, 0.9 | 0.04 |
-| A large upload, before | 0.1, 0.4 | 8.4, 10.1 | 3.9, 9.4 |
-| A large upload, now | 0.4, 0.6 | 0.5, 0.7 | 0.7, 0.7 |
+| A large upload, in rounds | 0.5, 0.6 | 0.4, 0.7 | 0.7, 0.7 |
+| A large upload, beside | 0.4, 0.6 | 0.2, 0.6 | 0.3, 0.8 |
 
-The transfers themselves are at most 4% slower. The smallest unit is one part (256 KB). At 10 KB/s that takes 25 s, so there everything waits that long. For changes during an upload that is still much better than before (more than 5 minutes), but opening a file beside a movie takes 27 s instead of 18. This only works within one device: several of them share the server's connection equally.
+The transfers themselves are at most 4% slower. The smallest unit is one part (256 KB). At 10 KB/s that takes 25 s, so there everything waits that long. Only changes get out beside an upload after 5 s, because they don't wait for the part itself, only for what of it is already in the router; with rounds it was 28 s. This only works within one device: several of them share the server's connection equally.
+
+**Lost packets hardly slow uploads down.** TCP takes every loss for a jam, and the connection gets slower. Several connections together go on. `LOSS=2` in front of `speed_of_a_large_file` measures it, here in KB/s at 1 MB/s and 50 ms:
+
+| Lost packets | Upload, one connection | Upload, now | Upload, one with BBR | Download | Download with BBR |
+|---|---|---|---|---|---|
+| None | 855 | 870 | | 920 | |
+| 0.5% | 410 | 910 | | 840 | |
+| 2% | 180 | 870 | 785 | 650 | 870 |
+
+- **BBR** is another way for the system to react to losses. It works just as well, but only root can switch it on, for the whole machine. So the client doesn't rely on it. On the server it is worth it, because it helps all downloads; see the README. It was measured with the same test in a virtual machine like the one of `just power`, because it needs a kernel module.
+- **Several connections alone changed nothing.** At first, content was still sent in rounds, and changes waited for the end of each. So that they don't wait long, a round was only one to three parts, too few for several connections.
+- **Without the trailing question:** the server tells which parts are missing, and the client asks again only after it has sent all of them. That saves a round trip for every few parts. Lost parts show in the last answer.
+- **Messages can overtake each other now.** Only `Feed` and `Commit` are sent strictly one after the other. So only for these the server checks that the client isn't older than its own answers (section 3.9). Otherwise a delayed part would look like a client restored from a backup, and the device would be refused.
+
+At 100 MB/s and 50 ms, uploads went from 11 to 20 MB/s.
 
 **Very bad connections still get everything done:**
 
-- **What is sent at once follows the connection.** All of it is lost if the connection breaks, so after a failure it is one part of a file (256 KiB), and more again while it goes fast, up to 1 MB in one message. Before, a connection that always broke after 600 KB never got a large file through.
+- **Little is lost when a connection breaks.** One message has at most one part of a file (256 KiB), or small files of that size together. Before, a connection that always broke after 600 KB never got a large file through. After a failure, one part is sent at a time, and the next attempt waits 0.1 s, then longer and longer, up to 5 s.
 - **Only silence is given up,** after a minute. As long as something arrives, an answer may take as long as it needs. While sending, nobody tells how much has arrived, so a request gets one more second per 1000 bytes.
 - **A slow connection isn't called a lost one.** If one request makes a queue in front of the router, others can fail although the connection works. The status says "Connected, but very slowly" then.
 
@@ -779,7 +794,7 @@ Still missing for this: permissions per user or device, storage limits (both mil
 |---|---|
 | Before every commit | `just check`: format, strict lints, dependencies, all tests. About 2 minutes |
 | After changes to `core`, before every milestone | `just simulate`: many more random sequences |
-| After changes to the connection, before every milestone | `just road`: lost packets and interruptions. `just proxy`: a real Caddy, wrong certificates, broken connections. Needs Caddy |
+| After changes to the connection, before every milestone | `just road`: lost packets and interruptions. For speed and waiting, `speed_of_a_large_file` and `waiting_for_a_busy_line`, each against a client built before the change: both use the one in `target/release`. `just proxy`: a real Caddy, wrong certificates, broken connections. Needs Caddy |
 | After changes to anything that writes to a disk, before every milestone | `just power`: power cuts, failing disks and a slow one in a virtual machine. Needs QEMU |
 | After changes to level 1 | `just mutants <file>`, and `just planted <names>` with the known bugs that belong to it |
 | Before every milestone | `just planted` with all known bugs. It also shows which test notices each one, so luck doesn't count |

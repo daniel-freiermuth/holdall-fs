@@ -505,6 +505,35 @@ fn only_a_limited_amount_is_uploaded_at_once() {
     assert_eq!(uploads(), ["sends", "asks", "sends", "asks"]);
 }
 
+/// Asking after every round would cost a round trip each time.
+#[test]
+fn the_server_is_asked_again_only_after_all_missing_parts() {
+    let limits = Limits { part_size: 5, ..Limits::default() };
+    let (mut client, _) = Client::start(SimDisk::default(), 1, limits).unwrap();
+    client.handle(feed(0, 0, Vec::new())).unwrap();
+    let bytes = b"aaaaabbbbbcccccddddd";
+    let content = Content::of(bytes);
+    client.create_file(ROOT, "file", bytes.to_vec(), Attributes::default()).unwrap();
+    client.set_upload_limit(10);
+    let offer = Request::Offer { content };
+    let part = |offset: u64| Request::Part { content, offset, bytes: bytes[offset as usize..][..5].into() };
+    let missing = |offsets| Response::Missing { content, offsets, compared: 0 };
+    assert_eq!(about_content(&mut client), std::slice::from_ref(&offer));
+    client.handle(missing(vec![0, 5, 10, 15])).unwrap();
+    assert_eq!(about_content(&mut client), [part(0), part(5)]);
+    client.set_upload_limit(0);
+    assert_eq!(about_content(&mut client), []);
+    client.set_upload_limit(10);
+    assert_eq!(about_content(&mut client), [part(10), part(15), offer.clone()]);
+    // Until there is an answer, also if it gets lost.
+    assert_eq!(about_content(&mut client), std::slice::from_ref(&offer));
+    // This one was lost on its way.
+    client.handle(missing(vec![5])).unwrap();
+    assert_eq!(about_content(&mut client), [part(5), offer]);
+    client.handle(missing(Vec::new())).unwrap();
+    assert!(sent(&mut client).is_some());
+}
+
 /// The messages about content that are sent next.
 fn about_content(client: &mut Client<SimDisk<ClientTables>>) -> Vec<Request> {
     let requests = client.poll().unwrap().into_iter();

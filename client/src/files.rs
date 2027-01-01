@@ -8,7 +8,7 @@ use crate::disk::{Disk, INSTANT_COPY, Saved, Store, touch};
 use crate::download::Download;
 use crate::programs::{FileId, is_still_written, process_of};
 use crate::remote::Remote;
-use crate::sync::MIN_ROUND;
+use crate::upload::{Outbox, Uploads};
 use fuser::{Errno, Notifier};
 use holdall_core::client::{Client, Error, Handle, Limits, Unknown, View};
 use holdall_core::disk::{ClientLists, Database};
@@ -22,7 +22,7 @@ use std::fs::{self, File};
 use std::io::{self, Seek};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -133,6 +133,8 @@ pub struct State {
     not_loaded: Option<Unknown>,
     /// Why there is no connection.
     pub problem: Option<String>,
+    /// Content on its way to the server.
+    pub(crate) uploads: Uploads,
     /// The server's last change, as far as known. `None` without a connection,
     /// so that the server is asked.
     pub announced: Option<Seq>,
@@ -165,8 +167,8 @@ pub struct Shared {
     pub cache: Arc<Cache>,
     /// How long files may stay open before they are uploaded anyway.
     pause: Duration,
-    /// Bytes to send to the server before looking for changes again.
-    pub(crate) round_limit: AtomicUsize,
+    /// Content to send beside everything else.
+    pub(crate) outbox: Outbox,
     pub ended: AtomicBool,
 }
 
@@ -737,6 +739,7 @@ impl Shared {
             broken: false,
             not_loaded: None,
             problem: Some("the server hasn't answered yet".into()),
+            uploads: Uploads::default(),
             announced: None,
             halted: false,
             downloads: HashMap::new(),
@@ -759,7 +762,7 @@ impl Shared {
             store,
             cache,
             pause,
-            round_limit: AtomicUsize::new(MIN_ROUND),
+            outbox: Outbox::new(),
             ended: AtomicBool::new(false),
         })
     }
@@ -860,7 +863,8 @@ impl Shared {
             if send {
                 let held = state.being_written().into_iter().collect();
                 state.client.set_held(held);
-                state.client.set_upload_limit(self.round_limit.load(Ordering::Relaxed) as u64);
+                let space = state.uploads.space(self.remote.uploads.size());
+                state.client.set_upload_limit(space);
                 prepared = Some(state.client.prepare().map_err(|_| state.stopped())?);
             }
             if state.client.is_durable() {

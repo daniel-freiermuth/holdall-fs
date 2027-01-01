@@ -1,0 +1,16 @@
+Test: folder upload::
+
+Several parts of a file are sent in one message. All of it is lost when the
+connection breaks, and the others can't go on meanwhile.
+
+--- a/client/src/upload.rs
++++ b/client/src/upload.rs
+@@ -15,7 +15,7 @@
+ 
+ /// Sent in one message, because all of it is lost when the connection breaks.
+ /// Enough for one part of a file.
+-const MAX_MESSAGE: usize = PART as usize;
++const MAX_MESSAGE: usize = 4 * PART as usize;
+ /// Between two measurements of the queue.
+ const MEASURE: Duration = Duration::from_millis(100);
+ 

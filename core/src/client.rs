@@ -1605,6 +1605,7 @@ impl<D: ClientDisk> Client<D> {
             requests.push(Request::Compare { content, node: *node, first: *first, hashes: hashes.clone() });
         }
         if let Some(Upload::Missing(offsets)) = upload {
+            let mut sent = 0;
             for offset in offsets {
                 if *budget == 0 {
                     break;
@@ -1616,6 +1617,15 @@ impl<D: ClientDisk> Client<D> {
                 };
                 *budget = budget.saturating_sub(len.max(1));
                 requests.push(Request::Part { content, offset: *offset, bytes });
+                sent += 1;
+            }
+            // Asking after every round would cost a round trip each time. If some
+            // of them get lost, the last answer shows it.
+            if let Some(Upload::Missing(offsets)) = self.uploads.get_mut(&content)
+                && sent < offsets.len()
+            {
+                offsets.drain(..sent);
+                return Ok(());
             }
         }
         self.uploads.insert(content, Upload::Asking);

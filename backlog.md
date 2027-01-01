@@ -16,7 +16,7 @@ Rules:
 2. **Things found along the way are added at once**, not fixed in passing, unless they block the current item. Possible data loss goes to the top of Next.
 3. **Finished items are deleted** in the commit that finishes them, and that commit names the number. Git keeps the history. Lasting knowledge goes into `design.md`.
 4. **Review after each milestone, or when Next has fewer than three items:** empty the inbox, check whether each item is still true, merge duplicates, delete what no longer matters, sort again.
-5. **Numbers stay the same** when items move, and are never reused. Next free number: 89.
+5. **Numbers stay the same** when items move, and are never reused. Next free number: 92.
 
 Order of importance: possible data loss, security, what the current milestone needs, everything else.
 
@@ -30,10 +30,15 @@ Nothing in progress.
 
 ## Next
 
-### 82. Lost packets slow uploads down
+### 90. After a restore, a file can be refused because its folder is missing
 
-- **Why:** with 2% of them lost, 50 ms and 1 MB/s, uploads only reached a quarter of the speed and downloads half. Uploads use one connection, and TCP takes every loss for a jam.
-- **Done when:** measured both ways out, several connections as for downloads and BBR instead of Cubic (a setting of the system), and uploads are at least as fast as downloads. Changes still don't wait for them (`waiting_for_a_busy_line`).
+- **Why:** with several devices and a server restored again and again, a device sends a new file into a folder the server doesn't know. The server refuses it ("the server doesn't know this file"). Nothing is lost, but it is only on this device until the user does something. Found by the nightly run of 2027-01-01, once in more than a million runs: `SEED=18216564 cargo test --release -p holdall-simulator --test restore several`.
+- **Done when:** the cause is found, an exact test fails without the fix, and millions of runs pass.
+
+### 91. A movie sometimes stands still for a minute after the network has changed
+
+- **Why:** `works_behind_a_reverse_proxy` cuts all connections without a sign. Playing usually goes on after 7 s. On GitHub it took 67 s in 1 of 96 runs before number 82, and 67 and 127 s in 2 of 96 after it. That is the time limit of a request (`TIMEOUT`, 60 s), once or twice, so something isn't noticed by TCP. Never seen in 160 runs here, also not with few processors. The workflow Repeat with the filter `works_behind_a_reverse` shows it.
+- **Done when:** the cause is known, and a test shows it every time.
 
 ### 81. Record when and by which device a version was made
 
@@ -42,8 +47,13 @@ Nothing in progress.
 
 ### 60. Full speed on a gigabit connection
 
-- **Why:** the requirements ask for at least 80 MB/s for large files. With 50 ms and 100 MB/s, both directions only reach about 11 MB/s, because too little is under way at once. So far only measured on one machine, without a real network.
-- **Done when:** at least 80 MB/s in both directions, measured at 1 ms and at 50 ms. Opening files and changes still don't wait for it (`waiting_for_a_busy_line`).
+- **Why:** the requirements ask for at least 80 MB/s for large files. With 50 ms and 100 MB/s, downloads only reach about 11 MB/s and uploads 20, because too little is under way at once. So far only measured on one machine, without a real network.
+- **Done when:** at least 80 MB/s in both directions, measured at 1 ms and at 50 ms (`LINE=800mbit`, `speed_of_a_large_file`). Opening files and changes still don't wait for it (`waiting_for_a_busy_line`).
+
+### 89. Lost packets slow downloads down
+
+- **Why:** with 2% of them lost, 50 ms and 1 MB/s, downloads reach 650 KB/s and uploads 870. A lost packet delays the beginning of an answer, which looks like a long queue, so fewer parts are read at once. Uploads measure the queue with separate tiny requests.
+- **Done when:** downloads are as fast as uploads without BBR (`LOSS=2`, `speed_of_a_large_file`), and opening files doesn't take longer.
 
 ## Later
 

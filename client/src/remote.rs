@@ -88,6 +88,8 @@ pub struct Remote {
     network: Network,
     /// Files being read.
     line: Line,
+    /// Files being sent.
+    pub(crate) uploads: Line,
     /// Tells about every new network. Whoever waits for an answer gives up.
     networks: watch::Sender<()>,
     /// Without a connection: how long reading waits for one.
@@ -127,7 +129,8 @@ impl Remote {
             http: Mutex::new((0, new_client(address.scheme() == "https")?)),
             runtime: runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?,
             network: Network::new(),
-            line: Line::new(),
+            line: Line::for_reads(),
+            uploads: Line::for_uploads(),
             networks: watch::Sender::new(()),
             // Nobody knows yet whether there is a connection at all.
             patient_until: Mutex::new(Some(Instant::now())),
@@ -141,6 +144,7 @@ impl Remote {
         self.network.watch(|| {
             self.forget_connections(self.client().0);
             self.line.measure_again();
+            self.uploads.measure_again();
             self.networks.send_replace(());
         })
     }
@@ -296,6 +300,16 @@ impl Remote {
     /// A program has begun to wait for a part that is already asked for.
     pub(crate) fn hurry(&self) {
         self.line.hurry();
+    }
+
+    /// Finds out how long the queue in front of the connection is. While something
+    /// is sent, nobody tells how much of it has arrived.
+    pub(crate) fn measure_uploads(&self) {
+        let sent = Instant::now();
+        // The server answers at once, because it has another number.
+        if self.wait(Seq::MAX).is_ok() {
+            self.uploads.measured(sent, sent.elapsed());
+        }
     }
 
     /// Returns the number of the last change, usually once it isn't `known`.
