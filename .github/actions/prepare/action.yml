@@ -15,6 +15,8 @@ runs:
     - name: System
       shell: bash
       run: |
+        # We need nothing from there, and it isn't always reachable.
+        sudo rm -f /etc/apt/sources.list.d/*microsoft*
         sudo apt-get update
         sudo apt-get install --yes --no-install-recommends fuse3 qemu-system-x86 btrfs-progs e2fsprogs cpio zstd
         # The tests isolate themselves without being root.
