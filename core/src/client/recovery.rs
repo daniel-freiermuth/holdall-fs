@@ -85,7 +85,8 @@ impl<D: ClientDisk> Client<D> {
 
     pub(super) fn receive_list(&mut self, since: Seq, upto: Seq, complete: bool, nodes: Vec<Node>) -> Result<()> {
         let Some(recovery) = self.state.recovery.clone().filter(|r| r.cursor == since) else { return Ok(()) };
-        let mut writes: Vec<ClientWrite> = nodes.into_iter().map(ClientWrite::Incoming).collect();
+        let mut writes: Vec<ClientWrite> =
+            nodes.into_iter().filter(|n| !self.is_unused(n.id)).map(ClientWrite::Incoming).collect();
         let complete = complete || recovery.complete;
         if upto != since || complete != recovery.complete {
             writes.push(ClientWrite::Recovery(Recovery { cursor: upto, complete, ..recovery }));
@@ -229,7 +230,8 @@ impl<D: ClientDisk> Plan<'_, D> {
             let sent = self.client.state.records.get(id).is_some_and(|r| r.inflight.is_some());
             // This device may have been added again, with another number.
             let foreign = id.device != self.client.device;
-            if record.created && (foreign || (sent && record.inflight.is_none())) {
+            let taken = self.client.disk.lists().incoming(*id).is_some_and(|n| n.kind != record.kind);
+            if record.created && (foreign || taken || (sent && record.inflight.is_none())) {
                 // The server may know the old ID, as something it has merged.
                 let new = self.create(record);
                 self.ids.insert(*id, new);
@@ -289,7 +291,7 @@ impl<D: ClientDisk> Plan<'_, D> {
         let existed = shared(&old) || shared(&new);
         let same_place = (old.parent, &old.name) == (new.parent, &new.name);
         let same_content = old.content.is_some() && old.content == new.content;
-        let same = existed || (id.device != 0 && old.kind == new.kind && (same_place || same_content));
+        let same = old.kind == new.kind && (existed || (id.device != 0 && (same_place || same_content)));
         same.then_some(new)
     }
 
@@ -325,6 +327,10 @@ impl<D: ClientDisk> Plan<'_, D> {
         Some((original, self.copies.get_mut(&content)?.swap_remove(ours)))
     }
 
+    fn arrived(&self, record: &Record) -> Option<Node> {
+        self.client.disk.lists().incoming(record.id).filter(|n| n.kind == record.kind)
+    }
+
     /// Takes back changes on their way: what they were based on is uncertain.
     /// If one of them was done before the backup, the list shows it.
     fn unsend(&self, mut record: Record) -> Option<Record> {
@@ -332,7 +338,7 @@ impl<D: ClientDisk> Plan<'_, D> {
         let Some(change) = &record.inflight else { return Some(record) };
         if let Action::Create { content, .. } = change.action
             && record.id.device != self.client.device
-            && let Some(node) = self.client.disk.lists().incoming(record.id)
+            && let Some(node) = self.arrived(&record)
             && !self.is_lost(node.content_version.min(node.place_version))
         {
             // It has arrived. Whatever others did since then hasn't been seen
@@ -348,9 +354,7 @@ impl<D: ClientDisk> Plan<'_, D> {
         }
         match change.action {
             // It was done before the backup, so its answer is stored as well.
-            Action::Create { .. }
-                if record.id.device == self.client.device && self.client.disk.lists().incoming(record.id).is_some() =>
-            {
+            Action::Create { .. } if record.id.device == self.client.device && self.arrived(&record).is_some() => {
                 return Some(record);
             }
             Action::Create { .. } if record.deleted => return None,

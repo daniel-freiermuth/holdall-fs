@@ -11,8 +11,8 @@ use crate::disk::{Done, Result, ServerDisk, ServerLists, Stopped};
 use crate::parts::Hash;
 use crate::places::Places;
 use crate::protocol::{
-    Action, Attributes, Change, ChangeId, Content, Envelope, Halt, Id, Kind, MAX_COMPARED, Node, NodeId, Outcome,
-    Position, RECOVERED, ROOT, Refusal, Reply, Request, Response, Seq,
+    Action, Attributes, Change, ChangeId, Content, Envelope, Halt, Id, Kind, MAX_COMPARED, MAX_NAME, Node, NodeId,
+    Outcome, Position, RECOVERED, ROOT, Refusal, Reply, Request, Response, Seq, is_valid_name,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -22,7 +22,6 @@ const MAX_OFFSETS: usize = 1_000;
 /// The same for everything sent at once, or small requests could have answers
 /// that don't fit into memory.
 const MAX_ALL_OFFSETS: usize = 20_000;
-const MAX_NAME: usize = 255;
 /// 16 TB, the most that common file systems can store in one file.
 const MAX_CONTENT: u64 = 1 << 44;
 
@@ -990,10 +989,4 @@ impl<'a, L: ServerLists> Tx<'a, L> {
 fn is_own(change: &Change, device: u32) -> bool {
     let new = matches!(change.action, Action::Create { .. });
     change.id.device == device && (!new || change.node.device == device)
-}
-
-/// Other clients show this name as it is, so it must not be able to point
-/// anywhere else.
-fn is_valid_name(name: &str) -> bool {
-    !matches!(name, "" | "." | "..") && name.len() <= MAX_NAME && !name.contains(['/', '\0'])
 }

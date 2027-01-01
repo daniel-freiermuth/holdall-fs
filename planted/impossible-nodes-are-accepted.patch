@@ -1,0 +1,17 @@
+Test: server
+
+Folders with content and names like `..` were accepted from a server.
+
+--- a/core/src/protocol.rs
++++ b/core/src/protocol.rs
+@@ -121,8 +121,8 @@
+     /// Whoever receives one that isn't must not use it. Otherwise everything else
+     /// would have to expect e.g. folders with content.
+     pub(crate) fn is_possible(&self) -> bool {
+-        self.id != ROOT
+-            && is_valid_name(&self.name)
++        self.id == self.id
++            || is_valid_name(&self.name)
+             && (self.kind == Kind::File) == self.content.is_some()
+             && self.content_version.max(self.place_version) <= self.seq
+     }

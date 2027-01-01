@@ -90,7 +90,7 @@ fn rows(columns: Columns) -> Option<Vec<Node>> {
         let content =
             if flags & CONTENT != 0 { Some(Content { hash: hashes.next()?, size: sizes.next()? }) } else { None };
         let seq = seq.value(*columns.seqs.get(i)?);
-        nodes.push(Node {
+        let node = Node {
             id: node_id(id.value(*columns.ids.get(i)?)),
             parent: node_id(parent.value(*columns.parents.get(i)?)),
             name: name.to_owned(),
@@ -104,7 +104,8 @@ fn rows(columns: Columns) -> Option<Vec<Node>> {
             content_version: seq.wrapping_sub(*columns.content_versions.get(i)? as u64),
             place_version: seq.wrapping_sub(*columns.place_versions.get(i)? as u64),
             seq,
-        });
+        };
+        nodes.push(Some(node).filter(Node::is_possible)?);
     }
     Some(nodes)
 }

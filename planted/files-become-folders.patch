@@ -1,0 +1,15 @@
+Test: simulator
+
+A server could turn a file into a folder, and its content was forgotten.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -1771,7 +1771,7 @@
+     }
+ 
+     fn is_news(&self, node: &Node) -> bool {
+-        self.can_be(node) && self.synced(node.id).is_none_or(|old| node.seq > old.seq)
++        !self.is_unused(node.id) && self.synced(node.id).is_none_or(|old| node.seq > old.seq)
+     }
+ 
+     /// Whether the server can have answered this. Believing anything else could e.g.

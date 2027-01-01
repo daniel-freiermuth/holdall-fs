@@ -1757,8 +1757,46 @@ impl<D: ClientDisk> Client<D> {
         self.state.using(content).find(|r| !r.created).map(|r| r.id)
     }
 
+    /// This device hasn't given this ID to anything yet, so nobody can know it.
+    fn is_unused(&self, id: NodeId) -> bool {
+        id.device == self.device && id.number >= self.state.next_node
+    }
+
+    /// A file never becomes a folder, whatever the server says. Its content would be
+    /// forgotten.
+    fn can_be(&self, node: &Node) -> bool {
+        !self.is_unused(node.id)
+            && self.state.records.get(&node.id).is_none_or(|r| r.kind == node.kind)
+            && self.synced(node.id).is_none_or(|old| old.kind == node.kind)
+    }
+
     fn is_news(&self, node: &Node) -> bool {
-        self.synced(node.id).is_none_or(|old| node.seq > old.seq)
+        self.can_be(node) && self.synced(node.id).is_none_or(|old| node.seq > old.seq)
+    }
+
+    /// Whether the server can have answered this. Believing anything else could e.g.
+    /// turn two files into each other.
+    fn fits(&self, record: &Record, outcome: &Outcome) -> bool {
+        let same = |n: &Node| n.id == record.id && n.kind == record.kind;
+        match outcome {
+            Outcome::Done(n) => same(n),
+            // Only something new, which then doesn't exist itself.
+            Outcome::Merged(n) => {
+                record.sending(|a| matches!(a, Action::Create { .. }))
+                    && n.id != record.id
+                    && n.kind == record.kind
+                    && self.can_be(n)
+                    && self.synced(record.id).is_none()
+            }
+            Outcome::Conflict { original, copy } => {
+                record.sending(|a| matches!(a, Action::SetContent { .. }))
+                    && same(original)
+                    && copy.id != record.id
+                    && copy.kind == Kind::File
+                    && self.can_be(copy)
+            }
+            Outcome::NeedContent | Outcome::Refused(_) => true,
+        }
     }
 
     fn answered(&mut self, id: ChangeId, outcome: Outcome) -> Result<()> {
@@ -1766,6 +1804,9 @@ impl<D: ClientDisk> Client<D> {
             return Ok(()); // Answered before.
         };
         let mut record = self.pending(*node).clone();
+        if !self.fits(&record, &outcome) {
+            return Ok(()); // It is sent again.
+        }
         let mut writes = Vec::new();
         let learn = |writes: &mut Vec<ClientWrite>, node: &Node| {
             if self.is_news(node) {

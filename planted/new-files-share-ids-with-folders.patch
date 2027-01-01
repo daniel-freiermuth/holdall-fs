@@ -1,0 +1,15 @@
+Test: simulator
+
+A restored server had a folder with the ID of a new file, whose content was forgotten.
+
+--- a/core/src/client/recovery.rs
++++ b/core/src/client/recovery.rs
+@@ -231,7 +231,7 @@
+             // This device may have been added again, with another number.
+             let foreign = id.device != self.client.device;
+             let taken = self.client.disk.lists().incoming(*id).is_some_and(|n| n.kind != record.kind);
+-            if record.created && (foreign || taken || (sent && record.inflight.is_none())) {
++            if record.created && (foreign || (taken && id.number == u32::MAX) || (sent && record.inflight.is_none())) {
+                 // The server may know the old ID, as something it has merged.
+                 let new = self.create(record);
+                 self.ids.insert(*id, new);

@@ -9,3 +9,5 @@ workspace = true
 
 [dependencies]
 holdall-core = { workspace = true }
+postcard = { workspace = true }
+serde = { workspace = true }

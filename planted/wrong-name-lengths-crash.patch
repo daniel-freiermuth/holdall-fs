@@ -1,0 +1,15 @@
+Test: server --test columns
+
+A damaged list of files crashed whoever received it.
+
+--- a/core/src/columns.rs
++++ b/core/src/columns.rs
+@@ -85,7 +85,7 @@
+     let mut names = columns.names.as_str();
+     let mut nodes = Vec::with_capacity(columns.flags.len());
+     for (i, flags) in columns.flags.iter().enumerate() {
+-        let (name, rest) = names.split_at_checked(*columns.name_lengths.get(i)? as usize)?;
++        let (name, rest) = names.split_at(*columns.name_lengths.get(i)? as usize);
+         names = rest;
+         let content =
+             if flags & CONTENT != 0 { Some(Content { hash: hashes.next()?, size: sizes.next()? }) } else { None };

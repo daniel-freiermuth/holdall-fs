@@ -614,6 +614,8 @@ name = "holdall-simulator"
 version = "0.1.0"
 dependencies = [
  "holdall-core",
+ "postcard",
+ "serde",
 ]
 
 [[package]]

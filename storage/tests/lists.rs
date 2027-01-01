@@ -32,15 +32,15 @@ fn content(rng: &mut Rng) -> Content {
 fn node(rng: &mut Rng, seq: Seq) -> Node {
     let file = rng.percent(60);
     Node {
-        id: id(rng),
+        id: Some(id(rng)).filter(|id| *id != ROOT).unwrap_or(NodeId { device: 1, number: 0 }),
         parent: id(rng),
         name: NAMES[rng.below(NAMES.len())].into(),
         kind: if file { Kind::File } else { Kind::Folder },
         content: file.then(|| content(rng)),
         attributes: Attributes { modified: [-1, 0, i64::MAX][rng.below(3)], executable: rng.percent(50) },
         deleted: rng.percent(30),
-        content_version: rng.next_u64() >> 1,
-        place_version: rng.next_u64() >> 1,
+        content_version: rng.below(seq as usize + 1) as u64,
+        place_version: rng.below(seq as usize + 1) as u64,
         seq,
     }
 }

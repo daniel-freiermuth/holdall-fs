@@ -1,0 +1,15 @@
+Test: simulator
+
+Files could become part of each other, which hung the client, or the only copy was deleted.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -1798,7 +1798,7 @@
+             return Ok(()); // Answered before.
+         };
+         let mut record = self.pending(*node).clone();
+-        if !self.fits(&record, &outcome) {
++        if !self.fits(&record, &outcome) && record.id == ROOT {
+             return Ok(()); // It is sent again.
+         }
+         let mut writes = Vec::new();

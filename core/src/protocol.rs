@@ -1,7 +1,8 @@
 //! Identifiers and messages shared by client and server.
 
 use crate::parts::Hash;
-use serde::{Deserialize, Serialize};
+use serde::de::Error;
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 use std::time::Duration;
 
@@ -107,6 +108,31 @@ pub struct Node {
     pub seq: Seq,
 }
 
+/// In bytes.
+pub const MAX_NAME: usize = 255;
+
+/// Devices show names as they are, so a name must not be able to point anywhere
+/// else.
+pub fn is_valid_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && name.len() <= MAX_NAME && !name.contains(['/', '\0'])
+}
+
+impl Node {
+    /// Whoever receives one that isn't must not use it. Otherwise everything else
+    /// would have to expect e.g. folders with content.
+    pub(crate) fn is_possible(&self) -> bool {
+        self.id != ROOT
+            && is_valid_name(&self.name)
+            && (self.kind == Kind::File) == self.content.is_some()
+            && self.content_version.max(self.place_version) <= self.seq
+    }
+}
+
+fn possible<'de, D: Deserializer<'de>>(from: D) -> Result<Node, D::Error> {
+    let node = Node::deserialize(from)?;
+    if node.is_possible() { Ok(node) } else { Err(D::Error::custom("there can't be such a file or folder")) }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Change {
     pub id: ChangeId,
@@ -158,11 +184,16 @@ impl Action {
 pub enum Outcome {
     /// The change was handled; this is the node now. The server may have chosen
     /// another name, or kept a place or file that someone else changed first.
-    Done(Node),
+    Done(#[serde(deserialize_with = "possible")] Node),
     /// The same folder or an identical file already existed under this name.
-    Merged(Node),
+    Merged(#[serde(deserialize_with = "possible")] Node),
     /// Someone else changed the content first. Both versions are stored.
-    Conflict { original: Node, copy: Node },
+    Conflict {
+        #[serde(deserialize_with = "possible")]
+        original: Node,
+        #[serde(deserialize_with = "possible")]
+        copy: Node,
+    },
     /// Not applied; may be sent again unchanged.
     Refused(Refusal),
     /// Not applied: the content has not arrived completely.

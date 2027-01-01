@@ -1,0 +1,14 @@
+Test: simulator
+
+An answer merged a new file into a folder, and its content was forgotten.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -1785,7 +1785,6 @@
+                 record.sending(|a| matches!(a, Action::Create { .. }))
+                     && n.id != record.id
+                     && n.kind == record.kind
+-                    && self.can_be(n)
+                     && self.synced(record.id).is_none()
+             }
+             Outcome::Conflict { original, copy } => {

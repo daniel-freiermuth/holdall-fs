@@ -1,7 +1,7 @@
 //! Situations that are too rare to rely on random runs.
 
 use holdall_core::client::{Client, Limits, Recovered};
-use holdall_core::disk::Database;
+use holdall_core::disk::{ClientLists, Database};
 use holdall_core::protocol::{
     Action, Attributes, Change, Content, Kind, Node, NodeId, Outcome, ROOT, Request, Response, Seq,
 };
@@ -292,7 +292,8 @@ fn after_a_conflict(
             client.handle(Response::Results(vec![(change.id, outcome)])).unwrap();
         }
         Learns::FromTheList => {
-            client = Client::start(std::mem::take(&mut client.disk), 2, Limits::default()).unwrap().0;
+            // A new number: nothing was made with it yet.
+            client = Client::start(std::mem::take(&mut client.disk), 4, Limits::default()).unwrap().0;
             client.handle(feed(0, 3, vec![now, copy])).unwrap();
             assert!(matches!(client.finish_recovery(&BTreeMap::new()).unwrap(), Recovered::Done(_)));
         }
@@ -679,4 +680,198 @@ fn late_answers_do_not_complete_a_folder() {
     let after = "File 7".to_owned();
     client.handle(Response::Folder { folder: ROOT, after, complete: true, nodes: Vec::new() }).unwrap();
     assert!(client.children(ROOT).is_err(), "only the end of the folder was received");
+}
+
+fn first_change(client: &mut Client<SimDisk<ClientTables>>, bytes: &[u8]) -> Change {
+    client.poll().unwrap(); // Offers the content.
+    client.handle(Response::Missing { content: Content::of(bytes), offsets: Vec::new(), compared: 0 }).unwrap();
+    sent(client).expect("the change is sent")
+}
+
+/// A new file that is on its way, and its content.
+fn new_file() -> (Client<SimDisk<ClientTables>>, Change, Node) {
+    let (mut client, _) = Client::start(SimDisk::default(), 1, Limits::default()).unwrap();
+    client.handle(feed(0, 1, vec![file_1()])).unwrap();
+    let file = client.create_file(ROOT, "file", b"ours".to_vec(), Attributes::default()).unwrap();
+    let change = first_change(&mut client, b"ours");
+    let (name, content) = ("file".into(), Some(Content::of(b"ours")));
+    let node = Node { id: file, name, content, content_version: 2, ..node(0, ROOT, Kind::File, 2, false) };
+    (client, change, node)
+}
+
+fn folder(node: Node) -> Node {
+    Node { kind: Kind::Folder, content: None, ..node }
+}
+
+/// A server that somebody has taken over could otherwise make the client delete
+/// the only copy, or turn files into each other, which looks for the last one
+/// forever.
+#[test]
+fn answers_that_do_not_fit_are_ignored() {
+    let (_, _, ours) = new_file();
+    let other = Node { id: id(7), ..ours.clone() };
+    let conflict = |original: &Node, copy: &Node| Outcome::Conflict { original: original.clone(), copy: copy.clone() };
+    let to_new = [
+        Outcome::Done(other.clone()),
+        Outcome::Done(folder(ours.clone())),
+        Outcome::Merged(ours.clone()),
+        Outcome::Merged(folder(other.clone())),
+        conflict(&ours, &other),
+    ];
+    for outcome in to_new {
+        let (mut client, change, _) = new_file();
+        client.handle(Response::Results(vec![(change.id, outcome.clone())])).unwrap();
+        assert_eq!(client.unconfirmed().collect::<Vec<_>>(), [Content::of(b"ours")], "{outcome:?}");
+        assert_eq!(client.resolve(ours.id), ours.id);
+    }
+    // The server has it already, so it can't have become part of another one.
+    let (mut client, change, _) = new_file();
+    client.handle(feed(1, 2, vec![ours.clone()])).unwrap();
+    client.handle(Response::Results(vec![(change.id, Outcome::Merged(other.clone()))])).unwrap();
+    assert_eq!(client.unconfirmed().count(), 1);
+
+    let to_edited = [
+        Outcome::Done(other.clone()),
+        Outcome::Done(folder(theirs())),
+        Outcome::Merged(other.clone()),
+        conflict(&other, &conflict_copy()),
+        conflict(&folder(theirs()), &conflict_copy()),
+        conflict(&theirs(), &theirs()),
+        conflict(&theirs(), &folder(conflict_copy())),
+    ];
+    for outcome in to_edited {
+        let (mut client, _) = Client::start(SimDisk::default(), 1, Limits::default()).unwrap();
+        client.handle(feed(0, 1, vec![file_1()])).unwrap();
+        save(&mut client, b"ours");
+        let change = first_change(&mut client, b"ours");
+        client.handle(Response::Results(vec![(change.id, outcome.clone())])).unwrap();
+        assert_eq!(client.unconfirmed().collect::<Vec<_>>(), [Content::of(b"ours")], "{outcome:?}");
+    }
+}
+
+/// Otherwise its content would be forgotten.
+#[test]
+fn a_file_never_becomes_a_folder() {
+    let (mut client, _, ours) = new_file();
+    client.handle(feed(1, 3, vec![folder(theirs()), folder(ours.clone())])).unwrap();
+    assert_eq!(client.get(id(1)).unwrap().kind, Kind::File);
+    let list = |client: &Client<SimDisk<ClientTables>>, id| client.disk.lists().synced(id);
+    assert_eq!(list(&client, id(1)), Some(file_1()));
+    assert_eq!(list(&client, ours.id), None, "ours is a file");
+}
+
+/// The server can't know what was never sent. The next new file would get the
+/// same number.
+#[test]
+fn nobody_else_uses_the_next_numbers_of_this_device() {
+    for restored in [false, true] {
+        let (mut client, _, ours) = new_file();
+        let next = NodeId { number: ours.id.number + 1, ..ours.id };
+        let since = u64::from(!restored);
+        if restored {
+            client.server_restored(&[]).unwrap();
+        }
+        client.handle(feed(since, 3, vec![file_1(), Node { id: next, ..ours.clone() }, ours.clone()])).unwrap();
+        client.finish_recovery(&BTreeMap::new()).unwrap();
+        assert!(client.get(next).is_none());
+        assert_eq!(client.disk.lists().synced(ours.id), Some(ours), "but those before");
+    }
+}
+
+/// The restored server has a folder with the ID of a new file.
+#[test]
+fn a_new_file_gives_way_to_a_folder_on_a_restored_server() {
+    for was_sent in [false, true] {
+        let (mut client, _, ours) = new_file();
+        let file = if was_sent {
+            ours.id
+        } else {
+            client.create_file(ROOT, "other", b"ours".to_vec(), Attributes::default()).unwrap()
+        };
+        client.server_restored(&[]).unwrap();
+        client.handle(feed(0, 3, vec![file_1(), Node { id: file, ..folder(ours) }])).unwrap();
+        let Recovered::Done(ids) = client.finish_recovery(&BTreeMap::new()).unwrap() else { panic!("all is here") };
+        let new = ids.get(&file).expect("it has another ID now");
+        assert_eq!(client.get(*new).unwrap().content, Some(Content::of(b"ours")));
+        assert_eq!(client.get(file).unwrap().kind, Kind::Folder);
+    }
+}
+
+/// An ID that means a file here and a folder on the restored server.
+#[test]
+fn a_file_is_brought_back_beside_a_folder_with_its_id() {
+    let (mut client, _) = Client::start(SimDisk::default(), 1, Limits::default()).unwrap();
+    client.handle(feed(0, 1, vec![file_1()])).unwrap();
+    client.server_restored(&[]).unwrap();
+    client.handle(feed(0, 1, vec![folder(file_1())])).unwrap();
+    let needed = client.finish_recovery(&BTreeMap::new()).unwrap();
+    assert_eq!(needed, Recovered::Needs(vec![file_1().content.unwrap()]), "the file isn't the folder");
+}
+
+/// The same for an answer that turns a new file into a folder known already. A
+/// fuzzer has found this one.
+#[test]
+fn a_new_file_never_becomes_part_of_a_folder() {
+    let known = folder(Node { id: id(7), ..conflict_copy() });
+    let as_file = Node { id: id(7), ..conflict_copy() };
+    for has_changed in [false, true] {
+        let (mut client, change, _) = new_file();
+        client.handle(feed(1, 3, vec![known.clone()])).unwrap();
+        if has_changed {
+            client.set_attributes(id(7), CHANGED).unwrap();
+        }
+        client.handle(Response::Results(vec![(change.id, Outcome::Merged(as_file.clone()))])).unwrap();
+        assert_eq!(client.unconfirmed().count(), 1);
+
+        let (mut client, _) = Client::start(SimDisk::default(), 1, Limits::default()).unwrap();
+        client.handle(feed(0, 3, vec![file_1(), known.clone()])).unwrap();
+        save(&mut client, b"ours");
+        let change = first_change(&mut client, b"ours");
+        let outcome = Outcome::Conflict { original: theirs(), copy: as_file.clone() };
+        client.handle(Response::Results(vec![(change.id, outcome)])).unwrap();
+        assert_eq!(client.unconfirmed().count(), 1);
+    }
+}
+
+/// After a restore, the server may give an ID a second time. Which files then
+/// still are the same one, and keep their ID?
+#[test]
+fn the_same_place_or_content_means_the_same_file_after_a_restore() {
+    let moved = |n: Node| Node { name: "moved".into(), ..n };
+    let other = |n: Node| Node { content: Some(Content::of(b"theirs")), ..n };
+    let (ours, copy) = (file_1(), Node { id: COPY, ..file_1() });
+    let cases = [
+        (&ours, ours.clone(), true),
+        (&ours, moved(ours.clone()), true),
+        (&ours, other(ours.clone()), true),
+        (&ours, other(moved(ours.clone())), false),
+        // The server chooses the IDs of conflict copies, so they say nothing.
+        (&copy, moved(copy.clone()), false),
+        (&copy, other(copy.clone()), false),
+    ];
+    for (known, now, same) in cases {
+        let (mut client, _) = Client::start(SimDisk::default(), 1, Limits::default()).unwrap();
+        client.handle(feed(0, 1, vec![known.clone()])).unwrap();
+        let content = known.content.unwrap();
+        client.disk.cache.insert(content, 1u32.to_le_bytes().to_vec());
+        assert!(client.disk.restore(content));
+        client.server_restored(&[]).unwrap();
+        client.handle(feed(0, 1, vec![now.clone()])).unwrap();
+        let Recovered::Done(ids) = client.finish_recovery(&BTreeMap::from([(content, true)])).unwrap() else {
+            panic!("everything is here")
+        };
+        assert_eq!(!ids.contains_key(&known.id), same, "{now:?}");
+    }
+}
+
+/// An answer that was overtaken by others.
+#[test]
+fn only_later_changes_are_news() {
+    let (mut client, _) = Client::start(SimDisk::default(), 1, Limits::default()).unwrap();
+    client.handle(feed(0, 2, vec![Node { seq: 2, ..file_1() }])).unwrap();
+    for (seq, is_news) in [(1, false), (2, false), (3, true)] {
+        let node = Node { name: "moved".into(), seq, ..file_1() };
+        client.handle(Response::Name { folder: ROOT, name: "moved".into(), nodes: vec![node] }).unwrap();
+        assert_eq!(client.get(id(1)).unwrap().name == "moved", is_news, "{seq}");
+    }
 }

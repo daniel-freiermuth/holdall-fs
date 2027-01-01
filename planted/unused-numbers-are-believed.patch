@@ -1,0 +1,15 @@
+Test: simulator
+
+The server could use the number that the next new file gets.
+
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -1759,7 +1759,7 @@
+ 
+     /// This device hasn't given this ID to anything yet, so nobody can know it.
+     fn is_unused(&self, id: NodeId) -> bool {
+-        id.device == self.device && id.number >= self.state.next_node
++        id.device == self.device && id.number == u32::MAX
+     }
+ 
+     fn is_news(&self, node: &Node) -> bool {
