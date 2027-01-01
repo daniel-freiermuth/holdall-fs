@@ -6,7 +6,7 @@
 use holdall_core::client::{Client, Error, Handle, Recovered, Unknown, View};
 use holdall_core::disk::{ClientLists, Database};
 use holdall_core::protocol::*;
-use holdall_core::server::Server;
+use holdall_core::server::{Origin, Server};
 use holdall_simulator::{
     ClientTables, Crash, Rng, SERVER_LIMITS, ServerTables, SimDisk, client_limits, compare_parts, for_each_seed, sync,
     work,
@@ -239,7 +239,8 @@ impl World {
                 work(&mut self.server, begun).unwrap();
             }
         }
-        let reply = self.server.exchange([0; 16], true, i as u32 + 1, envelope).unwrap().content;
+        let reply =
+            self.server.exchange([0; 16], true, Origin { device: i as u32 + 1, time: 0 }, envelope).unwrap().content;
         sync(&mut self.server).unwrap();
         if self.lossy && self.rng.percent(10) {
             self.log(|| format!("{}: the answer is lost", i + 1));

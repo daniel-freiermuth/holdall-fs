@@ -1,0 +1,14 @@
+Test: simulator --test server
+
+If one request changes a file several times, the history only has the last state.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -707,6 +707,7 @@
+     /// Needs a new number each time, see `next_seq`.
+     fn put(&mut self, mut node: Node) -> Node {
+         node.seq = self.seq;
++        self.history.retain(|n| n.id != node.id);
+         self.history.push(node.clone());
+         if let Some(old) = self.nodes.insert(node.id, node.clone()) {
+             self.places.remove(old.parent, &old.name, old.id);

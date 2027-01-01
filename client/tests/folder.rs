@@ -4,7 +4,7 @@
 //! leaves no mounts behind. `SEED=42` repeats one random run.
 
 use holdall_core::protocol::{Attributes, Content, Kind, Node, NodeId, PROTOCOL, PROTOCOL_HEADER, ROOT};
-use holdall_core::server::ServerWrite;
+use holdall_core::server::{Origin, ServerWrite};
 use holdall_simulator::Rng;
 use holdall_storage::Db;
 use rustix::net::{self, AddressFamily, SocketType};
@@ -1214,7 +1214,7 @@ fn seed_server(world: &mut World, folders: u32, files: u32) {
         let modified = 1_700_000_000_000_000_000 + (rng.next_u64() >> 8) as i64;
         let attributes = Attributes { modified, executable: false };
         let versions = (seq, seq);
-        writes.push(ServerWrite::Node(Node {
+        let node = Node {
             id,
             parent,
             name,
@@ -1225,10 +1225,11 @@ fn seed_server(world: &mut World, folders: u32, files: u32) {
             content_version: versions.0,
             place_version: versions.1,
             seq,
-        }));
+        };
+        writes.push(ServerWrite::History(node.clone(), Origin { device: 1, time: 1 }));
+        writes.push(ServerWrite::Node(node));
         if let Some(content) = content {
             writes.push(ServerWrite::Content(content));
-            writes.push(ServerWrite::Version(id, seq, content));
         }
         if writes.len() > 100_000 || last {
             writes.push(ServerWrite::Counters { seq, next_node: number + 1 });

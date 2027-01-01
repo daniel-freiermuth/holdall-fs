@@ -1,0 +1,17 @@
+Test: simulator --test simulation
+
+The history doesn't say that something was deleted, so an earlier state has too much.
+
+--- a/core/src/server.rs
++++ b/core/src/server.rs
+@@ -707,7 +707,9 @@
+     /// Needs a new number each time, see `next_seq`.
+     fn put(&mut self, mut node: Node) -> Node {
+         node.seq = self.seq;
+-        self.history.push(node.clone());
++        if !node.deleted {
++            self.history.push(node.clone());
++        }
+         if let Some(old) = self.nodes.insert(node.id, node.clone()) {
+             self.places.remove(old.parent, &old.name, old.id);
+         }

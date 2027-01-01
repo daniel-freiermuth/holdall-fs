@@ -156,6 +156,8 @@ struct World {
     written: BTreeSet<Content>,
     /// Saved content and how often a user gave it up.
     saved: BTreeMap<Content, usize>,
+    /// How everything on the server was after some changes.
+    past: BTreeMap<Seq, BTreeMap<NodeId, Node>>,
     /// With one client, the exact expected tree.
     expected: Option<Tree>,
     stats: Stats,
@@ -185,6 +187,7 @@ pub fn run(seed: u64, config: Config, log: bool) -> Stats {
         next_token: 0,
         written: BTreeSet::from([Content::of(COMMON)]),
         saved: BTreeMap::new(),
+        past: BTreeMap::new(),
         expected: (config.clients == 1 && !config.power_cuts).then(Tree::new),
         stats: Stats::default(),
         log,
@@ -193,6 +196,9 @@ pub fn run(seed: u64, config: Config, log: bool) -> Stats {
     for now in 1..=config.steps {
         world.now = now;
         world.step();
+        if now % 20 == 0 {
+            world.past.insert(world.server.state().seq, world.server.disk.lists().nodes.clone());
+        }
     }
     world.log(|| "everything works again, all changes must arrive".into());
     world.settle();
@@ -710,6 +716,9 @@ impl World {
         self.held.clear();
         self.syncing = None;
         self.server.restart().expect("no crash armed");
+        // A power cut may have undone the last changes, and others get their numbers.
+        let last = self.server.state().seq;
+        self.past.retain(|seq, _| *seq <= last);
     }
 
     // ---- Network ----
@@ -969,9 +978,13 @@ impl World {
         let tables = self.server.disk.lists();
         let live: Vec<&Node> = tables.nodes.values().filter(|n| !n.deleted && n.id != ROOT).collect();
 
-        for (_, _, hash) in &tables.versions {
-            let bytes = self.server.disk.peek(*hash).expect("a version has lost its content");
-            assert_eq!(Content::of(bytes), *hash, "stored content is damaged");
+        for hash in tables.history.values().filter_map(|(n, _)| n.content).collect::<BTreeSet<_>>() {
+            let bytes = self.server.disk.peek(hash).expect("a version has lost its content");
+            assert_eq!(Content::of(bytes), hash, "stored content is damaged");
+        }
+        self.past.insert(self.server.state().seq, tables.nodes.clone());
+        for (seq, nodes) in &self.past {
+            assert_eq!(tables.at(*seq), *nodes, "the history tells something else about change {seq}");
         }
         for n in &live {
             assert!(n.parent == ROOT || !tables.nodes[&n.parent].deleted, "{n:?} lies in a deleted folder");

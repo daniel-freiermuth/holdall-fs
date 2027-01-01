@@ -3,7 +3,7 @@
 use holdall_core::client::ClientWrite;
 use holdall_core::disk::{ClientLists, ServerLists};
 use holdall_core::protocol::*;
-use holdall_core::server::ServerWrite;
+use holdall_core::server::{Origin, ServerWrite};
 use holdall_simulator::{ClientTables, Rng, ServerTables, Tables};
 use holdall_storage::Db;
 use std::path::{Path, PathBuf};
@@ -50,6 +50,31 @@ fn sorted(mut nodes: Vec<Node>) -> Vec<Node> {
     nodes
 }
 
+/// The newest states in the database's history.
+fn last_states(db: &Db<ServerWrite>, count: usize) -> Vec<(Node, Origin)> {
+    let sql = "SELECT seq, node, parent, name, hash, size, modified, executable, deleted, device, time
+               FROM history ORDER BY seq DESC LIMIT ?1";
+    let id = |number: i64| NodeId { device: (number as u64 >> 32) as u32, number: number as u32 };
+    let mut statement = db.connection().prepare(sql).unwrap();
+    let states = statement.query_map([count as i64], |r| {
+        let content = r.get::<_, Option<[u8; 32]>>(4)?.zip(r.get::<_, Option<i64>>(5)?);
+        let node = Node {
+            id: id(r.get(1)?),
+            parent: id(r.get(2)?),
+            name: r.get(3)?,
+            kind: if content.is_some() { Kind::File } else { Kind::Folder },
+            content: content.map(|(hash, size)| Content { hash, size: size as u64 }),
+            attributes: Attributes { modified: r.get(6)?, executable: r.get(7)? },
+            deleted: r.get(8)?,
+            content_version: 0,
+            place_version: 0,
+            seq: r.get::<_, i64>(0)? as u64,
+        };
+        Ok((node, Origin { device: r.get(9)?, time: r.get(10)? }))
+    });
+    states.unwrap().collect::<Result<_, _>>().unwrap()
+}
+
 #[test]
 fn the_server_lists_match() {
     let path = path("server-lists.db");
@@ -61,7 +86,7 @@ fn the_server_lists_match() {
             ServerWrite::Counters { seq, next_node: seq as u32 },
             ServerWrite::Node(node(&mut rng, seq)),
             ServerWrite::Content(content(&mut rng)),
-            ServerWrite::Version(id(&mut rng), seq, content(&mut rng)),
+            ServerWrite::History(node(&mut rng, seq), Origin { device: rng.below(3) as u32, time: -(seq as i64) }),
             ServerWrite::Applied(change(&mut rng), Outcome::Done(node(&mut rng, seq))),
             ServerWrite::Merged(id(&mut rng), id(&mut rng)),
             ServerWrite::Installation(rng.below(3) as u32, [seq as u8; 16]),
@@ -86,6 +111,10 @@ fn the_server_lists_match() {
         assert_eq!(db.changed(since, limit), tables.changed(since, limit));
         assert_eq!(db.has_content(c), tables.has_content(c));
         assert_eq!(db.has_version(node, c), tables.has_version(node, c));
+        let states = tables.history.values().rev().take(3);
+        // The history doesn't need the other two numbers: they are in there, too.
+        let states = states.map(|(n, o)| (Node { content_version: 0, place_version: 0, ..n.clone() }, *o));
+        assert_eq!(last_states(&db, 3), states.collect::<Vec<_>>());
         assert_eq!(db.answer(change), tables.answer(change));
         assert_eq!(db.last_answer(device), tables.last_answer(device));
         assert_eq!(db.merged(node), tables.merged(node));

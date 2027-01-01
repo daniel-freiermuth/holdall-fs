@@ -30,11 +30,6 @@ Nothing in progress.
 
 ## Next
 
-### 81. Record when and by which device a version was made
-
-- **Why:** the server only keeps the old contents and their order. Nobody can add the rest later, so it has to be done before real files go in. Restoring the state before an attack needs it, and so does tracking who changed what.
-- **Done when:** the server records time and device for every version, also for renames, moves and deletions, and an existing database is upgraded without losing anything.
-
 ### 60. Full speed on a gigabit connection
 
 - **Why:** the requirements ask for at least 80 MB/s for large files. With 50 ms and 100 MB/s, downloads only reach about 11 MB/s and uploads 20, because too little is under way at once. So far only measured on one machine, without a real network.
@@ -45,12 +40,16 @@ Nothing in progress.
 - **Why:** with 2% of them lost, 50 ms and 1 MB/s, downloads reach 650 KB/s and uploads 870. A lost packet delays the beginning of an answer, which looks like a long queue, so fewer parts are read at once. Uploads measure the queue with separate tiny requests.
 - **Done when:** downloads are as fast as uploads without BBR (`LOSS=2`, `speed_of_a_large_file`), and opening files doesn't take longer.
 
+### 85. Download only changed parts of large files
+
+- **Why:** uploads already do. After a small change elsewhere, a movie or disk image that is here completely is fetched again when it is read: at 1 MB/s, 17 minutes for 1 GB.
+- **Done when:** parts that an older version on this device already has aren't fetched, every part is still checked, and a damaged old version does no harm.
+
 ## Later
 
 ### Milestone 2: pending changes
 
 - **19. Instant moving and copying inside the folder.** Moving already is, except between shared folders later. Copies could reuse the content instead of reading and storing it again.
-- **85. Download only changed parts of large files.** Uploads already do. After a small change elsewhere, a movie or disk image that is here completely is fetched again when it is read.
 - **83. Priorities between devices.** Each client only orders its own transfers. If one downloads something large, others still wait behind it on the server's 1 MB/s. The server would have to answer small requests first.
 - **84. Smaller pieces over very slow connections.** Everything waits for the part under way, 256 KB. At 10 KB/s that is 25 s, and opening a file beside a movie takes 27 s, even longer than before number 14 (18 s). Probably rare.
 - **76. Deleted files are still uploaded** if their upload has begun while they were open. Nothing is wrong afterwards, but for a large file it wastes time and space.
@@ -117,7 +116,7 @@ Nothing in progress.
 - **92. HTTP/3** instead of several connections with HTTP/1.1. It runs in the program instead of the system, so uploads could use BBR without root, and a connection can survive a change of network. By itself it doesn't help against lost packets: all streams share one speed limit, and with Cubic every loss lowers it. Costs: a younger library, and HTTP/1.1 is still needed where UDP is blocked. Uploads are already close to the full speed, so it needs another reason, e.g. a phone app. Measure through Caddy first, as for HTTP/2 (`design.md`, section 5).
 - **48. Other storage than a local disk**, e.g. S3. The core already reaches storage only through an interface; the server's content files don't yet. Needs a reason first.
 - **80. A folder for Windows or macOS.** `core` and most of the client don't depend on Linux; the folder itself does (FUSE), and so do instant copies and noticing new networks. First find out what each system offers for files that are downloaded when opened.
-- **25. List and restore old versions and deleted files.** The server keeps them, but nobody can get at them without reading its database by hand. A command for the admin would be a small first step; the comfortable way for users can wait.
+- **25. List and restore old versions and deleted files.** The server remembers every state with its device and time, but nobody can get at them without reading its database by hand. A command for the admin would be a small first step; the comfortable way for users can wait.
 - **41. Per-folder cache rules**, e.g. "remove movies after one day".
 
 ## Questions for Daniel

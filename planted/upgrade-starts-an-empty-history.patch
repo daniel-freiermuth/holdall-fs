@@ -1,0 +1,16 @@
+Test: storage --test formats
+
+After an upgrade, the history only has what changes from then on. Where a file was before
+its first change is lost.
+
+--- a/storage/src/server.rs
++++ b/storage/src/server.rs
+@@ -48,7 +48,7 @@
+     ) STRICT;
+     CREATE INDEX states ON history (node);
+     INSERT INTO history (seq, node, parent, name, hash, size, modified, executable, deleted)
+-        SELECT seq, id, parent, name, hash, size, modified, executable, deleted FROM nodes;
++        SELECT seq, id, parent, name, hash, size, modified, executable, deleted FROM nodes WHERE 0;
+     INSERT INTO history (seq, node, hash, size, deleted)
+         SELECT seq, node, hash, size, 0 FROM versions v WHERE NOT EXISTS (
+             SELECT 1 FROM history h WHERE h.seq = v.seq AND h.node = v.node AND h.hash = v.hash AND h.size = v.size

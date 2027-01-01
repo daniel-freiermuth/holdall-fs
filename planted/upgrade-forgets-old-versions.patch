@@ -1,0 +1,16 @@
+Test: storage --test formats
+
+Upgrading an older database only takes over the present state. Nobody gets at the old
+contents any more.
+
+--- a/storage/src/server.rs
++++ b/storage/src/server.rs
+@@ -50,7 +50,7 @@
+     INSERT INTO history (seq, node, parent, name, hash, size, modified, executable, deleted)
+         SELECT seq, id, parent, name, hash, size, modified, executable, deleted FROM nodes;
+     INSERT INTO history (seq, node, hash, size, deleted)
+-        SELECT seq, node, hash, size, 0 FROM versions v WHERE NOT EXISTS (
++        SELECT seq, node, hash, size, 0 FROM versions v WHERE 0 AND NOT EXISTS (
+             SELECT 1 FROM history h WHERE h.seq = v.seq AND h.node = v.node AND h.hash = v.hash AND h.size = v.size
+         );
+     DROP TABLE versions;";

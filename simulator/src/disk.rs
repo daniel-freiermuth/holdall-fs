@@ -4,7 +4,7 @@ use holdall_core::client::Client;
 use holdall_core::disk::{ClientDisk, Database, Done, Result, ServerDisk, Stopped};
 use holdall_core::parts::{Hash, leaf};
 use holdall_core::protocol::{Content, Envelope, Id, Reply, Request, Response};
-use holdall_core::server::{Answer, Server, Work};
+use holdall_core::server::{Answer, Origin, Server, Work};
 use std::collections::BTreeMap;
 
 /// Tiny, so that short contents have several.
@@ -329,7 +329,8 @@ pub fn ask(
     let requests = vec![request];
     // Messages may be old here, which real connections prevent.
     let envelope = Envelope { installation, server: None, reached: None, next_change: u64::MAX, requests };
-    let Answer { content, after } = server.exchange(SERVER, may_write, device, envelope)?;
+    let Answer { content, after } =
+        server.exchange(SERVER, may_write, Origin { device, time: i64::from(device) }, envelope)?;
     match content {
         Reply::Ok { mut responses, .. } => Ok(Answer { content: responses.pop(), after }),
         Reply::Halt(halt) => panic!("stopped: {halt:?}"),

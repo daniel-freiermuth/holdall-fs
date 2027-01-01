@@ -35,11 +35,11 @@ use holdall_core::parts;
 use holdall_core::protocol::{
     self as protocol, Envelope, Id, LONGEST_WAIT, PROTOCOL, PROTOCOL_HEADER, ReadRequest, Seq, WaitRequest,
 };
-use holdall_core::server::{Limits, Server, Work};
+use holdall_core::server::{Limits, Origin, Server, Work};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tokio::time::timeout;
 
@@ -81,6 +81,11 @@ fn broken(e: io::Error) -> StatusCode {
 fn is_list(request: &protocol::Request) -> bool {
     use protocol::Request::{Feed, Folder, Name};
     matches!(request, Feed { .. } | Folder { .. } | Name { .. })
+}
+
+/// In nanoseconds since 1970.
+fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64)
 }
 
 /// Small ones come first and together, so they don't wait for large ones.
@@ -196,7 +201,8 @@ impl App {
         }
         let working = |server: &mut Server<Disk>| envelope.requests.iter().any(|r| server.is_working(device, r));
         drop(self.finished.wait_timeout_while(self.core(), self.patience, working));
-        let answer = self.with_core(|server| server.exchange(self.id, true, device, envelope))?;
+        let origin = Origin { device, time: now() };
+        let answer = self.with_core(|server| server.exchange(self.id, true, origin, envelope))?;
         if answer.after > 0 {
             self.sync(answer.after)?;
         }
@@ -410,6 +416,26 @@ mod tests {
         let content = Content::of(CONTENT);
         let missing = exchange(&app, 1, protocol::Request::Offer { content });
         assert_eq!(missing, Ok(Some(Response::Missing { content, offsets: vec![0], compared: 0 })));
+        std::fs::remove_dir_all(&app.folder).unwrap();
+    }
+
+    #[test]
+    fn the_history_says_who_and_when() {
+        let app = start("history");
+        let commit = upload(&app);
+        let work = app.core().begin(true, 1, &commit).unwrap();
+        app.work(work);
+        let before = now();
+        let answer = exchange(&app, 1, commit);
+        assert!(matches!(answer, Ok(Some(Response::Results(r))) if matches!(r[0].1, Outcome::Done(_))));
+        let server = app.core();
+        let history = "SELECT device, time FROM history";
+        let (device, time): (u32, i64) =
+            server.disk.lists().connection().query_row(history, [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(device, 1);
+        assert!((before..=now()).contains(&time), "{before} {time}");
+        assert!(time > 1_790_000_000_000_000_000, "not in nanoseconds since 1970");
+        drop(server);
         std::fs::remove_dir_all(&app.folder).unwrap();
     }
 

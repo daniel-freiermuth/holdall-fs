@@ -3,13 +3,14 @@
 use holdall_core::disk::{Database, Done, ServerLists, Stopped};
 use holdall_core::parts::leaf;
 use holdall_core::protocol::*;
-use holdall_core::server::{Server, Work};
+use holdall_core::server::{Origin, Server, Work};
 use holdall_simulator::{Job, PART, SERVER_LIMITS, ServerTables, SimDisk, ask, handle, work};
 
 const SERVER: Id = [9; 16];
 const CLIENT: Id = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
 const RUN: Id = [5; 16];
 const ATTRIBUTES: Attributes = Attributes { modified: 5, executable: true };
+const BY_ONE: Origin = Origin { device: 1, time: 77 };
 
 struct World {
     server: Server<SimDisk<ServerTables>>,
@@ -252,6 +253,73 @@ fn uploads_are_refused_without_access_or_above_the_limit() {
     assert!(!world.server.is_receiving(1, too_large), "stored a part of something that is refused");
 }
 
+/// Also of what happens to others along the way, and of every step in one request.
+#[test]
+fn every_change_is_remembered_with_its_origin() {
+    let mut world = World::new();
+    let [folder, file, other] = [1, 2, 3].map(|number| NodeId { device: 1, number });
+    let [old, new] = ["old", "new"].map(|text| world.upload(text));
+    let theirs = Content::of(b"theirs");
+    let attributes = ATTRIBUTES;
+    let create = |parent, name: &str, content: Option<Content>| {
+        let kind = if content.is_some() { Kind::File } else { Kind::Folder };
+        Action::Create { parent, name: name.into(), kind, content, attributes }
+    };
+    world.done(folder, create(ROOT, "folder", None));
+    world.done(file, create(folder, "file", Some(old)));
+    let changes = [
+        Action::SetContent { base: 2, content: new, attributes },
+        Action::Move { base: 2, parent: ROOT, name: "moved".into() },
+        Action::SetAttributes { base: 3, attributes: Attributes::default() },
+        Action::Delete { base: 3 },
+    ];
+    let change = |device, number, node, action| Change { id: ChangeId { device, number }, node, action };
+    let changes = (10..).zip(changes).map(|(n, action)| change(1, n, file, action)).collect();
+    world.handle(Request::Commit { changes });
+    world.changes = 20;
+    world.done(folder, Action::Delete { base: 1 });
+
+    // Someone else saves the deleted file, and something into the deleted folder.
+    let content = theirs;
+    let changes = vec![
+        change(2, 1, file, Action::SetContent { base: 2, content, attributes }),
+        change(2, 2, NodeId { device: 2, number: 1 }, create(folder, "theirs", Some(theirs))),
+    ];
+    let parts = [(0, "their"), (5, "s")];
+    let parts = parts.map(|(offset, bytes)| Request::Part { content, offset, bytes: bytes.into() });
+    for request in parts.into_iter().chain([Request::Commit { changes }]) {
+        handle(&mut world.server, true, 2, request).unwrap();
+    }
+    world.done(other, create(ROOT, "last", Some(old)));
+
+    let lists = world.server.disk.lists();
+    let states = lists.history.iter().map(|(seq, (n, origin))| {
+        assert_eq!((*seq, origin.time), (n.seq, i64::from(origin.device)), "the time of this device");
+        let text = n
+            .content
+            .map_or("", |c| ["old", "new", "theirs"][[old, new, theirs].iter().position(|x| *x == c).unwrap()]);
+        let parent = if n.parent == ROOT { "" } else { "folder/" };
+        let gone = if n.deleted { " deleted" } else { "" };
+        format!("{seq}: {} {parent}{} {text}{gone}", origin.device, n.name)
+    });
+    let expected = [
+        "1: 1 folder ",
+        "2: 1 folder/file old",
+        "3: 1 folder/file new",
+        "4: 1 moved new",
+        "5: 1 moved new",
+        "6: 1 moved new deleted",
+        "7: 1 folder  deleted",
+        "8: 2 moved theirs",
+        "9: 2 folder ",
+        "10: 2 folder/theirs theirs",
+        "11: 1 last old",
+    ];
+    assert_eq!(states.collect::<Vec<_>>(), expected);
+    assert_eq!(lists.history[&5].0.attributes, Attributes::default());
+    assert_eq!(lists.at(11), lists.nodes);
+}
+
 #[test]
 fn sides_that_do_not_fit_together_stop() {
     let mut world = World::new();
@@ -261,7 +329,7 @@ fn sides_that_do_not_fit_together_stop() {
     let mut ask = |server, installation, seq, next_change, request: Request| {
         let reached = Some(Position { run: 1, run_id: RUN, seq });
         let envelope = Envelope { installation, server, reached, next_change, requests: vec![request] };
-        match world.server.exchange(SERVER, true, 1, envelope).unwrap().content {
+        match world.server.exchange(SERVER, true, BY_ONE, envelope).unwrap().content {
             Reply::Ok { server, .. } => {
                 assert_eq!(server, SERVER);
                 None
@@ -435,7 +503,7 @@ fn many_offers_have_a_small_answer() {
     let offer = |n: u8| Request::Offer { content: Content { hash: [n; 32], size: 1 << 44 } };
     let requests = (0..100).map(offer).collect();
     let envelope = Envelope { installation: CLIENT, server: None, reached: None, next_change: 1, requests };
-    let Reply::Ok { responses, .. } = world.server.exchange(SERVER, true, 1, envelope).unwrap().content else {
+    let Reply::Ok { responses, .. } = world.server.exchange(SERVER, true, BY_ONE, envelope).unwrap().content else {
         panic!()
     };
     let count = |r: &Response| match r {
@@ -617,7 +685,7 @@ fn nobody_hears_of_a_change_before_it_is_durable() {
         let installation = device.to_le_bytes().repeat(4).try_into().unwrap();
         let requests = vec![request];
         let envelope = Envelope { installation, server: None, reached: None, next_change: 5_000, requests };
-        let answer = world.server.exchange(SERVER, true, device, envelope).unwrap();
+        let answer = world.server.exchange(SERVER, true, Origin { device, ..BY_ONE }, envelope).unwrap();
         let Reply::Ok { position, mut responses, .. } = answer.content else { panic!("stopped") };
         (responses.pop().unwrap(), position.seq, answer.after)
     };

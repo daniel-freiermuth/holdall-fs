@@ -4,7 +4,7 @@ use holdall_core::client::{ClientState, ClientWrite};
 use holdall_core::disk::{ClientLists, ServerLists};
 use holdall_core::places::Places;
 use holdall_core::protocol::{ChangeId, Content, Node, NodeId, Outcome, ROOT, Seq};
-use holdall_core::server::{ServerState, ServerWrite};
+use holdall_core::server::{Origin, ServerState, ServerWrite};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub trait Tables: Clone + Default {
@@ -92,9 +92,17 @@ pub struct ServerTables {
     pub nodes: BTreeMap<NodeId, Node>,
     places: Places,
     contents: BTreeSet<Content>,
-    pub versions: BTreeSet<(NodeId, Seq, Content)>,
+    pub history: BTreeMap<Seq, (Node, Origin)>,
     answers: BTreeMap<ChangeId, Outcome>,
     merged: BTreeMap<NodeId, NodeId>,
+}
+
+impl ServerTables {
+    /// All files and folders as they were after this change, only from the history.
+    pub fn at(&self, seq: Seq) -> BTreeMap<NodeId, Node> {
+        // Later ones replace earlier ones.
+        self.history.range(..=seq).map(|(_, (n, _))| (n.id, n.clone())).collect()
+    }
 }
 
 impl Tables for ServerTables {
@@ -119,8 +127,9 @@ impl Tables for ServerTables {
             ServerWrite::Content(c) => {
                 self.contents.insert(*c);
             }
-            ServerWrite::Version(node, seq, c) => {
-                self.versions.insert((*node, *seq, *c));
+            ServerWrite::History(n, origin) => {
+                let old = self.history.insert(n.seq, (n.clone(), *origin));
+                assert!(old.is_none(), "{n:?} takes the place of {old:?}");
             }
             ServerWrite::Applied(id, outcome) => {
                 self.answers.insert(*id, outcome.clone());
@@ -159,7 +168,7 @@ impl ServerLists for ServerTables {
     }
 
     fn has_version(&self, node: NodeId, content: Content) -> bool {
-        self.versions.iter().any(|v| v.0 == node && v.2 == content)
+        self.history.values().any(|(n, _)| (n.id, n.content) == (node, Some(content)))
     }
 
     fn answer(&self, change: ChangeId) -> Option<Outcome> {

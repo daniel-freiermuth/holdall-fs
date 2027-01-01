@@ -8,7 +8,7 @@
 use holdall_core::client::{ClientWrite, Record, Recovery};
 use holdall_core::disk::{ClientLists, ServerLists};
 use holdall_core::protocol::*;
-use holdall_core::server::ServerWrite;
+use holdall_core::server::{Origin, ServerWrite};
 use holdall_simulator::{ClientTables, ServerTables, Tables};
 use holdall_storage::Db;
 use std::fs;
@@ -129,7 +129,10 @@ fn server_samples(format: i64) -> Vec<ServerWrite> {
     }
     writes.extend((1..9).map(|n| ServerWrite::Node(node(n))));
     writes.extend((1..5).map(|n| ServerWrite::Content(content(n))));
-    writes.extend((1..5).map(|n| ServerWrite::Version(id(4), n.into(), content(n))));
+    // The older samples have the same contents of this file, and nothing else.
+    let old = |n: u8| Node { content: Some(content(n)), seq: n.into(), ..node(4) };
+    let origin = |n: Seq| Origin { device: 300 + n as u32, time: 1_000_000 * n as i64 };
+    writes.extend((1..5).map(old).chain((1..9).map(node)).map(|n| ServerWrite::History(n.clone(), origin(n.seq))));
     writes.extend(
         outcomes()
             .into_iter()
@@ -148,6 +151,44 @@ fn outcomes() -> Vec<Outcome> {
     ];
     outcomes.extend(REFUSALS.map(Outcome::Refused));
     outcomes
+}
+
+/// Number, file, place, name, content, attributes, deleted, device and time.
+type State = (i64, i64, Option<i64>, Option<String>, Option<i64>, Option<(i64, bool)>, bool, Option<(u32, i64)>);
+
+fn history(db: &Db<ServerWrite>) -> Vec<State> {
+    let sql = "SELECT seq, node, parent, name, hash, size, modified, executable, deleted, device, time
+               FROM history ORDER BY seq";
+    let mut statement = db.connection().prepare(sql).unwrap();
+    let rows = statement.query_map([], |r| {
+        let size: Option<i64> = r.get(5)?;
+        // Each content has its own size here.
+        assert_eq!(r.get::<_, Option<[u8; 32]>>(4)?, size.map(|size| content((size / 1_000) as u8).hash));
+        let attributes = r.get::<_, Option<i64>>(6)?.zip(r.get(7)?);
+        let origin = r.get::<_, Option<u32>>(9)?.zip(r.get(10)?);
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, size, attributes, r.get(8)?, origin))
+    });
+    rows.unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+/// Before format 4, only the contents were kept and the present state of everything.
+fn expected_history(tables: &ServerTables, format: i64) -> Vec<State> {
+    let number = |id: NodeId| (i64::from(id.device) << 32) | i64::from(id.number);
+    let state = |(n, origin): &(Node, Origin)| {
+        let known = format > 3 || tables.nodes.get(&n.id) == Some(n);
+        let attributes = (n.attributes.modified, n.attributes.executable);
+        (
+            n.seq as i64,
+            number(n.id),
+            known.then_some(number(n.parent)),
+            known.then(|| n.name.clone()),
+            n.content.map(|c| c.size as i64),
+            known.then_some(attributes),
+            n.deleted,
+            (format > 3).then_some((origin.device, origin.time)),
+        )
+    };
+    tables.history.values().map(state).collect()
 }
 
 fn sample(side: &str, format: i64) -> PathBuf {
@@ -221,6 +262,7 @@ fn every_server_format_is_readable() {
             assert_eq!(db.has_version(id(4), content(n)), (1..5).contains(&n));
         }
         assert_eq!(db.merged(id(40)), Some(id(4)));
+        assert_eq!(history(&db), expected_history(&tables, format), "format {format}");
         drop(db);
         assert_eq!(schema(&path), new_schema::<ServerWrite>("server"), "format {format}");
     }

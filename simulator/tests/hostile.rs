@@ -184,7 +184,8 @@ impl World {
             assert!(n.seq <= state.seq && n.content_version <= n.seq && n.place_version <= n.seq, "{n:?}");
             if let Some(content) = n.content {
                 assert!(now.has_content(content), "{n:?} without content after {after:?}");
-                assert!(now.versions.contains(&(n.id, n.content_version, content)), "{n:?} has no version");
+                let made = now.history.get(&n.content_version).map(|(n, _)| (n.id, n.content));
+                assert_eq!(made, Some((n.id, Some(content))), "{n:?} has no version");
             }
             if n.deleted {
                 continue;
@@ -199,7 +200,9 @@ impl World {
                 assert!(steps <= now.nodes.len(), "{n:?} is in a loop after {after:?}");
             }
         }
-        assert!(now.versions.is_superset(&self.before.versions), "an old version was lost after {after:?}");
+        let lost = self.before.history.iter().find(|(seq, old)| now.history.get(seq) != Some(old));
+        assert_eq!(lost, None, "an old state was lost after {after:?}");
+        assert_eq!(now.at(state.seq), now.nodes, "the history lacks something after {after:?}");
         for (id, old) in &self.before.nodes {
             let new = now.nodes.get(id).unwrap_or_else(|| panic!("{old:?} vanished after {after:?}"));
             assert_eq!((new.kind, new.seq >= old.seq), (old.kind, true), "{old:?} became {new:?} after {after:?}");
@@ -239,7 +242,8 @@ fn run(seed: u64) {
     }
     let pending: BTreeMap<_, _> = world.honest.state().records.iter().collect();
     assert!(pending.is_empty(), "the honest client is stuck with {pending:?}");
-    let versions: BTreeSet<Content> = world.server.disk.lists().versions.iter().map(|v| v.2).collect();
+    let versions: BTreeSet<Content> =
+        world.server.disk.lists().history.values().filter_map(|(n, _)| n.content).collect();
     // Nothing is pending any more, so what the user sees has to be there.
     for name in 0..3 {
         if let Ok(Some(view)) = world.honest.lookup(ROOT, &format!("honest {name}")) {

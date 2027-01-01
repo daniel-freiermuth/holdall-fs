@@ -73,6 +73,15 @@ fn root() -> Node {
     }
 }
 
+/// Where a change comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    pub device: u32,
+    /// When the server received it, in nanoseconds since 1970. Only `Node::seq`
+    /// tells the order: clocks may be set back.
+    pub time: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServerWrite {
     Counters {
@@ -81,8 +90,9 @@ pub enum ServerWrite {
     },
     Node(Node),
     Content(Content),
-    /// Every content a file ever had.
-    Version(NodeId, Seq, Content),
+    /// What a change has made of a file or folder. All of them are kept, so every
+    /// earlier state of everything can be found out.
+    History(Node, Origin),
     Applied(ChangeId, Outcome),
     Merged(NodeId, NodeId),
     Installation(u32, Id),
@@ -105,7 +115,7 @@ impl ServerState {
             }
             ServerWrite::Node(_)
             | ServerWrite::Content(_)
-            | ServerWrite::Version(..)
+            | ServerWrite::History(..)
             | ServerWrite::Applied(..)
             | ServerWrite::Merged(..) => {}
         }
@@ -334,8 +344,16 @@ impl<D: ServerDisk> Server<D> {
         }
     }
 
-    /// Handles everything one authenticated device sent at once.
-    pub fn exchange(&mut self, own_id: Id, may_write: bool, device: u32, envelope: Envelope) -> Result<Answer<Reply>> {
+    /// Handles everything one authenticated device sent at once. `origin` names
+    /// this device.
+    pub fn exchange(
+        &mut self,
+        own_id: Id,
+        may_write: bool,
+        origin: Origin,
+        envelope: Envelope,
+    ) -> Result<Answer<Reply>> {
+        let device = origin.device;
         if let Some(halt) = self.mismatch(own_id, device, &envelope) {
             return Ok(Answer { content: Reply::Halt(halt), after: 0 });
         }
@@ -348,7 +366,7 @@ impl<D: ServerDisk> Server<D> {
         let mut responses = Vec::new();
         let mut offsets = MAX_ALL_OFFSETS;
         for request in envelope.requests {
-            let answer = self.answer(may_write, device, request, &mut offsets)?;
+            let answer = self.answer(may_write, origin, request, &mut offsets)?;
             after = after.max(answer.after);
             responses.extend(answer.content);
         }
@@ -396,10 +414,11 @@ impl<D: ServerDisk> Server<D> {
     fn answer(
         &mut self,
         may_write: bool,
-        device: u32,
+        origin: Origin,
         request: Request,
         offsets: &mut usize,
     ) -> Result<Answer<Option<Response>>> {
+        let device = origin.device;
         let at_once = |content| Answer { content, after: 0 };
         Ok(match request {
             Request::Feed { since } if since >= self.durable() && !self.is_new(device) => {
@@ -432,7 +451,7 @@ impl<D: ServerDisk> Server<D> {
             Request::Compare { .. } => at_once(None),
             // Repeated changes may still wait for the disk, too.
             Request::Commit { changes } => {
-                let results = self.commit(may_write, device, changes)?;
+                let results = self.commit(may_write, origin, changes)?;
                 Answer { content: Some(Response::Results(results)), after: self.commits }
             }
         })
@@ -571,7 +590,8 @@ impl<D: ServerDisk> Server<D> {
         self.staged.get(&(device, content)).is_some_and(|s| !s.parts.is_empty())
     }
 
-    fn commit(&mut self, may_write: bool, device: u32, changes: Vec<Change>) -> Result<Vec<(ChangeId, Outcome)>> {
+    fn commit(&mut self, may_write: bool, origin: Origin, changes: Vec<Change>) -> Result<Vec<(ChangeId, Outcome)>> {
+        let device = origin.device;
         let mut results = Vec::with_capacity(changes.len());
         let mut runnable = Vec::new();
         let mut used = BTreeSet::new();
@@ -615,7 +635,7 @@ impl<D: ServerDisk> Server<D> {
         let done = tx.run(runnable);
         let changed = tx.changed();
         let mut writes: Vec<ServerWrite> = used.iter().copied().map(ServerWrite::Content).collect();
-        writes.extend(tx.finish());
+        writes.extend(tx.finish(origin));
         for (id, outcome) in done {
             if !matches!(outcome, Outcome::Refused(_)) {
                 writes.push(ServerWrite::Applied(id, outcome.clone()));
@@ -639,7 +659,8 @@ struct Tx<'a, L> {
     nodes: BTreeMap<NodeId, Node>,
     /// Where those of `nodes` are that are not deleted.
     places: Places,
-    versions: Vec<(NodeId, Seq, Content)>,
+    /// Everything that `nodes` has or had, in this order.
+    history: Vec<Node>,
     merged: BTreeMap<NodeId, NodeId>,
     /// Nodes this batch is about to move or delete. Their old names are free,
     /// which makes swapping two names work.
@@ -655,7 +676,7 @@ impl<'a, L: ServerLists> Tx<'a, L> {
             next_node: state.next_node,
             nodes: BTreeMap::new(),
             places: Places::default(),
-            versions: Vec::new(),
+            history: Vec::new(),
             merged: BTreeMap::new(),
             leaving: BTreeSet::new(),
         }
@@ -667,10 +688,10 @@ impl<'a, L: ServerLists> Tx<'a, L> {
         self.nodes.values().flat_map(|n| [n.id, n.parent, before(n)]).collect()
     }
 
-    fn finish(self) -> Vec<ServerWrite> {
+    fn finish(self, origin: Origin) -> Vec<ServerWrite> {
         let mut writes = vec![ServerWrite::Counters { seq: self.seq, next_node: self.next_node }];
         writes.extend(self.nodes.into_values().map(ServerWrite::Node));
-        writes.extend(self.versions.into_iter().map(|(n, s, h)| ServerWrite::Version(n, s, h)));
+        writes.extend(self.history.into_iter().map(|n| ServerWrite::History(n, origin)));
         writes.extend(self.merged.into_iter().map(|(from, to)| ServerWrite::Merged(from, to)));
         writes
     }
@@ -683,8 +704,10 @@ impl<'a, L: ServerLists> Tx<'a, L> {
         if id == ROOT { Some(root()) } else { self.nodes.get(&id).cloned().or_else(|| self.lists.node(id)) }
     }
 
+    /// Needs a new number each time, see `next_seq`.
     fn put(&mut self, mut node: Node) -> Node {
         node.seq = self.seq;
+        self.history.push(node.clone());
         if let Some(old) = self.nodes.insert(node.id, node.clone()) {
             self.places.remove(old.parent, &old.name, old.id);
         }
@@ -829,9 +852,6 @@ impl<'a, L: ServerLists> Tx<'a, L> {
         }
         let name = self.free_name(parent, &name, id);
         let version = self.next_seq();
-        if let Some(content) = content {
-            self.versions.push((id, version, content));
-        }
         Outcome::Done(self.put(Node {
             id,
             parent,
@@ -872,7 +892,6 @@ impl<'a, L: ServerLists> Tx<'a, L> {
             self.next_node += 1;
             let name = self.free_name(node.parent, &node.name, copy);
             let version = self.next_seq();
-            self.versions.push((copy, version, content));
             let copy = self.put(Node {
                 id: copy,
                 name,
@@ -887,7 +906,6 @@ impl<'a, L: ServerLists> Tx<'a, L> {
         // An edit wins over a delete.
         self.revive(node.parent);
         let version = self.next_seq();
-        self.versions.push((id, version, content));
         let name = if node.deleted { self.free_name(node.parent, &node.name, id) } else { node.name.clone() };
         let place_version = if node.deleted { version } else { node.place_version };
         Outcome::Done(self.put(Node {
@@ -903,7 +921,7 @@ impl<'a, L: ServerLists> Tx<'a, L> {
 
     /// Whether this is, or once was, the content of this file.
     fn had(&self, id: NodeId, content: Content) -> bool {
-        self.lists.has_version(id, content) || self.versions.iter().any(|(node, _, c)| (*node, *c) == (id, content))
+        self.lists.has_version(id, content) || self.history.iter().any(|n| (n.id, n.content) == (id, Some(content)))
     }
 
     fn inside(&self, id: NodeId, folder: NodeId) -> bool {

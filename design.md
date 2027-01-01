@@ -486,15 +486,16 @@ Names and content are stored separately:
 ```mermaid
 flowchart LR
   space[Space] --> node[File or folder]
-  node --> version[Version]
-  version --> content[Content]
+  node --> history[History]
+  node --> content[Content]
+  history --> content
 ```
 
 | Element | Contents |
 |---|---|
 | **Space** | Owner, members, permissions, storage use, last change number |
 | **File or folder** | Permanent ID, parent, name, current version, number of its last change, whether it is deleted |
-| **Version** | Content, size, date, device, time of upload |
+| **History** | Every state that a file or folder ever had, with the device that made it and the time |
 | **Content** | Unchangeable file, identified by its BLAKE3 checksum |
 
 - **Everything except the content is in SQLite.** Each content is one normal file on ZFS, whatever its size.
@@ -502,7 +503,7 @@ flowchart LR
 - Renaming or moving a folder within a space changes one database row, however many files it contains.
 - Identical content is stored once. Because content never changes, editing one copy cannot affect another.
 - **The server says "I already have this" only for content the user can access.** Otherwise people could find out which files others own.
-- Content is requested through a file version, not through its checksum. Knowing a checksum gives no access.
+- Content is requested through a file that has or had it, not through its checksum. Knowing a checksum gives no access.
 
 We don't split files into small shared chunks for storage. It would save little space for media, and one cleanup mistake could damage many files.
 
@@ -620,6 +621,17 @@ Three layers cover different problems:
 | ZFS snapshots | Bugs in our server software | The system administrator |
 | Separate backup machine | Loss or takeover of the whole server | Only the backup machine |
 
+**The server remembers every change.** Each new file, save, rename, move, changed date and deletion adds a row to the table `history`: the complete state of this file or folder afterwards, the device that caused it, and when the server received it.
+
+- **Every earlier moment can be rebuilt completely**, with all places and names, e.g. the one before an attack. For each file, the last row up to that moment counts. The simulator does this for several moments of every run and compares the result with what was there.
+- **The number of the change gives the order, not the time.** The server's clock may be set back. For changes made offline, the time is when they arrived; when a file was last changed on the device is in its own date.
+- **The device may have caused something indirectly**, e.g. a conflict copy, or a deleted folder that comes back because someone else saves a file in it.
+- **Nothing ever replaces or deletes a row.** That will be part of the cleanup (number 26).
+- **The device is a number.** Its name is in the file `devices`, and numbers are never given to another one. Whoever removes a device there should note its name.
+- **Before format 4 of the database**, only the contents were kept. Upgraded ones have these without name, device and time, and the state at the upgrade without the last two.
+
+Each row takes about 90 bytes. Nobody can look at the history yet without reading the database by hand (number 25).
+
 The server software runs without the rights to delete snapshots. The database must be backed up in a consistent state together with the files, which a common ZFS snapshot provides.
 
 ### Sharing
@@ -700,7 +712,7 @@ A third of the runs each let a laptop send at most 1, 3 or 1,000 changes at once
 - After every restart: pending content is intact, and nothing damaged is trusted.
 - Before anything is sent: it is durable on the laptop.
 - When a folder is opened: it is complete, or the client says that it must ask first.
-- At the end: every saved version still exists, unless a user replaced or deleted it. All laptops and the server agree. No file is in a deleted folder, and nobody finds content that no user wrote.
+- At the end: every saved version still exists, unless a user replaced or deleted it. All laptops and the server agree. The history tells exactly what was on the server at several earlier moments. No file is in a deleted folder, and nobody finds content that no user wrote.
 - With a single laptop and no power cuts, the result must be exactly what the user did.
 
 The simulator keeps its own notes for this, made from what the users wrote and not from what the client says.

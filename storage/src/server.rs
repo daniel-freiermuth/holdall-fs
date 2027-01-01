@@ -3,19 +3,57 @@ use crate::nodes::{self, node_id, number};
 use holdall_core::disk::ServerLists;
 use holdall_core::protocol::{ChangeId, Content, Node, NodeId, Outcome, Seq};
 use holdall_core::server::{ServerState, ServerWrite};
-use rusqlite::{Connection, OptionalExtension, Params};
+use rusqlite::{Connection, OptionalExtension, Params, params};
 
+/// `history` has every state that a file or folder ever had. Those from before format
+/// 4 have no `device` and `time`, and if they were replaced before, only the content.
 const SCHEMA: &str = "
+    CREATE TABLE history (
+        seq INTEGER PRIMARY KEY,
+        node INTEGER NOT NULL,
+        parent INTEGER,
+        name TEXT,
+        hash BLOB,
+        size INTEGER,
+        modified INTEGER,
+        executable INTEGER,
+        deleted INTEGER NOT NULL,
+        device INTEGER,
+        time INTEGER
+    ) STRICT;
+    CREATE INDEX states ON history (node);
     CREATE INDEX places ON nodes (parent, name) WHERE NOT deleted;
     CREATE INDEX changes ON nodes (seq);
     CREATE TABLE contents (hash BLOB, size INTEGER, PRIMARY KEY (hash, size)) STRICT, WITHOUT ROWID;
-    CREATE TABLE versions (
-        node INTEGER, seq INTEGER, hash BLOB NOT NULL, size INTEGER NOT NULL, PRIMARY KEY (node, seq)
-    ) STRICT, WITHOUT ROWID;
     CREATE TABLE answers (
         device INTEGER, change INTEGER, outcome BLOB NOT NULL, PRIMARY KEY (device, change)
     ) STRICT, WITHOUT ROWID;
     CREATE TABLE merged (id INTEGER PRIMARY KEY, node INTEGER NOT NULL) STRICT;";
+
+/// The present states are in `nodes`, and all contents in `versions`. If one of them
+/// had the number of something else, this would fail and change nothing.
+const HISTORY_4: &str = "
+    CREATE TABLE history (
+        seq INTEGER PRIMARY KEY,
+        node INTEGER NOT NULL,
+        parent INTEGER,
+        name TEXT,
+        hash BLOB,
+        size INTEGER,
+        modified INTEGER,
+        executable INTEGER,
+        deleted INTEGER NOT NULL,
+        device INTEGER,
+        time INTEGER
+    ) STRICT;
+    CREATE INDEX states ON history (node);
+    INSERT INTO history (seq, node, parent, name, hash, size, modified, executable, deleted)
+        SELECT seq, id, parent, name, hash, size, modified, executable, deleted FROM nodes;
+    INSERT INTO history (seq, node, hash, size, deleted)
+        SELECT seq, node, hash, size, 0 FROM versions v WHERE NOT EXISTS (
+            SELECT 1 FROM history h WHERE h.seq = v.seq AND h.node = v.node AND h.hash = v.hash AND h.size = v.size
+        );
+    DROP TABLE versions;";
 
 fn execute(to: &Connection, sql: &str, params: impl Params) -> rusqlite::Result<()> {
     to.prepare_cached(sql)?.execute(params).map(|_| ())
@@ -26,8 +64,11 @@ impl Write for ServerWrite {
 
     const SCHEMA: &'static str = SCHEMA;
 
-    /// `Run` was added; nothing old changes.
-    const UPGRADES: &'static [Upgrade] = &[|_| Ok(())];
+    const UPGRADES: &'static [Upgrade] = &[
+        // `Run` was added; nothing old changes.
+        |_| Ok(()),
+        |db| db.execute_batch(HISTORY_4),
+    ];
 
     fn store(&self, to: &Connection) -> rusqlite::Result<()> {
         match self {
@@ -38,10 +79,23 @@ impl Write for ServerWrite {
             ServerWrite::Content(c) => {
                 execute(to, "INSERT OR IGNORE INTO contents VALUES (?1, ?2)", (c.hash, c.size as i64))
             }
-            ServerWrite::Version(node, seq, c) => execute(
+            // Without REPLACE: nothing may ever take the place of an old state.
+            ServerWrite::History(n, origin) => execute(
                 to,
-                "INSERT OR REPLACE INTO versions VALUES (?1, ?2, ?3, ?4)",
-                (number(*node), *seq as i64, c.hash, c.size as i64),
+                "INSERT INTO history VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    n.seq as i64,
+                    number(n.id),
+                    number(n.parent),
+                    n.name,
+                    n.content.map(|c| c.hash),
+                    n.content.map(|c| c.size as i64),
+                    n.attributes.modified,
+                    n.attributes.executable,
+                    n.deleted,
+                    origin.device,
+                    origin.time,
+                ],
             ),
             ServerWrite::Applied(id, outcome) => execute(
                 to,
@@ -88,7 +142,7 @@ impl ServerLists for Db<ServerWrite> {
     }
 
     fn has_version(&self, node: NodeId, c: Content) -> bool {
-        let sql = "SELECT 1 FROM versions WHERE node = ?1 AND hash = ?2 AND size = ?3";
+        let sql = "SELECT 1 FROM history WHERE node = ?1 AND hash = ?2 AND size = ?3";
         self.exists(sql, (number(node), c.hash, c.size as i64))
     }
 
