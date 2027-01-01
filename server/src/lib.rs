@@ -61,6 +61,8 @@ struct App {
     files: Arc<Files>,
     /// Some work is finished.
     finished: Condvar,
+    /// How long an exchange waits for that, see `PATIENCE`.
+    patience: Duration,
     /// Held while the database is synced. Whoever waited here usually finds that
     /// its change was taken along.
     syncing: Mutex<()>,
@@ -104,7 +106,16 @@ impl App {
         let last_change = watch::Sender::new(server.durable());
         let files = server.disk.files.clone();
         let (core, finished) = (Mutex::new(server), Condvar::new());
-        Self { folder: folder.to_owned(), id, core, files, finished, syncing: Mutex::new(()), last_change }
+        Self {
+            folder: folder.to_owned(),
+            id,
+            core,
+            files,
+            finished,
+            patience: PATIENCE,
+            syncing: Mutex::new(()),
+            last_change,
+        }
     }
 
     /// A crashed request must not take the others down. It may have left the
@@ -184,7 +195,7 @@ impl App {
             }
         }
         let working = |server: &mut Server<Disk>| envelope.requests.iter().any(|r| server.is_working(device, r));
-        drop(self.finished.wait_timeout_while(self.core(), PATIENCE, working));
+        drop(self.finished.wait_timeout_while(self.core(), self.patience, working));
         let answer = self.with_core(|server| server.exchange(self.id, true, device, envelope))?;
         if answer.after > 0 {
             self.sync(answer.after)?;
@@ -351,7 +362,10 @@ mod tests {
 
     #[test]
     fn nobody_waits_long_for_a_check() {
-        let app = start("patience");
+        let mut app = start("patience");
+        // Much longer than a slow disk takes for the real work.
+        let patience = Duration::from_secs(4);
+        Arc::get_mut(&mut app).unwrap().patience = patience;
         let commit = upload(&app);
         let timed = |device, request| {
             let start = Instant::now();
@@ -361,20 +375,20 @@ mod tests {
         // As if this took very long.
         let work = app.core().begin(true, 1, &commit).unwrap();
         let (_, waited) = timed(2, protocol::Request::Feed { since: 0 });
-        assert!(waited < PATIENCE, "waited for the check of another device");
+        assert!(waited < patience, "waited for the check of another device");
         let (answer, waited) = timed(1, commit.clone());
         assert!(matches!(answer, Some(Response::Results(r)) if r[0].1 == Outcome::NeedContent));
-        assert!(waited >= PATIENCE, "the client would ask all the time");
+        assert!(waited >= patience, "the client would ask all the time");
 
         // Whoever waits goes on at once.
         let (answer, waited) = std::thread::scope(|s| {
             let answer = s.spawn(|| timed(1, commit));
-            std::thread::sleep(PATIENCE / 5);
+            std::thread::sleep(patience / 20);
             app.work(work);
             answer.join().unwrap()
         });
         assert!(matches!(answer, Some(Response::Results(r)) if matches!(r[0].1, Outcome::Done(_))));
-        assert!(waited < PATIENCE, "waited longer than the check");
+        assert!(waited < patience, "waited longer than the check");
         std::fs::remove_dir_all(&app.folder).unwrap();
     }
 
