@@ -600,8 +600,11 @@ impl<D: ClientDisk> Client<D> {
                     continue;
                 }
                 None => {
-                    if let Some(Action::Create { attributes, .. } | Action::SetContent { attributes, .. }) =
-                        record.inflight.as_ref().map(|c| &c.action)
+                    if let Some(
+                        Action::Create { attributes, .. }
+                        | Action::SetContent { attributes, .. }
+                        | Action::SetAttributes { attributes, .. },
+                    ) = record.inflight.as_ref().map(|c| &c.action)
                     {
                         record.attributes = *attributes;
                     }

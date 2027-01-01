@@ -1,15 +1,17 @@
-Test: simulator --test client a_lost_version
+Test: simulator --test client
 
-A power cut takes the newest version of a file, but its time stays.
+A power cut takes the newest version of a file while only a new time is on its way. The
+old content then shows the time of the lost version until the server answers.
 
 --- a/core/src/client.rs
 +++ b/core/src/client.rs
-@@ -424,7 +424,7 @@
-                     if let Some(Action::Create { attributes, .. } | Action::SetContent { attributes, .. }) =
-                         record.inflight.as_ref().map(|c| &c.action)
+@@ -602,8 +602,7 @@
+                 None => {
+                     if let Some(
+                         Action::Create { attributes, .. }
+-                        | Action::SetContent { attributes, .. }
+-                        | Action::SetAttributes { attributes, .. },
++                        | Action::SetContent { attributes, .. },
+                     ) = record.inflight.as_ref().map(|c| &c.action)
                      {
--                        record.attributes = *attributes;
-+                        let _ = attributes;
-                     }
-                     record.content = sending.or(record.content);
-                     record.edited = false;
+                         record.attributes = *attributes;

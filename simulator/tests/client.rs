@@ -155,6 +155,28 @@ fn a_lost_version_takes_its_attributes_along() {
     assert!(lost > 0, "nothing was lost");
 }
 
+/// The same if only a new time is on its way.
+#[test]
+fn a_lost_version_brings_back_the_time_that_is_on_its_way() {
+    let mut lost = 0;
+    for seed in 0..20 {
+        let (mut client, _) = Client::start(SimDisk::default(), 1, Limits::default()).unwrap();
+        client.handle(feed(0, 1, vec![file_1()])).unwrap();
+        let touched = Attributes { modified: 5, executable: false };
+        client.set_attributes(id(1), touched).unwrap();
+        assert!(sent(&mut client).is_some());
+        save(&mut client, b"new");
+        client.disk.sync_db().unwrap(); // But not the content.
+        client.disk.crash(Crash::Power, &mut Rng::new(seed));
+        client.restart().unwrap();
+        let view = client.get(id(1)).unwrap();
+        let old = view.content != Some(Content::of(b"new"));
+        lost += u32::from(old);
+        assert_eq!(view.attributes, if old { touched } else { CHANGED });
+    }
+    assert!(lost > 0, "nothing was lost");
+}
+
 /// A file is on its way when the device is added again.
 fn added_again(server_has: Vec<Node>) -> Client<SimDisk<ClientTables>> {
     let (mut client, _) = Client::start(SimDisk::default(), 1, Limits::default()).unwrap();
