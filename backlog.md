@@ -30,11 +30,6 @@ Nothing in progress.
 
 ## Next
 
-### 91. A movie sometimes stands still for a minute after the network has changed
-
-- **Why:** `works_behind_a_reverse_proxy` cuts all connections without a sign. Playing usually goes on after 7 s. On GitHub it took 67 s in 1 of 96 runs before number 82, and 67 and 127 s in 2 of 96 after it. That is the time limit of a request (`TIMEOUT`, 60 s), once or twice, so something isn't noticed by TCP. Never seen in 160 runs here, also not with few processors. The workflow Repeat with the filter `works_behind_a_reverse` shows it.
-- **Done when:** the cause is known, and a test shows it every time.
-
 ### 81. Record when and by which device a version was made
 
 - **Why:** the server only keeps the old contents and their order. Nobody can add the rest later, so it has to be done before real files go in. Restoring the state before an attack needs it, and so does tracking who changed what.
@@ -119,7 +114,7 @@ Nothing in progress.
 - **40. OAuth** or another external login. Is it worth it for five users?
 - **45. Server also accepts the previous protocol**, so clients can be updated a bit later. Until they are, they can't open files that aren't cached. Worth it before the trial or with a phone app, not while the protocol still changes often.
 - **47. WebDAV or SFTP** as an additional access for phones and other programs. Not a replacement for our protocol: neither has pending changes, change lists or conflict checks. WebDAV could spare us a phone app.
-- **92. HTTP/3** instead of several connections with HTTP/1.1. It runs in the program instead of the system, so uploads could use BBR without root, and a connection can survive a change of network (see 91). By itself it doesn't help against lost packets: all streams share one speed limit, and with Cubic every loss lowers it. Costs: a younger library, and HTTP/1.1 is still needed where UDP is blocked. Uploads are already close to the full speed, so it needs another reason, e.g. a phone app. Measure through Caddy first, as for HTTP/2 (`design.md`, section 5).
+- **92. HTTP/3** instead of several connections with HTTP/1.1. It runs in the program instead of the system, so uploads could use BBR without root, and a connection can survive a change of network. By itself it doesn't help against lost packets: all streams share one speed limit, and with Cubic every loss lowers it. Costs: a younger library, and HTTP/1.1 is still needed where UDP is blocked. Uploads are already close to the full speed, so it needs another reason, e.g. a phone app. Measure through Caddy first, as for HTTP/2 (`design.md`, section 5).
 - **48. Other storage than a local disk**, e.g. S3. The core already reaches storage only through an interface; the server's content files don't yet. Needs a reason first.
 - **80. A folder for Windows or macOS.** `core` and most of the client don't depend on Linux; the folder itself does (FUSE), and so do instant copies and noticing new networks. First find out what each system offers for files that are downloaded when opened.
 - **25. List and restore old versions and deleted files.** The server keeps them, but nobody can get at them without reading its database by hand. A command for the admin would be a small first step; the comfortable way for users can wait.

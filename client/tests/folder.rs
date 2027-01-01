@@ -7,6 +7,7 @@ use holdall_core::protocol::{Attributes, Content, Kind, Node, NodeId, PROTOCOL, 
 use holdall_core::server::ServerWrite;
 use holdall_simulator::Rng;
 use holdall_storage::Db;
+use rustix::net::{self, AddressFamily, SocketType};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -1408,6 +1409,8 @@ fn a_connection_that_breaks_silently_is_replaced() {
 }
 
 /// From now on, all packets of the present connections to this port vanish.
+/// Others can have the same port on the client's side, e.g. those of Caddy to our
+/// server, and must go on.
 fn break_connections(port: u16) {
     let connections = fs::read_to_string("/proc/net/tcp").unwrap();
     let proxy = format!("0100007F:{port:04X}");
@@ -1421,10 +1424,9 @@ fn break_connections(port: u16) {
         .collect();
     assert!(!old.is_empty(), "{connections}");
     for client in old {
-        for direction in ["--sport", "--dport"] {
-            let mut command = Command::new("iptables");
-            command.args(["-A", "INPUT", "-p", "tcp", direction, &client.to_string(), "-j", "DROP"]);
-            assert!(command.status().unwrap().success());
+        for (from, to) in [(client, port), (port, client)] {
+            let ports = ["--sport", &from.to_string(), "--dport", &to.to_string()];
+            run(Command::new("iptables").args(["-A", "INPUT", "-p", "tcp"]).args(ports).args(["-j", "DROP"]));
         }
     }
 }
@@ -1434,6 +1436,32 @@ fn break_connections(port: u16) {
 /// minutes. The next try gets another port.
 fn answers(address: SocketAddr) -> bool {
     TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok()
+}
+
+#[test]
+fn only_the_chosen_connections_break() {
+    if !isolated("only_the_chosen_connections_break") {
+        return;
+    }
+    let listeners = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    // Linux also does this when it picks the port itself, but only rarely.
+    let same = SocketAddr::from(([127, 0, 0, 1], 40_000));
+    let pairs = listeners.each_ref().map(|listener| {
+        let socket = net::socket(AddressFamily::INET, SocketType::STREAM, None).unwrap();
+        net::sockopt::set_socket_reuseaddr(&socket, true).unwrap();
+        net::bind(&socket, &same).unwrap();
+        net::connect(&socket, &listener.local_addr().unwrap()).unwrap();
+        (TcpStream::from(socket), listener.accept().unwrap().0)
+    });
+    break_connections(listeners[0].local_addr().unwrap().port());
+    let arrives = |mut from: &TcpStream, mut to: &TcpStream| {
+        to.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        from.write_all(b"a").unwrap();
+        to.read_exact(&mut [0]).is_ok()
+    };
+    let [broken, other] = &pairs;
+    assert!(!arrives(&broken.0, &broken.1) && !arrives(&broken.1, &broken.0));
+    assert!(arrives(&other.0, &other.1) && arrives(&other.1, &other.0), "something else was cut as well");
 }
 
 #[test]
