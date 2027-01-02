@@ -459,6 +459,13 @@ The transfers themselves are at most 4% slower. The smallest unit is one part (2
 - **Reading ahead has to go further than that.** Programs read in order, so a single late part stops them, and by then the others have arrived and the connection is idle. It now goes up to four times as far as the connection takes at once: 2 MB on slow ones, 24 MB on this one.
 - **The first second is slower,** because TCP starts slowly. An upload also contains calculating the checksum on both sides.
 - **Slow and bad connections** are as before, because the short queue still decides; with 5% of the packets lost, downloads even got about 11% faster and uploads 24%.
+- **Larger parts don't help at 1 Gbit/s.** Only uploads at 10 Gbit/s may gain. Measured with `PART`, both `part_size` and `MAX_REQUEST` changed, 24 parts under way, averages of three runs on a machine with other work, in MB/s, down / up. 4 MB parts with only 6 under way weren't faster than with 24, except for uploads with 50 ms (68). The results for 10 Gbit/s vary by up to a third, one upload even by half.
+
+  | Part | 1 Gbit/s, 50 ms (800 MB) | 1 Gbit/s, 1 ms (800 MB) | 10 Gbit/s, 1 ms (1.6 GB) |
+  |---|---|---|---|
+  | 256 KB | 79 / 71 | 95 / 82 | 306 / 162 |
+  | 1 MB | 75 / 72 | 95 / 80 | 339 / 215 |
+  | 4 MB | 64 / 66 | 94 / 81 | 297 / 220 |
 - **Measuring had two mistakes of its own.** The simulated connection dropped packets because it only had space for 1000, and the test's proxy held back the end of every part for another round trip. Older numbers for 100 MB/s, such as 17 MB/s, were too low because of that. The server itself holds nothing back.
 
 **Very bad connections still get everything done:**
