@@ -1,0 +1,15 @@
+Test: storage
+
+After a failure, files were looked up in the old database, which had been replaced.
+
+--- a/storage/src/database.rs
++++ b/storage/src/database.rs
+@@ -454,7 +454,7 @@
+         self.connection = empty()?;
+         *self = Self::open_locked(&self.path, self.lock.clone())?;
+         if let Some(reading) = &mut reading {
+-            **reading = open_reader(&self.path)?;
++            drop(open_reader(&self.path)?);
+         }
+         drop(reading);
+         self.reader = reader;

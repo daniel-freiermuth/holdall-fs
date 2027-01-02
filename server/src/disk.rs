@@ -3,7 +3,7 @@ use holdall_core::disk::{Database, Done, Result, ServerDisk, Stopped};
 use holdall_core::parts::{Hash, PART};
 use holdall_core::protocol::{Content, Id, Part, ReadRequest};
 use holdall_core::server::{ServerState, ServerWrite, Work, WorkId};
-use holdall_storage::{Contents, Db, Journal, hash_tree};
+use holdall_storage::{Contents, Db, Journal, Reader, hash_tree};
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -157,6 +157,10 @@ impl Disk {
 
     pub(crate) fn identity(&mut self) -> io::Result<Id> {
         self.db.identity()
+    }
+
+    pub(crate) fn reader(&mut self) -> io::Result<Arc<Reader>> {
+        self.db.reader()
     }
 
     /// See `Db::journal`.

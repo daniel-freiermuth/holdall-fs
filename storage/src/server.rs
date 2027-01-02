@@ -1,4 +1,4 @@
-use crate::database::{Db, Upgrade, Write, must, put};
+use crate::database::{Db, Reader, Upgrade, Write, must, put};
 use crate::nodes::{self, node_id, number};
 use holdall_core::disk::ServerLists;
 use holdall_core::protocol::{ChangeId, Content, Node, NodeId, Outcome, Seq};
@@ -113,9 +113,35 @@ impl Write for ServerWrite {
     }
 }
 
-impl Db<ServerWrite> {
-    fn exists(&self, sql: &str, params: impl Params) -> bool {
-        must(self.connection().prepare_cached(sql).and_then(|mut s| s.exists(params)))
+fn exists(connection: &Connection, sql: &str, params: impl Params) -> bool {
+    must(connection.prepare_cached(sql).and_then(|mut s| s.exists(params)))
+}
+
+fn has_version(connection: &Connection, node: NodeId, c: Content) -> bool {
+    let sql = "SELECT 1 FROM history WHERE node = ?1 AND hash = ?2 AND size = ?3";
+    exists(connection, sql, (number(node), c.hash, c.size as i64))
+}
+
+fn versions(connection: &Connection, node: NodeId, limit: usize) -> Vec<Content> {
+    let read = || {
+        let mut statement = connection.prepare_cached(
+            "SELECT hash, size FROM history WHERE node = ?1 AND hash IS NOT NULL
+             GROUP BY hash, size ORDER BY max(seq) DESC LIMIT ?2",
+        )?;
+        let content = |r: &Row| Ok(Content { hash: r.get(0)?, size: r.get::<_, i64>(1)? as u64 });
+        statement.query_map((number(node), limit as i64), content)?.collect()
+    };
+    must(read())
+}
+
+/// What is needed to open files, see [`ServerLists`].
+impl Reader {
+    pub fn has_version(&self, node: NodeId, content: Content) -> bool {
+        has_version(&self.connection(), node, content)
+    }
+
+    pub fn versions(&self, node: NodeId, limit: usize) -> Vec<Content> {
+        versions(&self.connection(), node, limit)
     }
 }
 
@@ -138,24 +164,15 @@ impl ServerLists for Db<ServerWrite> {
     }
 
     fn has_content(&self, c: Content) -> bool {
-        self.exists("SELECT 1 FROM contents WHERE hash = ?1 AND size = ?2", (c.hash, c.size as i64))
+        exists(self.connection(), "SELECT 1 FROM contents WHERE hash = ?1 AND size = ?2", (c.hash, c.size as i64))
     }
 
     fn has_version(&self, node: NodeId, c: Content) -> bool {
-        let sql = "SELECT 1 FROM history WHERE node = ?1 AND hash = ?2 AND size = ?3";
-        self.exists(sql, (number(node), c.hash, c.size as i64))
+        has_version(self.connection(), node, c)
     }
 
     fn versions(&self, node: NodeId, limit: usize) -> Vec<Content> {
-        let read = || {
-            let mut statement = self.connection().prepare_cached(
-                "SELECT hash, size FROM history WHERE node = ?1 AND hash IS NOT NULL
-                 GROUP BY hash, size ORDER BY max(seq) DESC LIMIT ?2",
-            )?;
-            let content = |r: &Row| Ok(Content { hash: r.get(0)?, size: r.get::<_, i64>(1)? as u64 });
-            statement.query_map((number(node), limit as i64), content)?.collect()
-        };
-        must(read())
+        versions(self.connection(), node, limit)
     }
 
     fn answer(&self, id: ChangeId) -> Option<Outcome> {

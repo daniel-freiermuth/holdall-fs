@@ -1,0 +1,16 @@
+Test: storage
+
+Without exclusive locking, SQLite lets in another process.
+
+--- a/storage/src/database.rs
++++ b/storage/src/database.rs
+@@ -247,7 +247,8 @@
+ 
+     pub fn open(path: &Path) -> io::Result<Self> {
+         let lock = File::options().create(true).truncate(false).write(true).open(beside(path, "lock"))?;
+-        lock.try_lock().map_err(|e| match e {
++        drop(lock.try_clone()?);
++        lock.try_lock_shared().map_err(|e| match e {
+             TryLockError::WouldBlock => io::Error::other("another process is using this data folder"),
+             TryLockError::Error(e) => e,
+         })?;

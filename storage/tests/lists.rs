@@ -112,6 +112,9 @@ fn the_server_lists_match() {
         assert_eq!(db.has_content(c), tables.has_content(c));
         assert_eq!(db.has_version(node, c), tables.has_version(node, c));
         assert_eq!(db.versions(node, limit), tables.versions(node, limit));
+        let reader = db.reader().unwrap();
+        assert_eq!(reader.has_version(node, c), tables.has_version(node, c));
+        assert_eq!(reader.versions(node, limit), tables.versions(node, limit));
         let states = tables.history.values().rev().take(3);
         // The history doesn't need the other two numbers: they are in there, too.
         let states = states.map(|(n, o)| (Node { content_version: 0, place_version: 0, ..n.clone() }, *o));

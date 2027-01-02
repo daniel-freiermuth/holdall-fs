@@ -1,0 +1,15 @@
+Test: storage
+
+Every 700 changes, nobody could do anything for a second or more.
+
+--- a/storage/src/database.rs
++++ b/storage/src/database.rs
+@@ -368,7 +368,7 @@
+         self.checked(result)?;
+         let size = fs::metadata(journal(&self.path)).map_or(0, |m| m.len());
+         let is_moved = self.emptying.as_ref().is_some_and(JoinHandle::is_finished);
+-        if is_moved || size > TOO_MUCH {
++        if is_moved || size > JOURNAL {
+             // The commit itself has worked. The next sync deals with a failure.
+             if let Err(e) = self.empty_journal() {
+                 eprintln!("the journal of the database can't be emptied: {e}");

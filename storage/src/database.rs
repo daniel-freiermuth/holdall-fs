@@ -1,13 +1,14 @@
 use crate::contents::create_new;
 use crate::nodes;
 use holdall_core::protocol::Id;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Serialize, de::DeserializeOwned};
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
 
 /// The oldest format that can still be upgraded.
 const OLDEST: i64 = 2;
@@ -16,6 +17,12 @@ const CACHE: i64 = 32 * 1024;
 /// How large the journal gets before it is moved into the database.
 /// Pages that change often are then only written to the database once.
 const JOURNAL: u64 = 32 * 1024 * 1024;
+/// So much that moving it doesn't keep up. Then everyone has to wait.
+const TOO_MUCH: u64 = 4 * JOURNAL;
+/// Pages that are moved while others wait, unless they never get this few.
+const FEW: i64 = 100;
+/// How often to try that.
+const MOST: u32 = 10;
 
 const SCHEMA: &str = "
     CREATE TABLE settings (name TEXT PRIMARY KEY, value BLOB NOT NULL) STRICT, WITHOUT ROWID;
@@ -98,7 +105,8 @@ impl Journal {
 /// A SQLite database that no other process can open at the same time.
 ///
 /// ```text
-/// x.db         the database, with its journal in x.db-wal
+/// x.db         the database, with its journal in x.db-wal and x.db-shm
+/// x.db.lock    locked as long as a process uses the database
 /// x.db.failed  writing has failed, so x.db must be replaced
 /// x.db.copy    unfinished, may be deleted
 /// x.db.new     complete and synced; takes the place of x.db and its journal
@@ -109,7 +117,62 @@ pub struct Db<W> {
     doubt: Doubt,
     /// Opened after the first sync, so there is nothing it hasn't heard of.
     journal: Option<Arc<Journal>>,
+    /// Moves the journal into the database while others go on.
+    emptying: Option<JoinHandle<rusqlite::Result<u32>>>,
+    /// For those who only read and don't wait for writing.
+    reader: Option<Arc<Reader>>,
     writes: PhantomData<fn(W)>,
+    // After the connection, so that is closed first.
+    /// To sync the database itself. Closing it would also end the connection's locks.
+    file: Arc<File>,
+    lock: Arc<File>,
+}
+
+/// Reads the same database over a connection of its own.
+pub struct Reader(Mutex<Connection>);
+
+impl Reader {
+    pub(crate) fn connection(&self) -> MutexGuard<'_, Connection> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn open_reader(path: &Path) -> io::Result<Connection> {
+    let connection = Connection::open(path).map_err(error)?;
+    connection.pragma_update(None, "query_only", true).map_err(error)?;
+    Ok(connection)
+}
+
+impl<W> Drop for Db<W> {
+    fn drop(&mut self) {
+        // Otherwise it would go on without the lock. The next start finds out what
+        // has failed.
+        self.emptying.take().map(JoinHandle::join);
+    }
+}
+
+/// Moves most of the journal into the database file, over a connection of its own.
+/// What is written meanwhile stays in the journal. Returns how often it has looked.
+fn move_journal(path: &Path, file: &File) -> rusqlite::Result<u32> {
+    let connection = Connection::open(path)?;
+    let mut moved = 0;
+    for looked in 1..=MOST {
+        let pages = |r: &Row| Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(2)?));
+        let (all, now) = connection.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], pages)?;
+        // Less each time, because less is written in a shorter time.
+        if all - moved < FEW {
+            return Ok(looked);
+        }
+        moved = now;
+        // SQLite does that only if nothing was written meanwhile, and would leave all
+        // the waiting to the last step.
+        file.sync_data().map_err(|_| {
+            // Untested: only a disk that fails gets here, see `just power`.
+            let failure = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_FSYNC);
+            rusqlite::Error::SqliteFailure(failure, None)
+        })?;
+    }
+    Ok(MOST)
 }
 
 fn beside(path: &Path, name: &str) -> PathBuf {
@@ -185,10 +248,20 @@ impl<W: Write> Db<W> {
     }
 
     pub fn open(path: &Path) -> io::Result<Self> {
+        let lock = File::options().create(true).truncate(false).write(true).open(beside(path, "lock"))?;
+        lock.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => io::Error::other("another process is using this data folder"),
+            // Untested: only on a file system that can't lock.
+            TryLockError::Error(e) => e,
+        })?;
+        Self::open_locked(path, lock.into())
+    }
+
+    fn open_locked(path: &Path, lock: Arc<File>) -> io::Result<Self> {
         finish_replacing(path)?;
+        let file = File::options().create(true).truncate(false).write(true).open(path)?.into();
         let connection = Connection::open(path).map_err(error)?;
         connection.set_prepared_statement_cache_capacity(64);
-        connection.pragma_update(None, "locking_mode", "EXCLUSIVE").map_err(error)?;
         let found = format(&connection)?;
         let newest = Self::format();
         // Before anything is written.
@@ -214,11 +287,31 @@ impl<W: Write> Db<W> {
         }
         connection.pragma_update(None, "synchronous", "NORMAL").map_err(error)?;
         let doubt = if beside(path, "failed").exists() { Doubt::Everything } else { Doubt::Journal };
-        Ok(Self { connection, path: path.to_owned(), doubt, journal: None, writes: PhantomData })
+        let path = path.to_owned();
+        Ok(Self {
+            connection,
+            path,
+            doubt,
+            journal: None,
+            emptying: None,
+            reader: None,
+            writes: PhantomData,
+            file,
+            lock,
+        })
     }
 
     pub fn connection(&self) -> &Connection {
         &self.connection
+    }
+
+    pub fn reader(&mut self) -> io::Result<Arc<Reader>> {
+        let reader = match &self.reader {
+            Some(reader) => reader.clone(),
+            None => Arc::new(Reader(open_reader(&self.path)?.into())),
+        };
+        self.reader = Some(reader.clone());
+        Ok(reader)
     }
 
     /// A random ID that belongs to this database.
@@ -276,11 +369,21 @@ impl<W: Write> Db<W> {
         };
         let result = run();
         self.checked(result)?;
-        if fs::metadata(journal(&self.path)).is_ok_and(|m| m.len() > JOURNAL) {
+        if self.doubt == Doubt::Everything {
+            // Trying again could succeed without writing, and then the journal with
+            // the only safe copy would be gone. The next sync replaces everything.
+            return Ok(());
+        }
+        let size = fs::metadata(journal(&self.path)).map_or(0, |m| m.len());
+        let is_moved = self.emptying.as_ref().is_some_and(JoinHandle::is_finished);
+        if is_moved || size > TOO_MUCH {
             // The commit itself has worked. The next sync deals with a failure.
             if let Err(e) = self.empty_journal() {
                 eprintln!("the journal of the database can't be emptied: {e}");
             }
+        } else if size > JOURNAL && self.emptying.is_none() {
+            let (path, file) = (self.path.clone(), self.file.clone());
+            self.emptying = Some(thread::spawn(move || move_journal(&path, &file)));
         }
         Ok(())
     }
@@ -330,6 +433,9 @@ impl<W: Write> Db<W> {
 
     /// Moves everything from the journal into the database file.
     fn empty_journal(&mut self) -> io::Result<()> {
+        if let Some(moving) = self.emptying.take() {
+            self.checked(moving.join().expect("moving the journal has crashed").map(|_| ()))?;
+        }
         let sql = "PRAGMA wal_checkpoint(TRUNCATE)";
         let result = self.connection.query_row(sql, [], |r| r.get(0));
         let blocked = matches!(result, Ok(true));
@@ -340,13 +446,26 @@ impl<W: Write> Db<W> {
     /// Goes on with a complete copy in a new file.
     fn replace(&mut self) -> io::Result<()> {
         eprintln!("writing to {} has failed; replacing it with a copy", self.path.display());
+        // It would go on in the old file, which is replaced because of a failure.
+        self.emptying.take().map(JoinHandle::join);
         copy_to(&self.connection, &self.path, &beside(&self.path, "new"))?;
         // From here on only the copy counts. If something fails, the empty
         // database makes the next access end the process, and the next start
         // goes on from here.
-        let empty = Connection::open_in_memory().map_err(error)?;
-        drop(std::mem::replace(&mut self.connection, empty));
-        *self = Self::open(&self.path)?;
+        let empty = || Connection::open_in_memory().map_err(error);
+        let reader = self.reader.clone();
+        // Whoever reads waits until the new one is there.
+        let mut reading = reader.as_ref().map(|r| r.connection());
+        if let Some(reading) = &mut reading {
+            **reading = empty()?;
+        }
+        self.connection = empty()?;
+        *self = Self::open_locked(&self.path, self.lock.clone())?;
+        if let Some(reading) = &mut reading {
+            **reading = open_reader(&self.path)?;
+        }
+        drop(reading);
+        self.reader = reader;
         Ok(())
     }
 }
@@ -365,7 +484,6 @@ fn note_failure(path: &Path) {
 fn error(e: rusqlite::Error) -> io::Error {
     match e.sqlite_error_code() {
         Some(rusqlite::ErrorCode::DiskFull) => io::Error::from(io::ErrorKind::StorageFull),
-        Some(rusqlite::ErrorCode::DatabaseBusy) => io::Error::other("another process is using this data folder"),
         _ => io::Error::other(e),
     }
 }
@@ -464,7 +582,11 @@ mod tests {
 
         *journal.failed.lock().unwrap() = true;
         assert!(journal.sync().is_err(), "a failure was forgotten");
+        let reader = db.reader().unwrap();
+        let read = || reader.connection().query_row("SELECT value FROM state", [], |r| r.get::<_, Vec<u8>>(0)).unwrap();
+        assert_eq!(read(), [8]);
         db.finish_sync(Some(&journal)).unwrap();
+        assert_eq!(read(), [8]);
         let second = inode();
         assert_ne!(second, first, "still the same file");
         // It belongs to the old file, so it says nothing about this one.
@@ -472,6 +594,7 @@ mod tests {
         db.finish_sync(Some(&journal)).unwrap();
         assert_eq!(inode(), second, "replaced again");
         assert_eq!(db.load().unwrap(), 9);
+        assert_eq!(read(), [9], "still reads the old file");
 
         // The same if that one hasn't failed itself.
         let journal = db.journal().unwrap();
@@ -517,11 +640,152 @@ mod tests {
     fn the_journal_stays_small() {
         let path = old("journal");
         let mut db = Db::<Old>::open(&path).unwrap();
-        for n in 0..12_000 {
+        let size = || fs::metadata(journal(&path)).unwrap().len();
+        let (mut before, mut emptied) = (size(), 0);
+        // More than `TOO_MUCH`, in case emptying is slow.
+        for n in 0..40_000 {
             db.commit(&[Old(n as u8)]).unwrap();
+            assert!(size() < TOO_MUCH * 11 / 10);
+            emptied += u32::from(size() < before);
+            before = size();
         }
-        assert!(fs::metadata(journal(&path)).unwrap().len() < JOURNAL * 11 / 10);
+        assert!(emptied > 0);
         drop(db);
+        assert_eq!(Db::<Old>::open(&path).unwrap().load().unwrap(), (39_999 % 256) as u8);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// Writes more than fits into the journal.
+    fn fill_journal(db: &mut Db<Old>) {
+        db.connection.execute_batch("CREATE TABLE IF NOT EXISTS large (x)").unwrap();
+        db.connection.execute("INSERT INTO large VALUES (randomblob(?1))", [JOURNAL as i64]).unwrap();
+    }
+
+    #[test]
+    fn a_failure_while_emptying_leads_to_a_new_file() {
+        let path = old("emptying");
+        let mut db = Db::<Old>::open(&path).unwrap();
+        db.sync().unwrap();
+        let inode = || std::os::unix::fs::MetadataExt::ino(&fs::metadata(&path).unwrap());
+        let first = inode();
+        fill_journal(&mut db);
+        db.commit(&[Old(8)]).unwrap();
+        let moving = db.emptying.take().expect("the journal is full");
+        moving.join().unwrap().unwrap();
+
+        let failure = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_FSYNC);
+        db.emptying = Some(thread::spawn(move || Err(rusqlite::Error::SqliteFailure(failure, None))));
+        while !db.emptying.as_ref().unwrap().is_finished() {
+            thread::yield_now();
+        }
+        db.commit(&[Old(9)]).unwrap();
+        assert!(db.journal().is_none(), "a failure was forgotten");
+        // It has the only copy that is certainly on the disk.
+        let size = || fs::metadata(journal(&path)).unwrap().len();
+        let before = size();
+        db.commit(&[Old(9)]).unwrap();
+        assert!(db.emptying.is_none() && size() >= before, "tries again and throws the journal away");
+        db.sync().unwrap();
+        assert_ne!(inode(), first, "still the same file");
+        assert_eq!(db.load().unwrap(), 9);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// Otherwise everyone would wait for the disk.
+    #[test]
+    fn the_journal_is_emptied_beside_everything_else() {
+        let path = old("beside");
+        let mut db = Db::<Old>::open(&path).unwrap();
+        fill_journal(&mut db);
+        assert_eq!(move_journal(&path, &db.file).unwrap(), 2, "once more for what came meanwhile");
+        assert!(fs::metadata(&path).unwrap().len() > JOURNAL, "it isn't in the database");
+
+        let (release, wait) = std::sync::mpsc::channel();
+        db.emptying = Some(thread::spawn(move || {
+            // Not forever, if someone waits for this by mistake.
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+            Ok(0)
+        }));
+        db.commit(&[Old(8)]).unwrap();
+        assert!(fs::metadata(journal(&path)).unwrap().len() > JOURNAL, "waited for it");
+        release.send(()).expect("nobody waits for it");
+        while !db.emptying.as_ref().unwrap().is_finished() {
+            thread::yield_now();
+        }
+        db.commit(&[Old(9)]).unwrap();
+        assert_eq!(fs::metadata(journal(&path)).unwrap().len(), 0);
+        drop(db);
+        assert_eq!(Db::<Old>::open(&path).unwrap().load().unwrap(), 9);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn too_much_makes_everyone_wait() {
+        let path = old("too-much");
+        let mut db = Db::<Old>::open(&path).unwrap();
+        (0..4).for_each(|_| fill_journal(&mut db));
+        db.emptying = Some(thread::spawn(|| {
+            thread::sleep(std::time::Duration::from_millis(500));
+            Ok(0)
+        }));
+        db.commit(&[Old(8)]).unwrap();
+        assert!(db.emptying.is_none(), "the journal grows without an end");
+        assert_eq!(fs::metadata(journal(&path)).unwrap().len(), 0);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_few_pages_are_left_for_the_last_step() {
+        let path = old("few");
+        let mut db = Db::<Old>::open(&path).unwrap();
+        db.empty_journal().unwrap();
+        for more in [-1, 0] {
+            // 32 bytes at the start, and 24 before each page.
+            let all = || fs::metadata(journal(&path)).unwrap().len().saturating_sub(32) as i64 / (4096 + 24);
+            (0..FEW + more - all()).for_each(|n| db.commit(&[Old(n as u8)]).unwrap());
+            assert_eq!(all(), FEW + more, "each change adds one page");
+            assert_eq!(i64::from(move_journal(&path, &db.file).unwrap()), 2 + more);
+            db.empty_journal().unwrap();
+        }
+        drop(db);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// Another process may use the database right afterwards.
+    #[test]
+    fn closing_waits_until_nobody_uses_it() {
+        let path = old("closing");
+        let mut db = Db::<Old>::open(&path).unwrap();
+        let ended = Arc::new(Mutex::new(false));
+        let ends = ended.clone();
+        db.emptying = Some(thread::spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(200));
+            *ends.lock().unwrap() = true;
+            Ok(0)
+        }));
+        drop(db);
+        assert!(*ended.lock().unwrap());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// Then the cache is emptied, and it is tried again.
+    #[test]
+    fn a_full_disk_is_recognized() {
+        let full = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL);
+        assert_eq!(error(rusqlite::Error::SqliteFailure(full, None)).kind(), io::ErrorKind::StorageFull);
+    }
+
+    #[test]
+    fn only_one_can_use_a_database() {
+        let path = old("locked");
+        let mut db = Db::<Old>::open(&path).unwrap();
+        let refused = || Db::<Old>::open(&path).err().unwrap().to_string();
+        assert_eq!(refused(), "another process is using this data folder");
+        db.doubt = Doubt::Everything;
+        db.sync().unwrap();
+        assert_eq!(refused(), "another process is using this data folder");
+        drop(db);
+        assert!(Db::<Old>::open(&path).is_ok());
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

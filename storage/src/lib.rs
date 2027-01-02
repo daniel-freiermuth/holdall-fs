@@ -22,4 +22,4 @@ mod nodes;
 mod server;
 
 pub use contents::{Contents, content_name, create_new, has_one_name, hash_file, hash_tree, parse_name};
-pub use database::{Db, Journal, Write};
+pub use database::{Db, Journal, Reader, Write};

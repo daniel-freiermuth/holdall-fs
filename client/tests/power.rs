@@ -15,7 +15,9 @@ mod common;
 
 use holdall_core::client::ClientWrite;
 use holdall_core::disk::ClientLists;
-use holdall_core::protocol::{Attributes, Content, Kind, Node, NodeId, ROOT, Request};
+use holdall_core::protocol::{
+    Action, Attributes, Change, ChangeId, Content, Kind, Node, NodeId, Outcome, ROOT, Request, Response,
+};
 use holdall_simulator::Rng;
 use holdall_storage::{Contents, Db};
 use power::disk::Refuse;
@@ -131,6 +133,7 @@ fn failures_noticed_late_lose_nothing() {
     for system in ["ext4", "btrfs"] {
         journal_fails(system);
         database_fails(system);
+        database_fails_meanwhile(system);
         content_fails(system);
         World::new(system, format!("open on {system}")).go_on_after_failure(&mut Rng::new(1));
         World::new(system, format!("append on {system}")).append_after_failure(&mut Rng::new(1));
@@ -186,6 +189,89 @@ fn database_fails(system: &'static str) {
     assert!(db.sync().is_err(), "nothing was refused");
     machine.disk.refuse(Refuse::Nothing);
     sync_and_cut(&mut machine, db, &numbers);
+}
+
+/// Enough that the journal is emptied with the next change.
+fn fill_journal(db: &Db<ClientWrite>, number: u32) -> bool {
+    let sql = "CREATE TABLE IF NOT EXISTS large (number INTEGER PRIMARY KEY, x BLOB)";
+    db.connection().execute_batch(sql).is_ok()
+        && (0..33).all(|n| {
+            let sql = "INSERT OR REPLACE INTO large VALUES (?1, randomblob(1048576))";
+            db.connection().execute(sql, [(number % 2) * 100 + n]).is_ok()
+        })
+}
+
+/// The same while a thread does it beside other changes.
+fn database_fails_meanwhile(system: &'static str) {
+    let mut machine = Machine::new("meanwhile", system);
+    let mut db = Db::open(&machine.folder.join("test.db")).unwrap();
+    let mut numbers: Vec<u32> = (1..200).collect();
+    numbers.iter().for_each(|number| db.commit(&[row(*number)]).unwrap());
+    assert!(fill_journal(&db, 0));
+    machine.disk.refuse(Refuse::Databases);
+    db.commit(&[row(200)]).unwrap();
+    numbers.push(200);
+    let start = Instant::now();
+    while machine.disk.refused() == 0 {
+        assert!(start.elapsed() < Duration::from_mins(1), "nothing was refused");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    machine.disk.refuse(Refuse::Nothing);
+    for number in 201..250 {
+        db.commit(&[row(number)]).unwrap();
+        numbers.push(number);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    sync_and_cut(&mut machine, db, &numbers);
+}
+
+/// The random runs don't change enough to fill the journal of a database.
+#[test]
+#[ignore = "needs a virtual machine, see `just power`"]
+fn cuts_while_the_journal_is_emptied() {
+    if !vm::inside("cuts_while_the_journal_is_emptied") {
+        return;
+    }
+    for system in ["ext4", "btrfs"] {
+        if std::env::var("SYSTEM").is_ok_and(|only| only != system) {
+            continue;
+        }
+        for seed in number("FROM", 0)..number("FROM", 0) + number("SEEDS", 6) {
+            let mut rng = Rng::new(seed);
+            let mut machine = Machine::new("emptying", system);
+            let path = machine.folder.join("test.db");
+            let (mut next, mut synced, mut during) = (1, Vec::new(), 0);
+            for round in 0..5 {
+                let mut db = Db::<ClientWrite>::open(&path).unwrap();
+                db.sync().unwrap();
+                assert!(fill_journal(&db, round));
+                machine.disk.cut_after(rng.below(400), &mut rng);
+                // Saves like client and server do.
+                for _ in 0..300 {
+                    if machine.disk.is_dead() {
+                        during += 1;
+                        break;
+                    }
+                    let saved = db.commit(&[row(next)]).is_ok();
+                    let journal = db.journal();
+                    journal.iter().for_each(|j| drop(j.sync()));
+                    if db.finish_sync(journal.as_ref()).is_ok() && saved {
+                        synced.push(next);
+                    }
+                    next += 1;
+                }
+                machine.disk.cut_everything();
+                drop(db);
+                machine.power_on();
+                let db = Db::<ClientWrite>::open(&path).unwrap();
+                let lost = synced.iter().filter(|n| db.synced(NodeId { device: 1, number: **n }).is_none()).count();
+                assert_eq!(lost, 0, "seed {seed} on {system}, round {round}: of {} changes", synced.len());
+                let check = db.connection().query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0));
+                assert_eq!(check.unwrap(), "ok", "seed {seed} on {system}, round {round}");
+            }
+            println!("seed {seed} on {system}: {} changes, {during} cuts in between", synced.len());
+        }
+    }
 }
 
 /// Saved content fails in the background, before anyone syncs it.
@@ -264,6 +350,108 @@ fn others_save_on_a_slow_disk() {
             assert!(measure("listing", &|_| ask(&list)) < limit);
             // These wait until they are durable.
             measure("changes", &|_| ask(&news));
+        }
+        drop(server);
+    }
+}
+
+/// How often others wait for long because changes are stored, also while the
+/// journal of the database is emptied. With a database that is large enough to
+/// write all over it.
+#[test]
+#[ignore = "needs a virtual machine, see `just power`"]
+fn storing_changes_on_a_slow_disk() {
+    const FOLDERS: u32 = 100_000;
+    const SAVERS: usize = 5;
+    if !vm::inside("storing_changes_on_a_slow_disk") {
+        return;
+    }
+    for system in ["ext4", "btrfs"] {
+        let machine = Machine::new("storing", system);
+        let data = machine.folder.join("data");
+        let server = common::Server::start(data.clone());
+        let numbers = AtomicU64::new(1);
+        let change = |changes: Vec<(NodeId, Action)>| -> Vec<Node> {
+            let change = |(node, action)| {
+                let id = ChangeId { device: 1, number: numbers.fetch_add(1, Ordering::Relaxed) };
+                Change { id, node, action }
+            };
+            let changes = changes.into_iter().map(change).collect();
+            let answer = server.exchange(1, vec![Request::Commit { changes }]);
+            let [Response::Results(results)] = answer.as_slice() else { panic!("unexpected {answer:?}") };
+            let done = |(_, outcome): &(ChangeId, Outcome)| match outcome {
+                Outcome::Done(node) => node.clone(),
+                other => panic!("unexpected {other:?}"),
+            };
+            results.iter().map(done).collect()
+        };
+        let create = |n: u32| {
+            let (kind, attributes) = (Kind::Folder, Attributes::default());
+            let action = Action::Create { parent: ROOT, name: format!("folder {n}"), kind, content: None, attributes };
+            (NodeId { device: 1, number: n }, action)
+        };
+        let all: Vec<u32> = (1..=FOLDERS).collect();
+        let nodes: Vec<Node> =
+            all.chunks(1000).flat_map(|some| change(some.iter().map(|n| create(*n)).collect())).collect();
+        let content = server.upload(1, |_| b"text".to_vec(), 1);
+        let file = server.create(1, 900_000, content);
+        machine.disk.slow_down();
+
+        let end = Instant::now() + Duration::from_secs(60);
+        let (saved, emptied) = (Mutex::new(Vec::new()), AtomicU64::new(0));
+        let saver = |nodes: &[Node], seed: usize| {
+            let (mut nodes, mut rng) = (nodes.to_vec(), Rng::new(seed as u64));
+            while Instant::now() < end {
+                let node = &mut nodes[rng.below(FOLDERS as usize / SAVERS)];
+                let name = format!("{} {seed}", rng.next_u64());
+                let start = Instant::now();
+                let action = Action::Move { base: node.place_version, parent: ROOT, name };
+                *node = change(vec![(node.id, action)]).remove(0);
+                saved.lock().unwrap().push(start.elapsed());
+            }
+        };
+        let watch = || {
+            let size = || fs::metadata(data.join("server.db-wal")).map_or(0, |m| m.len());
+            let mut before = size();
+            while Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(1));
+                let now = size();
+                emptied.fetch_add(u64::from(now < before), Ordering::Relaxed);
+                before = now;
+            }
+        };
+        let folder = Request::Folder { folder: file.id, after: String::new() };
+        let list = || drop(server.exchange(2, vec![folder.clone()]));
+        let open = || drop(server.read(2, file.id, content));
+        let waiting = |what: &(dyn Fn() + Sync)| {
+            let mut waited = Vec::new();
+            while Instant::now() < end {
+                let start = Instant::now();
+                what();
+                waited.push(start.elapsed());
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            waited
+        };
+        let (opening, listing) = std::thread::scope(|s| {
+            for (seed, nodes) in nodes.chunks(FOLDERS as usize / SAVERS).enumerate() {
+                let saver = &saver;
+                s.spawn(move || saver(nodes, seed));
+            }
+            s.spawn(watch);
+            let opening = s.spawn(|| waiting(&open));
+            let listing = s.spawn(|| waiting(&list));
+            (opening.join().unwrap(), listing.join().unwrap())
+        });
+        println!("{system}: the journal was emptied {} times", emptied.into_inner());
+        // It is fast without the lock. Before, this was 1.4 s whenever the journal was full.
+        assert!(opening.iter().all(|w| *w < Duration::from_secs(1)), "opening waits for changes");
+        for (what, waited) in [("opening", opening), ("listing", listing), ("saving", saved.into_inner().unwrap())] {
+            let longer = [20, 50, 200, 1000].map(|ms| {
+                let count = waited.iter().filter(|w| **w > Duration::from_millis(ms)).count();
+                format!("{count} above {ms} ms")
+            });
+            println!("{system}, {what}: {}; {}", common::typical(waited), longer.join(", "));
         }
         drop(server);
     }

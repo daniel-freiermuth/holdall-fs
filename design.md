@@ -632,7 +632,27 @@ Measured with five devices that save all the time, beside an upload of 50 MB, on
 | Changes of others | 83 ms | 649 ms | 101 ms | 184 ms |
 | Saving, typically | 0.38 s | | 0.25 s | |
 
-Btrfs is similar. In two runs on ext4, a few of thousands of openings still took 60 ms, and one took 0.6 s: the file system can hold up a write while it syncs, and storing a change writes with the lock. So does emptying the journal (number 88).
+Btrfs is similar. The simulated disk didn't charge for jumping from place to place then.
+
+**Opening a file never waits for storing changes.** The file system can hold up a write for 0.7 s while it syncs, and whoever stores a change has the lock. So opening uses a connection of its own, which only reads (`Db::reader`). After a failure, when the database is replaced, it gets the new one, too.
+
+**The journal of the database is emptied beside everything else** (`Db::commit`). Once it has 32 MB, after about 700 changes, its pages go to places all over the database, and on a hard disk that takes a second or more.
+
+- **A thread does it over another connection,** again and again until less than 100 new pages were added meanwhile. Only the rest is moved with the lock.
+- **It syncs the database itself.** SQLite only does that if nobody wrote anything meanwhile, and would leave all the waiting to the last step.
+- **A failure there counts like any other:** the database is replaced by a copy. Until then, the journal is never emptied again. Linux reports a failed write only once, so a second try would succeed without writing, and the journal with the only safe copy would be gone. A test found this; before, a power cut at that moment could have lost confirmed changes.
+- **If the thread doesn't keep up,** everyone waits for it at 128 MB.
+- **A file of ours keeps other processes out** (`x.db.lock`). SQLite's exclusive mode would also refuse our own second connection.
+
+Measured with 100,000 folders and five devices that save all the time for a minute, on a simulated hard disk as above, with 1 ms for each jump (`storing_changes_on_a_slow_disk`). The longest time, and how many of about 12,000 took more than 0.2 s:
+
+| | ext4, before | ext4, now | Btrfs, before | Btrfs, now |
+|---|---|---|---|---|
+| Opening a file | 1.4 s, 4 | 0.14 s, 0 | 1.6 s, 4 | 0.26 s, 2 |
+| Listing a folder | 1.4 s, 4 | 0.35 s, 4 | 1.6 s, 4 | 1.0 s, 9 |
+| Saving, of about 2600 | 1.5 s, 20 | 2.0 s, 67 | 1.8 s, 20 | 1.2 s, 103 |
+
+"Now" is the worst of three runs. Saving has to wait for the disk anyway. It now competes with the thread for it, instead of standing still completely: more saves take a bit longer, and fewer take over a second. Asking the server for a folder still needs the lock, and waits 0.2 s for the last step; clients list folders from their own list.
 
 **Old and new versions share the equal parts on the server's disk** if the file system supports it. Seen with `filefrag` on Btrfs. ZFS calls it block cloning, which still needs testing; without it only the disk use is higher.
 

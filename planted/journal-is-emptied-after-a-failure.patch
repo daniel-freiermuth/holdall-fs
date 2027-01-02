@@ -1,0 +1,15 @@
+Test: storage
+
+After a failed write, the journal was moved again and thrown away. Linux reports failures only once, so a power cut could then lose confirmed changes.
+
+--- a/storage/src/database.rs
++++ b/storage/src/database.rs
+@@ -366,7 +366,7 @@
+         };
+         let result = run();
+         self.checked(result)?;
+-        if self.doubt == Doubt::Everything {
++        if self.doubt == Doubt::Everything && self.path.as_os_str().is_empty() {
+             // Trying again could succeed without writing, and then the journal with
+             // the only safe copy would be gone. The next sync replaces everything.
+             return Ok(());

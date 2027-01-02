@@ -30,13 +30,14 @@ use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use disk::{Disk, Files, Job};
-use holdall_core::disk::{Database, Result as Stored, ServerLists};
+use holdall_core::disk::Result as Stored;
 use holdall_core::parts;
 use holdall_core::protocol::{
     self as protocol, Envelope, Id, LONGEST_WAIT, MAX_VERSIONS, PROTOCOL, PROTOCOL_HEADER, ReadRequest, Seq,
     VersionsRequest, WaitRequest,
 };
 use holdall_core::server::{Limits, Origin, Server, Work};
+use holdall_storage::Reader;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -60,6 +61,8 @@ struct App {
     id: Id,
     core: Mutex<Server<Disk>>,
     files: Arc<Files>,
+    /// To open files without the lock: a slow disk can hold up whoever has it.
+    reader: Arc<Reader>,
     /// Some work is finished.
     finished: Condvar,
     /// How long an exchange waits for that, see `PATIENCE`.
@@ -108,20 +111,22 @@ fn groups<T>(mut all: Vec<T>, size: impl Fn(&T) -> u64) -> Vec<Vec<T>> {
 }
 
 impl App {
-    fn new(folder: &Path, id: Id, server: Server<Disk>) -> Self {
+    fn new(folder: &Path, id: Id, mut server: Server<Disk>) -> io::Result<Self> {
         let last_change = watch::Sender::new(server.durable());
         let files = server.disk.files.clone();
+        let reader = server.disk.reader()?;
         let (core, finished) = (Mutex::new(server), Condvar::new());
-        Self {
+        Ok(Self {
             folder: folder.to_owned(),
             id,
             core,
             files,
+            reader,
             finished,
             patience: PATIENCE,
             syncing: Mutex::new(()),
             last_change,
-        }
+        })
     }
 
     /// A crashed request must not take the others down. It may have left the
@@ -216,7 +221,7 @@ impl App {
         if request.part >= parts::count(request.content.size) {
             return Err(StatusCode::NOT_FOUND);
         }
-        if !self.core().disk.lists().has_version(request.node, request.content) {
+        if !self.reader.has_version(request.node, request.content) {
             return Err(StatusCode::NOT_FOUND);
         }
         let part = self.files.read_part(&request).map_err(broken)?;
@@ -225,7 +230,7 @@ impl App {
 
     fn versions(&self, body: &[u8]) -> Answer<Vec<u8>> {
         let VersionsRequest { node } = postcard::from_bytes(body).map_err(|_| StatusCode::BAD_REQUEST)?;
-        let versions = self.core().disk.lists().versions(node, MAX_VERSIONS);
+        let versions = self.reader.versions(node, MAX_VERSIONS);
         postcard::to_stdvec(&versions).map_err(|e| broken(io::Error::other(e)))
     }
 }
@@ -282,7 +287,7 @@ pub async fn serve(folder: &Path, listener: tokio::net::TcpListener) -> io::Resu
     getrandom::fill(&mut run_id).map_err(io::Error::other)?;
     let server = Server::start(disk, Limits::default(), run_id);
     let server = server.map_err(|_| io::Error::other("the database can't be read"))?;
-    let app = Arc::new(App::new(folder, id, server));
+    let app = Arc::new(App::new(folder, id, server)?);
     let router = Router::new()
         .route("/exchange", post(exchange))
         .route("/read", post(read))
@@ -297,7 +302,7 @@ pub async fn serve(folder: &Path, listener: tokio::net::TcpListener) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use holdall_core::disk::Stopped;
+    use holdall_core::disk::{Database, Stopped};
     use holdall_core::protocol::{
         Action, Attributes, Change, ChangeId, Content, Kind, NodeId, Outcome, ROOT, Reply, Response,
     };
@@ -311,7 +316,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         let mut disk = Disk::open(&folder).unwrap();
         let id = disk.identity().unwrap();
-        let app = App::new(&folder, id, Server::start(disk, Limits::default(), [1; 16]).unwrap());
+        let app = App::new(&folder, id, Server::start(disk, Limits::default(), [1; 16]).unwrap()).unwrap();
         let crash = catch_unwind(AssertUnwindSafe(|| {
             let _server = app.core();
             panic!("on purpose");
@@ -329,7 +334,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         let mut disk = Disk::open(&folder).unwrap();
         let id = disk.identity().unwrap();
-        let app = App::new(&folder, id, Server::start(disk, Limits::default(), [1; 16]).unwrap());
+        let app = App::new(&folder, id, Server::start(disk, Limits::default(), [1; 16]).unwrap()).unwrap();
         let mut news = app.last_change.subscribe();
         let failed: Answer<()> = app.with_core(|server| {
             server.disk.commit(&[ServerWrite::Counters { seq: 7, next_node: 1 }])?;
@@ -360,7 +365,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         let mut disk = Disk::open(&folder).unwrap();
         let id = disk.identity().unwrap();
-        Arc::new(App::new(&folder, id, Server::start(disk, Limits::default(), [1; 16]).unwrap()))
+        Arc::new(App::new(&folder, id, Server::start(disk, Limits::default(), [1; 16]).unwrap()).unwrap())
     }
 
     fn exchange(app: &Arc<App>, device: u32, request: protocol::Request) -> Answer<Option<Response>> {
@@ -380,6 +385,32 @@ mod tests {
         let action = Action::Create { parent: ROOT, name: "a".into(), kind, content: Some(content), attributes };
         let (id, node) = (ChangeId { device: 1, number: 1 }, NodeId { device: 1, number: 1 });
         protocol::Request::Commit { changes: vec![Change { id, node, action }] }
+    }
+
+    #[test]
+    fn opening_files_does_not_wait_for_changes() {
+        let app = start("opening");
+        let commit = upload(&app);
+        let work = app.core().begin(true, 1, &commit).unwrap();
+        app.work(work);
+        let answer = exchange(&app, 1, commit).unwrap();
+        assert!(matches!(answer, Some(Response::Results(r)) if matches!(r[0].1, Outcome::Done(_))));
+        let (node, content) = (NodeId { device: 1, number: 1 }, Content::of(CONTENT));
+        // As if storing a change took very long.
+        let storing = app.core();
+        let (answer, answers) = std::sync::mpsc::channel();
+        let asking = app.clone();
+        std::thread::spawn(move || {
+            let request = ReadRequest { node, content, part: 0, known: Vec::new() };
+            answer.send(asking.read(&postcard::to_stdvec(&request).unwrap())).unwrap();
+            answer.send(asking.versions(&postcard::to_stdvec(&VersionsRequest { node }).unwrap())).unwrap();
+        });
+        let next = || answers.recv_timeout(Duration::from_secs(10)).expect("waits for the change").unwrap();
+        let part: protocol::Part = postcard::from_bytes(&next()).unwrap();
+        assert_eq!(part.bytes.unwrap(), CONTENT);
+        assert_eq!(postcard::from_bytes::<Vec<Content>>(&next()).unwrap(), [content]);
+        drop(storing);
+        std::fs::remove_dir_all(&app.folder).unwrap();
     }
 
     #[test]

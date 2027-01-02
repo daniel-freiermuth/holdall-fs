@@ -49,11 +49,15 @@ struct State {
     kept: u64,
     lost: u64,
     slow: bool,
+    /// Where the last write ended.
+    head: u64,
 }
 
 /// About what a hard disk manages.
 const FLUSH: Duration = Duration::from_millis(20);
 const BYTES_PER_MICROSECOND: u64 = 100;
+/// To write elsewhere. A single jump takes longer, but a disk sorts many of them.
+const JUMP: Duration = Duration::from_millis(1);
 
 /// Recognizes a page of a SQLite tree by its header.
 fn is_page(block: &[u8]) -> bool {
@@ -138,6 +142,7 @@ impl Disk {
             kept: 0,
             lost: 0,
             slow: false,
+            head: 0,
         })))
     }
 
@@ -277,7 +282,10 @@ impl Filesystem for Disk {
         _: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        self.take_time(Duration::from_micros(data.len() as u64 / BYTES_PER_MICROSECOND));
+        let end = offset + data.len() as u64;
+        let jumps = std::mem::replace(&mut self.lock().head, end) != offset;
+        let writing = Duration::from_micros(data.len() as u64 / BYTES_PER_MICROSECOND);
+        self.take_time(if jumps { JUMP + writing } else { writing });
         assert!((offset as usize | data.len()).is_multiple_of(BLOCK), "the loop device uses other blocks");
         let mut state = self.lock();
         match state.fuse.take() {

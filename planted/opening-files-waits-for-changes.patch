@@ -1,0 +1,14 @@
+Test: server --lib
+
+A slow disk held up everyone who opened a file while a change was stored.
+
+--- a/server/src/lib.rs
++++ b/server/src/lib.rs
+@@ -221,6 +221,7 @@
+         if request.part >= parts::count(request.content.size) {
+             return Err(StatusCode::NOT_FOUND);
+         }
++        drop(self.core());
+         if !self.reader.has_version(request.node, request.content) {
+             return Err(StatusCode::NOT_FOUND);
+         }

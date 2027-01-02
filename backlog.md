@@ -30,11 +30,6 @@ Nothing in progress.
 
 ## Next
 
-### 88. Storing changes can still hold up everyone, rarely
-
-- **Why:** the server writes to its database with the lock, and ext4 sometimes makes a write wait for a sync: once 0.6 s in thousands of openings on a simulated hard disk. Emptying the database's journal, once it has 32 MB, also happens with the lock. By my estimate that is every thousand saves or so, and could take a second or more.
-- **Done when:** it is measured how often and how long others wait, also while the journal is emptied. If it is more than 0.2 s, reading no longer waits for writing, e.g. with a second connection only for reading.
-
 ### 84. Smaller pieces over very slow connections
 
 - **Why:** everything waits for the part under way, 256 KB. At 10 KB/s that is 25 s, and opening a file beside a movie takes 27 s, even longer than before number 14 (18 s).
@@ -44,6 +39,11 @@ Nothing in progress.
 
 - **Why:** pull requests only look at changed lines. In `core/src/server.rs` it once found 42 changes that no test noticed. On 2026-12-28, 35 of about 100 were not noticed in `storage` and `server`, though without the tests of the client. The recent part of the client is done (177 of its 828).
 - **Done when:** every small mistake in `core`, `storage` and `server` is noticed, or has a true reason in `.cargo/mutants.toml`. The client comes afterwards. It takes hours, so use the workflow Mutants on GitHub.
+
+### 56. Check stored content regularly
+
+- **Why:** a disk can damage files silently. The server only notices when somebody reads them, perhaps after the last good backup is gone.
+- **Done when:** the server reads all its content again and again, slowly enough that nobody waits for it, and the admin can see what is damaged. Restoring it belongs to 42.
 
 ## Later
 
@@ -88,7 +88,6 @@ Nothing in progress.
 - **61. Btrfs makes mistakes after a power cut**, both rarely. In about 1 of 300 test runs with many cuts each, it could not be mounted (`failed to recover log trees`, `Object already exists`). In others, it gave the name of one file to another. The client notices wrong names in its cache and fetches those files again. On GitHub, `SYSTEM=btrfs SEED=74 just power` showed the first one (Ubuntu 26.04). Find out whether these are known bugs, report them with a small example otherwise, and decide which file system to recommend for laptops.
 - **74. Report to Ubuntu** that the AppArmor profile of `fusermount3` in 26.04 lacks `mount options=(rw, rprivate) -> /`, unless somebody has. Without it, no FUSE folder disappears after a crash. Our client removes its own when it starts.
 - **62. Two power cuts in a row**, the second one while client or server still recover from the first. `just power` always lets them finish.
-- **56. Check stored content regularly** against its checksums, so silent damage is noticed while there still is a backup. Belongs to 42.
 - **36. Profiling and multithreading.** Measure first where time is spent, e.g. for 18.
 - **69. Limit connections per device.** Each client keeps one open to wait for news. A compromised device could open thousands, and nothing stops it yet. Limits per address would need the header `X-Forwarded-For`, believed only from the reverse proxy.
 - **42. Damaged content on the server** is noticed when it is read, but only written to the log. It should be reported, and restored from the backup or a client that has it.

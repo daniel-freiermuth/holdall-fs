@@ -1,0 +1,15 @@
+Test: storage
+
+Emptying the journal failed in the background, and nobody heard of it.
+
+--- a/storage/src/database.rs
++++ b/storage/src/database.rs
+@@ -436,7 +436,7 @@
+     /// Moves everything from the journal into the database file.
+     fn empty_journal(&mut self) -> io::Result<()> {
+         if let Some(moving) = self.emptying.take() {
+-            self.checked(moving.join().expect("moving the journal has crashed").map(|_| ()))?;
++            drop(moving.join().expect("moving the journal has crashed"));
+         }
+         let sql = "PRAGMA wal_checkpoint(TRUNCATE)";
+         let result = self.connection.query_row(sql, [], |r| r.get(0));

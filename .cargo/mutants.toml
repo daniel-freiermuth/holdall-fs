@@ -54,4 +54,6 @@ exclude_re = [
     'replace \+= with -= in State::free_inode',
     'replace \+ with \* in Remote::forget_connections',
     'replace < with <= in (Remote::(is_patient|hears)|Shared::wait_for_writers)',
+    # The journal has 32 bytes and 4120 for each page, so never exactly these sizes.
+    'replace > with >= in Db<W>::commit',
 ]
