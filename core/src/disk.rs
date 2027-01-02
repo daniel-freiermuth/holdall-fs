@@ -68,6 +68,8 @@ pub trait ServerLists {
     fn has_content(&self, content: Content) -> bool;
     /// This is, or once was, the content of this file.
     fn has_version(&self, node: NodeId, content: Content) -> bool;
+    /// Every content that this file has or once had, the newest first.
+    fn versions(&self, node: NodeId, limit: usize) -> Vec<Content>;
     fn answer(&self, change: ChangeId) -> Option<Outcome>;
     /// The highest number of a change that this device has an answer for.
     fn last_answer(&self, device: u32) -> Option<u64>;

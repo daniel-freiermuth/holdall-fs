@@ -2735,6 +2735,70 @@ fn only_changed_parts_are_uploaded() {
     assert!(fs::read(stored_path(&world, &bytes)).unwrap() == bytes, "damaged content became a new version");
 }
 
+#[test]
+fn only_changed_parts_are_downloaded() {
+    if !isolated("only_changed_parts_are_downloaded") {
+        return;
+    }
+    const SIZE: usize = 20_000_000;
+    let mut world = World::new("changed-downloads");
+    let (one, mut two) = (world.start("one"), world.start("two"));
+    let (file, other) = (one.join("file"), two.join("file"));
+    let mut bytes = noise(1, SIZE);
+    let save = |world: &World, bytes: &[u8]| {
+        fs::write(&file, bytes).unwrap();
+        world.wait_until_safe("one");
+        let size = bytes.len() as u64;
+        wait("the new version", || {
+            fs::metadata(&other).is_ok_and(|m| m.len() == size)
+                && fs::metadata(&other).unwrap().modified().unwrap() == fs::metadata(&file).unwrap().modified().unwrap()
+        });
+    };
+    let received = |what: &dyn Fn()| {
+        let before = traffic();
+        what();
+        traffic() - before
+    };
+    // Proofs, lists, and the status that is asked for again and again.
+    let small = 1_500_000;
+    save(&world, &bytes);
+    assert!(received(&|| assert!(fs::read(&other).unwrap() == bytes)) > SIZE as u64);
+
+    bytes[9_000_000..9_004_096].fill(1);
+    bytes.extend([2; 1000]);
+    save(&world, &bytes);
+    let sent = received(&|| assert!(fs::read(&other).unwrap() == bytes));
+    assert!(sent < small, "changed and longer: {sent} bytes");
+
+    // Only the changed part of the next version is read. So it's only there, and
+    // all others are only in the version before.
+    bytes[5_000_000] ^= 1;
+    save(&world, &bytes);
+    assert!(read_at(&other, 5_000_000).unwrap() == bytes[5_000_000..][..1000]);
+    // These are never read. Versions that aren't here don't get in the way.
+    for _ in 0..4 {
+        bytes[15_000_000] = bytes[15_000_000].wrapping_add(1);
+        save(&world, &bytes);
+    }
+    world.kill("two");
+    two = world.start("two");
+    let sent = received(&|| assert!(fs::read(&other).unwrap() == bytes));
+    assert!(sent < small, "after several changes and a restart: {sent} bytes");
+
+    // Nothing is taken from a damaged version.
+    let name = blake3_name(&bytes);
+    let old = world.data("two").join("cache").join(&name[..2]).join(format!("{name}.{}", bytes.len()));
+    wait("the download to be finished", || old.exists());
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o644)).unwrap();
+    File::options().write(true).open(&old).unwrap().write_all_at(&[3; 10], 12_000_000).unwrap();
+    bytes.truncate(15_000_000);
+    save(&world, &bytes);
+    // For writing, everything has to be here.
+    let sent = received(&|| drop(File::options().append(true).open(two.join("file")).unwrap()));
+    assert!(sent < small, "cut: {sent} bytes");
+    assert!(fs::read(&other).unwrap() == bytes, "damaged parts became part of a new version");
+}
+
 /// Measures instead of testing: a small change in a large file, over 1 MB/s.
 #[test]
 #[ignore = "takes long and only measures"]
@@ -2745,13 +2809,16 @@ fn changing_a_large_file() {
     let mut world = World::with_instant_copies("changing");
     let _line = BadLine::new(u64::MAX);
     world.url = "http://127.0.0.1:7171".into();
-    let one = world.start("one");
+    let (one, two) = (world.start("one"), world.start("two"));
     for megabytes in [10_u64, 100, 1000] {
         let path = one.join(format!("{megabytes} MB"));
+        let other = two.join(format!("{megabytes} MB"));
         let mut file = File::create(&path).unwrap();
         (0..megabytes).for_each(|n| file.write_all(&noise(megabytes + n, 1 << 20)).unwrap());
         drop(file);
         world.wait_until_safe("one");
+        wait("the new file", || other.exists());
+        io::copy(&mut File::open(&other).unwrap(), &mut io::sink()).unwrap();
         degrade_line("delay 25ms rate 8mbit");
         for change in 0..3 {
             let (before, start) = (traffic(), Instant::now());
@@ -2763,6 +2830,12 @@ fn changing_a_large_file() {
             // Everything is sent twice: to `BadLine` and from there to the server.
             let (sent, all) = ((traffic() - before) / 2000, start.elapsed());
             println!("{megabytes:>5} MB: saved after {saved:.1?}, uploaded after {all:.1?} with {sent} KB");
+            let time = |path| fs::metadata(path).unwrap().modified().unwrap();
+            wait("the new version", || time(&other) == time(&path));
+            let (before, start) = (traffic(), Instant::now());
+            io::copy(&mut File::open(&other).unwrap(), &mut io::sink()).unwrap();
+            let received = (traffic() - before) / 2000;
+            println!("{megabytes:>5} MB: read elsewhere after {:.1?} with {received} KB", start.elapsed());
         }
         tc("qdisc del dev lo root");
     }

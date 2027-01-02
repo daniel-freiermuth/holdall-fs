@@ -4,12 +4,12 @@ A tunnel ends a movie.
 
 --- a/client/src/remote.rs
 +++ b/client/src/remote.rs
-@@ -239,7 +239,7 @@
+@@ -307,7 +307,7 @@
          let mut retry = self.retry(FIRST_REST, LONGEST_REST);
          let answer = loop {
-             match self.post("read", body.clone(), TIMEOUT) {
+             match self.post(path, body.clone(), TIMEOUT) {
 -                Err(e) if e.temporary && self.is_patient() => self.rest(&mut retry),
-+                Err(e) if e.temporary && self.is_patient() && request.part == u64::MAX => self.rest(&mut retry),
++                Err(e) if e.temporary && self.is_patient() && path.is_empty() => self.rest(&mut retry),
                  answer => break answer.map_err(|e| e.text)?,
              }
          };

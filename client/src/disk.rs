@@ -2,6 +2,7 @@ use crate::cache::{Cache, Item, Place};
 use crate::status::one_line;
 use holdall_core::client::{ClientState, ClientWrite};
 use holdall_core::disk::{ClientDisk, Database, Result, Stopped};
+use holdall_core::parts::PART;
 use holdall_core::protocol::{Content, Id};
 use holdall_storage::{Contents, Db, Journal, content_name, has_one_name, parse_name};
 use std::collections::BTreeSet;
@@ -78,6 +79,17 @@ impl Store {
         }
         file.set_len(content.size)?;
         Ok((file, known, None))
+    }
+
+    pub fn has(&self, content: Content) -> bool {
+        self.whole.path(content).exists() || self.partial_path(content).exists()
+    }
+
+    /// What is here of this part. It may be damaged or from a hole.
+    pub fn read_part(&self, content: Content, part: u64, len: u64) -> Option<Vec<u8>> {
+        let file = File::open(self.whole.path(content)).or_else(|_| File::open(self.partial_path(content))).ok()?;
+        let mut bytes = vec![0; len as usize];
+        file.read_exact_at(&mut bytes, part * PART).ok().map(|()| bytes)
     }
 
     /// All parts are there and synced.

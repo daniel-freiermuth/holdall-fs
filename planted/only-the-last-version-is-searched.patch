@@ -1,0 +1,15 @@
+Test: folder
+
+If the last version was only here in part, everything else was fetched again.
+
+--- a/client/src/download.rs
++++ b/client/src/download.rs
+@@ -26,7 +26,7 @@
+ const FEW_AHEAD: u64 = 8;
+ /// How many old versions are searched for equal parts. Several help if the last
+ /// ones are only here in part.
+-const MAX_OLD: usize = 4;
++const MAX_OLD: usize = 1;
+ 
+ pub struct Download {
+     pub content: Content,

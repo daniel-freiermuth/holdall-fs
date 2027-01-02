@@ -80,8 +80,10 @@ fn every_change_to_the_messages_has_a_new_version() {
     let mut messages = vec![
         postcard::to_stdvec(&envelope),
         postcard::to_stdvec(&Reply::Ok { server: [3; 16], position, responses: responses() }),
-        postcard::to_stdvec(&ReadRequest { node: NODE, content: CONTENT, part: 2 }),
-        postcard::to_stdvec(&Part { proof: vec![[4; 32]], bytes: vec![1, 2, 3] }),
+        postcard::to_stdvec(&ReadRequest { node: NODE, content: CONTENT, part: 2, known: vec![[5; 32]] }),
+        postcard::to_stdvec(&Part { proof: vec![[4; 32]], bytes: Some(vec![1, 2, 3]) }),
+        postcard::to_stdvec(&VersionsRequest { node: NODE }),
+        postcard::to_stdvec(&vec![CONTENT]),
         postcard::to_stdvec(&WaitRequest { known: 8 }),
     ];
     messages.extend(halts.map(|halt| postcard::to_stdvec(&Reply::Halt(halt))));
@@ -89,7 +91,7 @@ fn every_change_to_the_messages_has_a_new_version() {
     let now = (PROTOCOL, blake3::hash(&all).to_hex().to_string());
     assert_eq!(
         (now.0, now.1.as_str()),
-        (7, "48361dad7a230cfcfe57c63ac507be08f5be65adabd0733fe5848d32b32aca20"),
+        (8, "5416dd1cd9c827d9f983bd63a181802b4343db991c1c232c4a5c189e473ebca9"),
         "the messages have changed: increase PROTOCOL, then put both values here"
     );
 }

@@ -2,8 +2,8 @@
 //!
 //! They only save time: a missing or damaged one is calculated again.
 
-use holdall_core::parts::{Hash, PART, count, is_part, part_len, proof};
-use holdall_core::protocol::{Content, Part};
+use holdall_core::parts::{Hash, PART, count, is_part, leaf, part_len, proof};
+use holdall_core::protocol::{Content, Part, ReadRequest};
 use holdall_storage::{create_new, hash_tree};
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -74,31 +74,40 @@ impl Trees {
         Ok(tree.into_iter().take(end as usize).skip(first as usize).collect())
     }
 
-    /// Reads a part, which must exist. Never returns damaged data.
-    pub(crate) fn read_part(&self, file: &Path, content: Content, part: u64) -> io::Result<Part> {
+    /// Reads a part, which must exist, for someone who may know it already.
+    pub(crate) fn read_part(&self, file: &Path, request: &ReadRequest) -> io::Result<Part> {
+        let (proof, bytes) = self.proven(file, request.content, request.part)?;
+        let is_known = request.known.contains(&leaf(request.part, &bytes));
+        Ok(Part { proof, bytes: (!is_known).then_some(bytes) })
+    }
+
+    /// A part with its proof. Never returns damaged data.
+    fn proven(&self, file: &Path, content: Content, part: u64) -> io::Result<(Vec<Hash>, Vec<u8>)> {
         let file = File::open(file)?;
         let mut bytes = vec![0; part_len(content.size, part) as usize];
         file.read_exact_at(&mut bytes, part * PART)?;
         let proven = || self.proof(content, part).ok().filter(|p| is_part(content, part, &bytes, p));
         if let Some(proof) = proven() {
-            return Ok(Part { proof, bytes });
+            return Ok((proof, bytes));
         }
         let _one = self.calculating.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(proof) = proven() {
-            return Ok(Part { proof, bytes });
+            return Ok((proof, bytes));
         }
         let tree = self.calculate(&file, content)?;
         // Not read back, since there may be no space for saving it.
         let hashes = proof(part, content.size).into_iter().map(|at| tree.get(at as usize).copied());
         let proof = hashes.collect::<Option<Vec<Hash>>>().filter(|p| is_part(content, part, &bytes, p));
         let proof = proof.ok_or_else(|| io::Error::other(format!("{content:?} can't be proven")))?;
-        Ok(Part { proof, bytes })
+        Ok((proof, bytes))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
+    use std::time::Duration;
 
     #[test]
     fn hashes_that_cannot_be_saved_are_still_used() {
@@ -110,12 +119,37 @@ mod tests {
         fs::write(&file, &bytes).unwrap();
         fs::remove_dir(folder.join("trees")).unwrap();
         for part in 0..3 {
-            let read = trees.read_part(&file, content, part).unwrap();
-            assert!(is_part(content, part, &read.bytes, &read.proof), "part {part}");
+            let (proof, bytes) = trees.proven(&file, content, part).unwrap();
+            assert!(is_part(content, part, &bytes, &proof), "part {part}");
         }
         let damaged = [&bytes[1..], &[0]].concat();
         fs::write(&file, damaged).unwrap();
-        assert!(trees.read_part(&file, content, 0).is_err());
+        assert!(trees.proven(&file, content, 0).is_err());
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Reading a large file takes long, and many parts are asked for at once.
+    #[test]
+    fn hashes_are_calculated_only_once() {
+        let folder = std::env::temp_dir().join(format!("holdall-trees-once-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        let trees = Trees::open(folder.join("trees")).unwrap();
+        let bytes = vec![5; PART as usize * 3];
+        let (file, content) = (folder.join("file"), Content::of(&bytes));
+        fs::write(&file, &bytes).unwrap();
+        let number = || fs::metadata(trees.path(content)).unwrap().ino();
+        std::thread::scope(|scope| {
+            let calculating = trees.calculating.lock().unwrap();
+            let waiting = scope.spawn(|| trees.proven(&file, content, 1).unwrap());
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!waiting.is_finished());
+            trees.calculate(&File::open(&file).unwrap(), content).unwrap();
+            let first = number();
+            drop(calculating);
+            let (proof, bytes) = waiting.join().unwrap();
+            assert!(is_part(content, 1, &bytes, &proof));
+            assert_eq!(number(), first, "calculated again");
+        });
         fs::remove_dir_all(&folder).unwrap();
     }
 }

@@ -1,0 +1,15 @@
+Test: folder
+
+After a small change, a large file was fetched completely again.
+
+--- a/client/src/download.rs
++++ b/client/src/download.rs
+@@ -274,7 +274,7 @@
+     fn old_versions<'a>(&self, download: &'a Download) -> &'a [Content] {
+         download.old.get_or_init(|| {
+             let all = self.remote.versions(download.node).unwrap_or_default().into_iter();
+-            all.filter(|c| *c != download.content && self.store.has(*c)).take(MAX_OLD).collect()
++            all.filter(|c| *c != download.content && self.store.has(*c)).take(0).collect()
+         })
+     }
+ 

@@ -581,6 +581,7 @@ dependencies = [
  "reqwest",
  "rustix",
  "rustls",
+ "serde",
  "tokio",
  "zstd",
 ]

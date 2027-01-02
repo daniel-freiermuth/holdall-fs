@@ -1,10 +1,13 @@
 use crate::line::Line;
 use crate::network::Network;
 use holdall_core::protocol::{
-    Envelope, LONGEST_WAIT, PROTOCOL, PROTOCOL_HEADER, Part, ReadRequest, Reply, Seq, WaitRequest,
+    Content, Envelope, LONGEST_WAIT, NodeId, PROTOCOL, PROTOCOL_HEADER, Part, ReadRequest, Reply, Seq, VersionsRequest,
+    WaitRequest,
 };
 use reqwest::redirect::Policy;
 use reqwest::{Client, RequestBuilder, StatusCode, Url};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use std::error::Error;
 use std::io::{self, Read};
 use std::net::IpAddr;
@@ -285,18 +288,29 @@ impl Remote {
 
     /// Waits for a connection if it was lost just now, and for others unless a
     /// program waits for this part. The part still has to be checked.
-    pub(crate) fn read(&self, request: ReadRequest, is_awaited: impl Fn() -> bool) -> Result<Part, String> {
-        let body = postcard::to_stdvec(&request).map_err(|e| e.to_string())?;
+    pub(crate) fn read(&self, request: &ReadRequest, is_awaited: impl Fn() -> bool) -> Result<Part, String> {
         let _place = self.line.enter(is_awaited);
         let _transfer = self.transfer();
+        let part = self.ask("read", request)?;
+        self.line.succeeded();
+        Ok(part)
+    }
+
+    /// What this file contained so far. Not checked in any way.
+    pub(crate) fn versions(&self, node: NodeId) -> Result<Vec<Content>, String> {
+        self.ask("versions", &VersionsRequest { node })
+    }
+
+    /// Waits for a connection if it was lost just now.
+    fn ask<T: DeserializeOwned>(&self, path: &str, request: &impl Serialize) -> Result<T, String> {
+        let body = postcard::to_stdvec(request).map_err(|e| e.to_string())?;
         let mut retry = self.retry(FIRST_REST, LONGEST_REST);
         let answer = loop {
-            match self.post("read", body.clone(), TIMEOUT) {
+            match self.post(path, body.clone(), TIMEOUT) {
                 Err(e) if e.temporary && self.is_patient() => self.rest(&mut retry),
                 answer => break answer.map_err(|e| e.text)?,
             }
         };
-        self.line.succeeded();
         postcard::from_bytes(&answer).map_err(|e| e.to_string())
     }
 

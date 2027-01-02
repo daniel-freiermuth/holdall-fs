@@ -33,7 +33,8 @@ use disk::{Disk, Files, Job};
 use holdall_core::disk::{Database, Result as Stored, ServerLists};
 use holdall_core::parts;
 use holdall_core::protocol::{
-    self as protocol, Envelope, Id, LONGEST_WAIT, PROTOCOL, PROTOCOL_HEADER, ReadRequest, Seq, WaitRequest,
+    self as protocol, Envelope, Id, LONGEST_WAIT, MAX_VERSIONS, PROTOCOL, PROTOCOL_HEADER, ReadRequest, Seq,
+    VersionsRequest, WaitRequest,
 };
 use holdall_core::server::{Limits, Origin, Server, Work};
 use std::io;
@@ -218,8 +219,14 @@ impl App {
         if !self.core().disk.lists().has_version(request.node, request.content) {
             return Err(StatusCode::NOT_FOUND);
         }
-        let part = self.files.read_part(request.content, request.part).map_err(broken)?;
+        let part = self.files.read_part(&request).map_err(broken)?;
         postcard::to_stdvec(&part).map_err(|e| broken(io::Error::other(e)))
+    }
+
+    fn versions(&self, body: &[u8]) -> Answer<Vec<u8>> {
+        let VersionsRequest { node } = postcard::from_bytes(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let versions = self.core().disk.lists().versions(node, MAX_VERSIONS);
+        postcard::to_stdvec(&versions).map_err(|e| broken(io::Error::other(e)))
     }
 }
 
@@ -235,6 +242,14 @@ async fn read(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> A
     blocking(move || {
         app.device(&headers)?;
         app.read(&body)
+    })
+    .await
+}
+
+async fn versions(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Answer<Vec<u8>> {
+    blocking(move || {
+        app.device(&headers)?;
+        app.versions(&body)
     })
     .await
 }
@@ -271,6 +286,7 @@ pub async fn serve(folder: &Path, listener: tokio::net::TcpListener) -> io::Resu
     let router = Router::new()
         .route("/exchange", post(exchange))
         .route("/read", post(read))
+        .route("/versions", post(versions))
         .route("/wait", post(wait))
         .layer(DefaultBodyLimit::max(MAX_REQUEST))
         .layer(from_fn(check_protocol))

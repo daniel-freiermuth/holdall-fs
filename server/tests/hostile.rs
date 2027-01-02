@@ -84,7 +84,8 @@ fn nonsense_never_makes_the_server_fail() {
                 let node = NodeId { device: 1, number: 0 };
                 let (size, part) = (rng.next_u64() >> rng.below(64), rng.next_u64() >> rng.below(64));
                 let content = Content { hash: [7; 32], size };
-                body = postcard::to_stdvec(&ReadRequest { node, content, part }).unwrap();
+                body = postcard::to_stdvec(&ReadRequest { node, content, part, known: vec![[7; 32]; rng.below(3)] })
+                    .unwrap();
             }
             _ => {
                 for _ in 0..=rng.below(4) {
@@ -105,6 +106,10 @@ fn nonsense_never_makes_the_server_fail() {
     assert_eq!(send(address, "/wait", &token, &wait(u64::MAX)), 200);
     assert_eq!(send(address, "/wait", &token, &[0xff; 11]), 400);
     assert_eq!(send(address, "/wait", "1:wrong", &wait(0)), 401);
+    let versions = postcard::to_stdvec(&VersionsRequest { node: ROOT }).unwrap();
+    assert_eq!(send(address, "/versions", &token, &versions), 200);
+    assert_eq!(send(address, "/versions", &token, &[0xff; 11]), 400);
+    assert_eq!(send(address, "/versions", "1:wrong", &versions), 401);
     drop(runtime);
     std::fs::remove_dir_all(&folder).unwrap();
 }

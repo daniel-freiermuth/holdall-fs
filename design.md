@@ -399,6 +399,7 @@ Our own messages, sent over HTTP/1.1 as `POST`. HTTP only transports them; it ne
 |---|---|
 | `/exchange` | Everything about lists and changes. Many requests at once, answers compressed with zstd |
 | `/read` | One part of a file (256 KiB) with the hashes that prove it. Separate, so that reading doesn't wait for lists |
+| `/versions` | The contents that a file has or once had, so that only changed parts are downloaded (section 6) |
 | `/wait` | Answered as soon as the last change has another number than the client says, at the latest after a minute |
 
 **A connected client always has one `/wait` open.** When it is answered, the client fetches the changes with an exchange. So changes from other devices appear at once, and an idle client sends only two tiny requests per minute: the next `/wait`, and one exchange in case news ever got lost. The answer only says that there is news. If waiting fails, the client asks every second instead.
@@ -571,7 +572,26 @@ Measured with 4 KB changed in the middle, over 1 MB/s and 50 ms (`changing_a_lar
 
 About 1 s of the 3 s is the client reading the file when it is closed. Sending all of it takes 17 minutes.
 
-Downloads still fetch every part that is read (number 85).
+**Downloads only contain changed parts, too.** If an older version of a file is in the cache, the client takes from it what has stayed the same:
+
+1. It asks for the last 1000 contents of the file with `/versions`, and looks which of them it has. Up to 4 of them are used, the newest first, because the last ones may only be here in part. Nothing about this is stored.
+2. For every part it needs, it sends the hashes of its old bytes at the same place with `/read`.
+3. If one of them is right, the server answers with the proof only, otherwise also with the 256 KB.
+4. The client checks its old bytes with the proof, just like received ones. So a damaged old version, a hole in one that is only partly here, or a wrong answer never does harm. At worst the part is fetched.
+
+- **Opening takes no extra round trip.** The versions are asked for together with the first part, which is therefore always fetched. Files with a single part don't ask.
+- **If the old version was removed from the cache**, everything is fetched as before. It isn't kept longer for this.
+- **If the versions can't be fetched,** everything is fetched until the file is opened anew some time later.
+
+Measured by the same test, reading everything on another device that had the version before, over 1 MB/s and 50 ms:
+
+| File | Received | Read after | Before |
+|---|---|---|---|
+| 10 MB | 0.6 MB | 0.9 s | 10 s |
+| 100 MB | 0.9 MB | 1.5 s | 1.7 min |
+| 1 GB | 4.4 MB | 9.5 s | 17 min |
+
+"Before" is calculated from the size. About 1 KB goes back and forth for each unchanged part. Normal downloads are as fast as without this, also over a gigabit connection.
 
 ### Checking uploads while others go on
 

@@ -1,7 +1,7 @@
 use crate::trees::Trees;
 use holdall_core::disk::{Database, Done, Result, ServerDisk, Stopped};
 use holdall_core::parts::{Hash, PART};
-use holdall_core::protocol::{Content, Id, Part};
+use holdall_core::protocol::{Content, Id, Part, ReadRequest};
 use holdall_core::server::{ServerState, ServerWrite, Work, WorkId};
 use holdall_storage::{Contents, Db, Journal, hash_tree};
 use std::collections::BTreeMap;
@@ -48,8 +48,8 @@ impl Files {
         self.contents.path(content)
     }
 
-    pub(crate) fn read_part(&self, content: Content, part: u64) -> io::Result<Part> {
-        self.trees.read_part(&self.path(content), content, part)
+    pub(crate) fn read_part(&self, request: &ReadRequest) -> io::Result<Part> {
+        self.trees.read_part(&self.path(request.content), request)
     }
 
     /// Everything that is checked reaches the disk together.

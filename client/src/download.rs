@@ -4,7 +4,7 @@ use crate::cache::LEFT_BY_DOWNLOADS;
 use crate::files::{Shared, State, errno};
 use crate::line::MOST;
 use fuser::Errno;
-use holdall_core::parts::{PART, Parts, PartsDisk, count, is_part, save, save_and_free};
+use holdall_core::parts::{PART, Parts, PartsDisk, count, is_part, leaf, part_len, save, save_and_free};
 use holdall_core::protocol::{Content, NodeId, ReadRequest};
 use holdall_storage::create_new;
 use rustix::fs::FallocateFlags;
@@ -15,7 +15,7 @@ use std::ops::RangeInclusive;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::thread;
 
 /// Parts fetched ahead when a program reads without skipping: a few times as many
@@ -24,11 +24,16 @@ use std::thread;
 const AHEAD: u64 = 4;
 /// At least on slow connections. A jump makes them useless.
 const FEW_AHEAD: u64 = 8;
+/// How many old versions are searched for equal parts. Several help if the last
+/// ones are only here in part.
+const MAX_OLD: usize = 4;
 
 pub struct Download {
     pub content: Content,
     /// A file that has, or once had, this content.
     node: NodeId,
+    /// Older versions that are here, perhaps only in part.
+    old: OnceLock<Vec<Content>>,
     pub file: Arc<File>,
     /// Says which parts of the file are there.
     known: PathBuf,
@@ -246,6 +251,8 @@ impl State {
         let download = Download {
             content,
             node,
+            // For a single part, asking would take as long as fetching it.
+            old: if count(content.size) == 1 { Vec::new().into() } else { OnceLock::new() },
             file: file.into(),
             known,
             progress: progress.into(),
@@ -263,16 +270,42 @@ impl State {
 }
 
 impl Shared {
+    /// If the server can't tell them now, everything is fetched.
+    fn old_versions<'a>(&self, download: &'a Download) -> &'a [Content] {
+        download.old.get_or_init(|| {
+            let all = self.remote.versions(download.node).unwrap_or_default().into_iter();
+            all.filter(|c| *c != download.content && self.store.has(*c)).take(MAX_OLD).collect()
+        })
+    }
+
+    /// This part as it was in old versions.
+    fn old_parts(&self, download: &Download, part: u64) -> Vec<Vec<u8>> {
+        let len = part_len(download.content.size, part);
+        self.old_versions(download).iter().filter_map(|old| self.store.read_part(*old, part, len)).collect()
+    }
+
     fn fetch(&self, download: &Download, part: u64, waits: bool) -> io::Result<()> {
-        let request = ReadRequest { node: download.node, content: download.content, part };
+        let (content, node) = (download.content, download.node);
         let is_awaited = || waits || download.progress().awaited.contains(&part);
-        let get = || {
-            let part = self.remote.read(request, is_awaited)?;
-            let correct = is_part(request.content, request.part, &part.bytes, &part.proof);
-            if correct { Ok(part.bytes) } else { Err("the received content is damaged".into()) }
+        let get = |old: Vec<Vec<u8>>| {
+            let known = old.iter().map(|bytes| leaf(part, bytes)).collect();
+            let answer = self.remote.read(&ReadRequest { node, content, part, known }, is_awaited)?;
+            let mut found = answer.bytes.map_or(old, |bytes| vec![bytes]).into_iter();
+            found
+                .find(|bytes| is_part(content, part, bytes, &answer.proof))
+                .ok_or("the received content is damaged".into())
+        };
+        let first = || match part {
+            // Opening a file shouldn't take another round trip, and the other parts
+            // should know soon.
+            0 => thread::scope(|scope| {
+                scope.spawn(|| self.old_versions(download));
+                get(Vec::new())
+            }),
+            _ => get(self.old_parts(download, part)),
         };
         // One more attempt, in case it was only damaged on its way.
-        let bytes = get().or_else(|_: String| get()).map_err(io::Error::other)?;
+        let bytes = first().or_else(|_: String| get(Vec::new())).map_err(io::Error::other)?;
         let write = || {
             self.check_space(bytes.len() as u64, LEFT_BY_DOWNLOADS)?;
             download.file.write_all_at(&bytes, part * PART)
@@ -462,6 +495,7 @@ mod tests {
         Download {
             content: Content { hash: [0; 32], size: COUNT * PART },
             node: NodeId { device: 1, number: 1 },
+            old: Vec::new().into(),
             file: file.into(),
             known: path.with_added_extension("known"),
             progress: progress.into(),
@@ -601,6 +635,29 @@ mod tests {
             assert!(!reading.is_finished());
             refuse_all(waiting, requests);
             assert!(reading.join().unwrap().is_err());
+        });
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Nobody answers, so neither waits for the other.
+    #[test]
+    fn opening_asks_for_old_versions_and_the_first_part_at_once() {
+        let (folder, shared, requests) = silent_server("opening");
+        let mut download = download("open-together");
+        download.old = OnceLock::new();
+        download.progress().parts.remove(0);
+        thread::scope(|scope| {
+            let opening = scope.spawn(|| shared.need(&download, 0, true));
+            let mut waiting: Vec<_> =
+                (0..2).map(|_| requests.recv_timeout(Duration::from_secs(10)).expect("both are sent")).collect();
+            let mut asked = [*b"POST /...", *b"POST /..."];
+            for (client, start) in waiting.iter_mut().zip(&mut asked) {
+                client.read_exact(start).unwrap();
+            }
+            asked.sort_unstable();
+            assert_eq!(asked, [*b"POST /rea", *b"POST /ver"]);
+            refuse_all(waiting, requests);
+            assert!(opening.join().unwrap().is_err());
         });
         fs::remove_dir_all(&folder).unwrap();
     }

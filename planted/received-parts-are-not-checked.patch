@@ -4,12 +4,12 @@ Data that was damaged on its way is shown.
 
 --- a/client/src/download.rs
 +++ b/client/src/download.rs
-@@ -218,7 +218,7 @@
-         let get = || {
-             let part = self.remote.read(request)?;
-             let correct = is_part(request.content, request.part, &part.bytes, &part.proof);
--            if correct { Ok(part.bytes) } else { Err("the received content is damaged".into()) }
-+            if correct || true { Ok(part.bytes) } else { Err("the received content is damaged".into()) }
+@@ -292,7 +292,7 @@
+             let answer = self.remote.read(&ReadRequest { node, content, part, known }, is_awaited)?;
+             let mut found = answer.bytes.map_or(old, |bytes| vec![bytes]).into_iter();
+             found
+-                .find(|bytes| is_part(content, part, bytes, &answer.proof))
++                .find(|_| true)
+                 .ok_or("the received content is damaged".into())
          };
-         // One more attempt, in case only this connection broke.
-         let bytes = get().or_else(|_: String| get()).map_err(io::Error::other)?;
+         let first = || match part {

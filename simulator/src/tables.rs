@@ -171,6 +171,17 @@ impl ServerLists for ServerTables {
         self.history.values().any(|(n, _)| (n.id, n.content) == (node, Some(content)))
     }
 
+    fn versions(&self, node: NodeId, limit: usize) -> Vec<Content> {
+        let mut found = Vec::new();
+        for content in self.history.values().rev().filter(|(n, _)| n.id == node).filter_map(|(n, _)| n.content) {
+            if !found.contains(&content) {
+                found.push(content);
+            }
+        }
+        found.truncate(limit);
+        found
+    }
+
     fn answer(&self, change: ChangeId) -> Option<Outcome> {
         self.answers.get(&change).cloned()
     }

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 /// Client and server only talk if this is the same on both sides. Increase it
 /// with every change to the messages; `server/tests/protocol.rs` notices them.
-pub const PROTOCOL: u32 = 7;
+pub const PROTOCOL: u32 = 8;
 /// The HTTP header that carries it, in every request and every answer.
 pub const PROTOCOL_HEADER: &str = "holdall-protocol";
 
@@ -339,16 +339,29 @@ pub struct WaitRequest {
 pub const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
 /// Asks for one part of a file's content. A checksum alone gives no access.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadRequest {
     pub node: NodeId,
     pub content: Content,
     pub part: u64,
+    /// Hashes of this part in other versions that are here, see [`crate::parts::leaf`].
+    pub known: Vec<Hash>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Part {
     /// See [`crate::parts`].
-    pub proof: Vec<[u8; 32]>,
-    pub bytes: Vec<u8>,
+    pub proof: Vec<Hash>,
+    /// `None` if the one who asks knows them already.
+    pub bytes: Option<Vec<u8>>,
 }
+
+/// Asks for the contents that a file has or once had, the newest first and at most
+/// [`MAX_VERSIONS`]. The answer is a list of [`Content`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct VersionsRequest {
+    pub node: NodeId,
+}
+
+/// These take 40 KB, much less than the first part of a file.
+pub const MAX_VERSIONS: usize = 1_000;

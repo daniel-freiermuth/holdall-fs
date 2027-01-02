@@ -3,7 +3,7 @@ use crate::nodes::{self, node_id, number};
 use holdall_core::disk::ServerLists;
 use holdall_core::protocol::{ChangeId, Content, Node, NodeId, Outcome, Seq};
 use holdall_core::server::{ServerState, ServerWrite};
-use rusqlite::{Connection, OptionalExtension, Params, params};
+use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 
 /// `history` has every state that a file or folder ever had. Those from before format
 /// 4 have no `device` and `time`, and if they were replaced before, only the content.
@@ -144,6 +144,18 @@ impl ServerLists for Db<ServerWrite> {
     fn has_version(&self, node: NodeId, c: Content) -> bool {
         let sql = "SELECT 1 FROM history WHERE node = ?1 AND hash = ?2 AND size = ?3";
         self.exists(sql, (number(node), c.hash, c.size as i64))
+    }
+
+    fn versions(&self, node: NodeId, limit: usize) -> Vec<Content> {
+        let read = || {
+            let mut statement = self.connection().prepare_cached(
+                "SELECT hash, size FROM history WHERE node = ?1 AND hash IS NOT NULL
+                 GROUP BY hash, size ORDER BY max(seq) DESC LIMIT ?2",
+            )?;
+            let content = |r: &Row| Ok(Content { hash: r.get(0)?, size: r.get::<_, i64>(1)? as u64 });
+            statement.query_map((number(node), limit as i64), content)?.collect()
+        };
+        must(read())
     }
 
     fn answer(&self, id: ChangeId) -> Option<Outcome> {
