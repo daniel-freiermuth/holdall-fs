@@ -11,6 +11,7 @@ before them. For mistakes: a commented entry in `.cargo/mutants.toml`.
 """
 
 import re
+import resource
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,9 @@ TRIED = ["client", "core", "server", "storage"]
 # Includes the test with a reverse proxy. Needs Caddy.
 ALL_TESTS = ["--profile=changes", "--run-ignored=all"]
 MARK = "// Untested: "
+# Of each program, in bytes. Compiling needs more than 1 GB. Four tests run at
+# once on GitHub, with 16 GB.
+MOST_MEMORY = 2 << 30
 
 
 def diff(base, *options):
@@ -117,6 +121,9 @@ def in_changes(base):
 
 
 def mutants(where, shard=None):
+    # A mistake can make a program use all memory. That must fail its test and not
+    # take the whole machine down.
+    resource.setrlimit(resource.RLIMIT_DATA, (MOST_MEMORY, MOST_MEMORY))
     folder, output = copy(), TARGET / "mutants"
     # The last run may have left a build with a mistake in it.
     for package in TRIED:
